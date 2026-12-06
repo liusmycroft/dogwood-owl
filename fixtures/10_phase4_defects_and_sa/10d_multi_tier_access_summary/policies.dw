@@ -1,0 +1,54 @@
+// Fixture 10d: multi-tier access summary and budget-capped over-approximation.
+//
+// R1 permits HealthCheck unconditionally. It lands in Sigma_zero.
+// R2 permits Read at tier public with a static predicate and no temporal
+//    guard. It lands in Sigma_zero with a static condition.
+// R3 permits Write for writer only with an Auth request in the last 15
+//    minutes. The temporal leaf is false on empty history, so R3 stays
+//    outside Sigma_zero and lands in Sigma_may and Sigma_cond with a
+//    history-unlock condition.
+// R4 permits AdminPurge under four static dimensions (principal, region,
+//    tier, ticket) plus a count guard over Audit notices. The combined
+//    constraint space exceeds a small query budget, so decision 2A caps the
+//    exploration with BudgetCappedOverApprox at --max-queries 3 and keeps
+//    the over-approximation sound (no missed exposure).
+
+permit (
+    principal,
+    action == Owl::Action::"HealthCheck",
+    resource
+);
+
+permit (
+    principal,
+    action == Owl::Action::"Read",
+    resource
+)
+when { context.tier == "public" };
+
+permit (
+    principal == Owl::Agent::"writer",
+    action == Owl::Action::"Write",
+    resource
+)
+when temporal {
+    formerly within 15m Owl::Action::"Auth"::request{}
+};
+
+permit (
+    principal == Owl::Agent::"admin",
+    action == Owl::Action::"AdminPurge",
+    resource
+)
+when {
+    context.region == "cn-hangzhou" &&
+    context.tier == "internal" &&
+    context.ticket == "ops-42"
+}
+when temporal {
+    exists (n: Long). (
+        (count for (t: Timepoint). where (
+            formerly within 1h (Owl::Action::"Audit"::notice{ input.user: context.input.user } && tp(t))
+        )) == n && n >= 3
+    )
+};

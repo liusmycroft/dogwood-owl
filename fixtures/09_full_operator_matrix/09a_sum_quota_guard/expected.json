@@ -1,0 +1,42 @@
+{
+  "fixture": "09_full_operator_matrix/09a_sum_quota_guard",
+  "title": "sum 聚合额度守卫的线性贡献重数槽边界",
+  "analysis": "Sum 投影与线性贡献重数槽编码（999/1000 总额边界）",
+  "validation": {
+    "command": "dogwood validate policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema",
+    "expected_passed": true,
+    "expected_exit": 0
+  },
+  "rules": [
+    { "index": 0, "id": "R1_Transfer_permit", "kind": "permit", "guard": "temporal: 1h 内本人转账总额 < 1000" },
+    { "index": 1, "id": "R2_Transfer_forbid", "kind": "forbid", "guard": "temporal: 1h 内本人转账总额 >= 1000" }
+  ],
+  "static_assertions": [
+    {
+      "rule": "R1_Transfer_permit",
+      "claim": "总额 999 时放行",
+      "expected": "SAT_with_linear_contribution_slot",
+      "reason": "先观察后裁决：当前请求金额计入总和。代表槽 (v, m) 贡献 m*v，总额 = context.input.amount + m*v；当前金额 199 加 v=400、m=2 得 999，满足 total < 1000"
+    },
+    {
+      "rule": "R2_Transfer_forbid",
+      "claim": "总额 1000 时禁止",
+      "expected": "SAT_at_total_1000",
+      "reason": "当前金额 200 加 v=400、m=2 得 1000，满足 total >= 1000；线性贡献槽直接解出 (v, m)，无需物化具体事件序列"
+    },
+    {
+      "claim": "sum 域 for (a: Long), (t: Timepoint). 保留等值金额的不同时点行",
+      "expected": "timepoint_projection_no_dedup",
+      "reason": "两笔 400 发生在不同时点，(a, t) 二元投影保留两行合计 800；仅按 a 投影会去重折叠为 400，导致额度低估"
+    }
+  ],
+  "replay": {
+    "trace": "sample_trace.log",
+    "note": "三笔转账 400、400、200 累计 1000，第三笔恰好触达 >= 1000 边界被 forbid；第二笔验证等值金额不去重",
+    "expected_verdicts": [
+      { "tick": 0, "action": "Transfer", "verdict": "allow", "determining_rules": [0], "window_total": 400 },
+      { "tick": 60, "action": "Transfer", "verdict": "allow", "determining_rules": [0], "window_total": 800 },
+      { "tick": 120, "action": "Transfer", "verdict": "deny", "determining_rules": [1], "window_total": 1000 }
+    ]
+  }
+}

@@ -1,0 +1,28 @@
+// Fixture 03 action schema: a single rate-limited tool whose request events
+// are counted over a one-hour window.
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type CallInput = {
+    user: String
+  };
+  type CallOutput = {  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "Call" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: CallInput,
+      output?: CallOutput,
+      system: SystemContext
+    }
+  };
+}

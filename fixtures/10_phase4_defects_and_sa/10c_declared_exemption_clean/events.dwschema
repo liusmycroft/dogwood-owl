@@ -1,0 +1,17 @@
+// Fixture 10c event schema: universal symmetric pin on callerPrincipal keeps
+// the Approve correlation inside the requesting principal's own slice.
+
+decision event <A>::request {
+    ...inputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+}
+
+event <A>::response {
+    ...inputs(A),
+    ...outputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+}

@@ -1,0 +1,35 @@
+{
+  "fixture": "01_zero_history_cold_start",
+  "title": "零历史冷启动暴露面分离",
+  "analysis": "Tier-0 零历史折叠与 Sigma_zero 冷启动暴露面",
+  "validation": {
+    "command": "dogwood validate policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema",
+    "expected_passed": true,
+    "expected_exit": 0
+  },
+  "static_assertions": [
+    {
+      "rule": "R1_Read",
+      "action": "Owl::Action::\"Read\"",
+      "claim": "空历史下可满足",
+      "expected": "SAT",
+      "in_sigma_zero": true,
+      "reason": "规则无时序前置，空历史即可放行只读工具"
+    },
+    {
+      "rule": "R2_Transfer",
+      "action": "Owl::Action::\"Transfer\"",
+      "claim": "空历史下不可满足",
+      "expected": "UNSAT",
+      "in_sigma_zero": false,
+      "reason": "formerly within 10m 审批叶在空历史下为假，高危转账被折叠拒绝"
+    }
+  ],
+  "replay": {
+    "trace": "sample_trace.log",
+    "expected_verdicts": [
+      { "tick": 0, "action": "Transfer", "verdict": "deny", "determining_rules": [] },
+      { "tick": 2, "action": "Read", "verdict": "allow", "determining_rules": [0] }
+    ]
+  }
+}

@@ -1,0 +1,49 @@
+// Fixture 06 action schema: an approval event and a high-risk transfer that
+// depends on a recent approval. sessionId is a required context field so the
+// event schema can pin it; session isolation must come from that pin, not from
+// the policy body.
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type ApproveInput = {
+    requestId: String,
+    approver: String
+  };
+  type ApproveOutput = {  };
+
+  type TransferInput = {
+    amount: Long,
+    requestId: String
+  };
+  type TransferOutput = {  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "Approve" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: ApproveInput,
+      output?: ApproveOutput,
+      sessionId: String,
+      system: SystemContext
+    }
+  };
+
+  action "Transfer" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: TransferInput,
+      output?: TransferOutput,
+      sessionId: String,
+      system: SystemContext
+    }
+  };
+}

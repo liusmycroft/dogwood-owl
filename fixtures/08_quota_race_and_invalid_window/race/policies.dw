@@ -1,0 +1,25 @@
+// Fixture 08 race: response-based rate limit with an in-flight request race.
+//
+// The intended quota is at most 2 completed Calls per hour: the policy counts
+// only Call::response events over the last hour and permits while n < 2.
+// A request that has not yet received its response is invisible to the count.
+// The sample trace fires 3 concurrent requests at the same timestamp @0 with
+// no responses, so every in-flight request sees the stale count 0 < 2 and is
+// admitted: 3 in-flight calls exceed the intended limit 2
+// (ResponseBasedRateLimitRace).
+//
+// The fix is to count request events (or both kinds), so in-flight calls occupy
+// quota slots immediately.
+
+permit (
+    principal,
+    action == Owl::Action::"Call",
+    resource
+)
+when temporal {
+    exists (n: Long). (
+        (count for (t: Timepoint). where (
+            formerly within 1h (Owl::Action::"Call"::response{ input.user: context.input.user } && tp(t))
+        )) == n && n < 2
+    )
+};

@@ -1,0 +1,26 @@
+// Fixture 08 invalid_negative_window: NEGATIVE admission fixture.
+//
+// Both rules carry a non-positive temporal window. A zero or negative window
+// matches no events, silently disabling the guard, so the validator rejects
+// the policy set (m-1 admission interception). This fixture is EXPECTED to
+// fail `dogwood validate` with exit code 2.
+//
+// R1 uses a zero window (0s); R2 uses a negative window (-5m).
+
+permit (
+    principal,
+    action == Owl::Action::"Login",
+    resource
+)
+when temporal {
+    formerly within 0s Owl::Action::"Login"::request{ input.user: context.input.user }
+};
+
+permit (
+    principal,
+    action == Owl::Action::"Login",
+    resource
+)
+when temporal {
+    formerly within -5m Owl::Action::"Login"::request{ input.user: context.input.user }
+};

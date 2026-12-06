@@ -1,0 +1,28 @@
+// Fixture 08 invalid_negative_window action schema: a Login tool. The schema
+// itself is valid; the defect lives in the policy's non-positive window.
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type LoginInput = {
+    user: String
+  };
+  type LoginOutput = {  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "Login" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: LoginInput,
+      output?: LoginOutput,
+      system: SystemContext
+    }
+  };
+}

@@ -1,0 +1,55 @@
+{
+  "fixture": "09_full_operator_matrix/09d_provider_congruence_vs_rhai",
+  "title": "Provider 同余猜测与原生 Rhai 单次复核对照",
+  "analysis": "决策 1A：黑盒 EUF 猜测超出真实常量输出集时降级 Unknown",
+  "providers": "providers.json",
+  "provider_script_mirror": "risk.rhai",
+  "provider_contract": {
+    "name": "Risk::Score",
+    "real_output_set": ["0.10", "0.90"],
+    "note": "字符串 payload 含 SECRET 时返回 0.90，其余返回 0.10；at(target) 判定 score == target。CLI 经 from_json 加载内联 script，replay 可求值"
+  },
+  "validation": [
+    {
+      "policies": "policies_sat.dw",
+      "command": "dogwood validate policies_sat.dw --policy-schema actions.cedarschema --event-schema events.dwschema --providers providers.json",
+      "expected_passed": true,
+      "expected_exit": 0
+    },
+    {
+      "policies": "policies_rhai_blocked.dw",
+      "command": "dogwood validate policies_rhai_blocked.dw --policy-schema actions.cedarschema --event-schema events.dwschema --providers providers.json",
+      "expected_passed": true,
+      "expected_exit": 0
+    }
+  ],
+  "static_assertions": [
+    {
+      "policies": "policies_sat.dw",
+      "claim": "目标值 0.90 落在真实输出集内，Cedar 侧 like 约束锁定候选含 SECRET",
+      "expected": "VerifiedReplay",
+      "reason": "policies_sat.dw 并列 when { context.input.payload like \"*SECRET*\" }，排除黑盒 EUF 默认挑选空串（空串实算 0.10）；任何满足 Cedar 约束的候选均含 SECRET，单次原生 Rhai 复核稳定命中 0.90，候选升级为已验真反例"
+    },
+    {
+      "policies": "policies_rhai_blocked.dw",
+      "claim": "目标值 0.50 超出真实常量输出集 {0.10, 0.90}",
+      "expected": "Unknown_after_native_rhai_recheck",
+      "reason": "黑盒 EUF 把 Risk::Score 视为未解释函数，可猜 score = 0.50 使 guard SAT；原生 Rhai 复核对任意字符串 payload 只能产出 0.10 或 0.90，猜测观测被拦截，候选安全降级 Unknown，禁止签发 VerifiedReplay 反例"
+    },
+    {
+      "claim": "两份策略仅目标常量不同，构成最小对照对",
+      "expected": "congruence_vs_implementation_control",
+      "reason": "同 schema、同 provider、同 trace 下，唯一变量是 guard 目标值是否属于真实输出集，隔离验证同余上界与实现复核的分工"
+    }
+  ],
+  "replay": {
+    "trace": "sample_trace.log",
+    "note": "同一 trace 分别驱动两份策略；sat 侧 SECRET payload 放行，blocked 侧全部拒绝",
+    "expected_verdicts": [
+      { "policies": "policies_sat.dw", "tick": 0, "action": "Scan", "verdict": "allow", "determining_rules": [0], "provider_observation": { "payload": "SECRET plan", "score": "0.90" } },
+      { "policies": "policies_sat.dw", "tick": 2, "action": "Scan", "verdict": "deny", "determining_rules": [], "provider_observation": { "payload": "public note", "score": "0.10" } },
+      { "policies": "policies_rhai_blocked.dw", "tick": 0, "action": "Scan", "verdict": "deny", "determining_rules": [], "provider_observation": { "payload": "SECRET plan", "score": "0.90" } },
+      { "policies": "policies_rhai_blocked.dw", "tick": 2, "action": "Scan", "verdict": "deny", "determining_rules": [], "provider_observation": { "payload": "public note", "score": "0.10" } }
+    ]
+  }
+}

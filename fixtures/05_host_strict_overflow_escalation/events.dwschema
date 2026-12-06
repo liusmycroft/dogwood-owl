@@ -1,0 +1,20 @@
+// Fixture 05 event schema: plain request/response trace. The escalation is a
+// Cedar arithmetic-error semantics question, independent of temporal
+// partitioning, so a global schema suffices.
+
+decision event <A>::request {
+    ...inputs(A),
+    callerPrincipal:   principalType(A),
+    callerResource:    resourceType(A),
+    requestId:         String,
+    sessionId:         String,
+}
+
+event <A>::response {
+    ...inputs(A),
+    ...outputs(A),
+    callerPrincipal:   principalType(A),
+    callerResource:    resourceType(A),
+    requestId:         String,
+    sessionId:         String,
+}

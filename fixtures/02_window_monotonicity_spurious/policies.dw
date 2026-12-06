@@ -1,0 +1,21 @@
+// Fixture 02: same-body nested-window monotonicity (true UNSAT).
+//
+// The two `formerly` leaves share the identical body
+// `Login::request{ input.user: context.input.user }` and nest windows
+// 5m < 1h. Because [0,5m] is a subset of [0,1h] under every clock rule,
+// `within 5m P` implies `within 1h P`. The conjunction
+// `within 5m P && !(within 1h P)` is therefore UNSAT.
+//
+// A naive leaf relaxation treats the two leaves as independent booleans and
+// reports a spurious SAT counterexample. The Tier-1/Tier-2 window-monotonicity
+// lemma chains the leaves and proves UNSAT precisely.
+
+permit (
+    principal,
+    action == Owl::Action::"Read",
+    resource
+)
+when temporal {
+    formerly within 5m Owl::Action::"Login"::request{ input.user: context.input.user }
+    && !(formerly within 1h Owl::Action::"Login"::request{ input.user: context.input.user })
+};

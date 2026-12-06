@@ -1,0 +1,29 @@
+// Fixture 09a action schema: a transfer tool whose request amounts are summed
+// over a one-hour quota window.
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type TransferInput = {
+    user: String,
+    amount: Long
+  };
+  type TransferOutput = {  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "Transfer" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: TransferInput,
+      output?: TransferOutput,
+      system: SystemContext
+    }
+  };
+}

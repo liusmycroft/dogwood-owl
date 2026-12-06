@@ -1,0 +1,33 @@
+{
+  "identity": {
+    "trusted_orgs": [],
+    "trusted_org_attr": null,
+    "delegation_actions": []
+  },
+  "resource": {
+    "trusted_owners": [],
+    "readonly_public_exemptions": []
+  },
+  "network": {
+    "expected_vpcs": [],
+    "expected_cidrs": [],
+    "trusted_providers": []
+  },
+  "flow": {
+    "untrusted_sources": [],
+    "sensitive_sinks": ["Owl::Action::\"Transfer\""],
+    "trusted_approvals": ["Owl::Action::\"Approve\""],
+    "critical_params": {
+      "Owl::Action::\"Transfer\"": ["requestId"]
+    },
+    "approval_lifetime_secs": 600
+  },
+  "expected_isolation_keys": [["callerPrincipal"]],
+  "quota_rules": [],
+  "static_exemptions": [
+    {
+      "guarded_policy_id": "policy_0",
+      "exempt_policy_ids": ["policy_1"]
+    }
+  ]
+}

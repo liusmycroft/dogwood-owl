@@ -1,0 +1,21 @@
+// Fixture 06 BUGGY event schema: callerPrincipal is pinned universally, but
+// sessionId is a plain logged field with NO symmetric pin. Two sessions of the
+// same principal share one partition, so session A's approval history leaks
+// into session B's evaluation. This is the CrossPartitionStateBleed defect.
+
+decision event <A>::request {
+    ...inputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+    sessionId:       String,
+}
+
+event <A>::response {
+    ...inputs(A),
+    ...outputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+    sessionId:       String,
+}

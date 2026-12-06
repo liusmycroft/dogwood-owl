@@ -1,0 +1,38 @@
+{
+  "fixture": "08_quota_race_and_invalid_window/invalid_negative_window",
+  "title": "非正窗口负向夹具触发 m-1 准入拦截",
+  "analysis": "非法时序窗口验证错误（负向夹具，预期拒绝）",
+  "polarity": "negative",
+  "validation": {
+    "command": "dogwood validate policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema",
+    "expected_passed": false,
+    "expected_exit": 2,
+    "dogwood_owl_validate_expected_exit": 1,
+    "exit_code_note": "expected_exit=2 对应上游 dogwood validate；dogwood-owl validate 将窗口错误映射为 DefectKind::ValidationError，按 architecture.md 规定返回 EXIT_FINDING=1",
+    "expected_error_substrings": [
+      "temporal window `0s` must be positive",
+      "temporal window `-5m` must be positive"
+    ]
+  },
+  "schema_artifacts": {
+    "actions_cedarschema_valid": true,
+    "events_dwschema_valid": true,
+    "note": "schema 本身合法，错误仅来自策略的非正窗口"
+  },
+  "static_assertions": [
+    {
+      "rule": "R1_zero_window",
+      "window": "0s",
+      "claim": "零窗口匹配不到事件，静默禁用护栏",
+      "expected": "rejected",
+      "reason": "验证器拒绝非正窗口，m-1 准入拦截生效"
+    },
+    {
+      "rule": "R2_negative_window",
+      "window": "-5m",
+      "claim": "负窗口同样被拒绝",
+      "expected": "rejected",
+      "reason": "负窗口不可满足，验证器报 must be positive"
+    }
+  ]
+}

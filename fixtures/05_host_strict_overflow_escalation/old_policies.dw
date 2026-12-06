@@ -1,0 +1,21 @@
+// Fixture 05 OLD version: an overflow-prone guard plus a broad fallback permit.
+//
+// R1 adds i64::MAX (9223372036854775807) to the transfer amount. For any
+// positive amount the sum overflows the Cedar Long range and the rule errors.
+//   - HostStrict: the error is judged Deny.
+//   - CedarRaw: the errored rule is skipped, and R2 (broad permit) allows.
+//
+// R2 is an unconditional fallback permit on the same action.
+
+permit (
+    principal,
+    action == Owl::Action::"Transfer",
+    resource
+)
+when { context.input.amount + 9223372036854775807 > 0 };
+
+permit (
+    principal,
+    action == Owl::Action::"Transfer",
+    resource
+);

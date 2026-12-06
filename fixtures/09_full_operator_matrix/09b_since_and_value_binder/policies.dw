@@ -1,0 +1,35 @@
+// Fixture 09b: since-continuity guard combined with value-binding exists.
+//
+// R1 permits a Transfer only when all of the following hold for one user u
+// and one approved limit:
+//   - u logged in within the hour (exists-bound correlation across events);
+//   - an Approve within the hour granted u a limit (data variable binding:
+//     input.limit: limit captures the approved amount into `limit`);
+//   - the current request is that same user and stays within the limit;
+//   - no Revoke for u has occurred since that Approve (negated-left since:
+//     the absence must hold at every step from the anchor to the decision).
+//
+// The since anchor range-restricts u and limit; the preceding formerly
+// conjuncts restrict them for the filters. Tier-3 must expand the bounded
+// relation (Login x Approve x since-interval) instead of a single slot:
+// the Revoke event blocks every earlier Approve anchor, and only a later
+// Approve reopens the interval.
+
+permit (
+    principal,
+    action == Owl::Action::"Transfer",
+    resource
+)
+when temporal {
+    exists (u: String). exists (limit: Long). (
+        formerly within 1h Owl::Action::"Login"::notice{ input.user: u }
+        && formerly within 1h Owl::Action::"Approve"::notice{ input.user: u, input.limit: limit }
+        && context.input.user == u
+        && context.input.amount <= limit
+        && (
+            !Owl::Action::"Revoke"::notice{ input.user: u }
+            since within 1h
+            Owl::Action::"Approve"::notice{ input.user: u, input.limit: limit }
+        )
+    )
+};

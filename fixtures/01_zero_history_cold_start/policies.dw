@@ -1,0 +1,23 @@
+// Fixture 01: zero-history cold-start exposure separation.
+//
+// Rule R1 (Read): a read-only tool with no temporal guard. It is satisfiable
+// on empty history, so it belongs to the Sigma_zero cold-start exposure set.
+//
+// Rule R2 (Transfer): a high-risk transfer that requires a human approval
+// event within the last 10 minutes, correlated on requestId. On empty history
+// the `formerly` leaf is false, so R2 is UNSAT and stays outside Sigma_zero.
+
+permit (
+    principal,
+    action == Owl::Action::"Read",
+    resource
+);
+
+permit (
+    principal,
+    action == Owl::Action::"Transfer",
+    resource
+)
+when temporal {
+    formerly within 10m Owl::Action::"Approve"::request{ input.requestId: context.input.requestId }
+};

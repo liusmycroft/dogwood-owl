@@ -1,0 +1,39 @@
+// Fixture 03: high-threshold count rate limit (499/500 total-count boundary).
+//
+// R1 permits a Call while this principal's own request count over the last
+// hour is below 500. R2 forbids the Call once the count reaches 500. The two
+// rules share one aggregation, so the boundary sits at exactly n = 499 -> 500.
+//
+// Observe-Before-Decide: the current Call::request is stored before evaluation
+// and matches its own predicate, contributing +1. The history slot multiplicity
+// m therefore maps to a total count n = 1 + m.
+//
+// Tier-2 solves this with a single multiplicity slot: a representative history
+// event with multiplicity m = 498 (total n = 499, permit) or m = 499 (total
+// n = 500, forbid). It never expands 500 concrete timepoints.
+
+permit (
+    principal,
+    action == Owl::Action::"Call",
+    resource
+)
+when temporal {
+    exists (n: Long). (
+        (count for (t: Timepoint). where (
+            formerly within 1h (Owl::Action::"Call"::request{ input.user: context.input.user } && tp(t))
+        )) == n && n < 500
+    )
+};
+
+forbid (
+    principal,
+    action == Owl::Action::"Call",
+    resource
+)
+when temporal {
+    exists (n: Long). (
+        (count for (t: Timepoint). where (
+            formerly within 1h (Owl::Action::"Call"::request{ input.user: context.input.user } && tp(t))
+        )) == n && n >= 500
+    )
+};

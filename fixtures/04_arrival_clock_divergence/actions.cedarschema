@@ -1,0 +1,29 @@
+// Fixture 04 action schema: a self-referential Transfer whose `previous`
+// guard is sensitive to arrival-order versus timestamp-order under
+// out-of-order clocks.
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type TransferInput = {
+    user: String
+  };
+  type TransferOutput = {  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "Transfer" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: TransferInput,
+      output?: TransferOutput,
+      system: SystemContext
+    }
+  };
+}

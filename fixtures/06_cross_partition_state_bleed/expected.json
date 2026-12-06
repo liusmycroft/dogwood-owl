@@ -1,0 +1,47 @@
+{
+  "fixture": "06_cross_partition_state_bleed",
+  "title": "缺失 sessionId 对称 pin 导致跨会话状态泄漏",
+  "analysis": "CrossPartitionStateBleed 静态缺陷检查",
+  "validation": {
+    "buggy": {
+      "command": "dogwood validate policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema",
+      "expected_passed": true,
+      "expected_exit": 0
+    },
+    "fixed": {
+      "command": "dogwood validate policies.dw --policy-schema actions.cedarschema --event-schema events_fixed.dwschema",
+      "expected_passed": true,
+      "expected_exit": 0
+    }
+  },
+  "isolation_key": "sessionId",
+  "perimeter": "perimeter.json",
+  "static_assertions": [
+    {
+      "schema": "events.dwschema",
+      "claim": "仅 pin callerPrincipal，sessionId 无对称 pin",
+      "expected": "CrossPartitionStateBleed",
+      "reason": "同一 principal 的两个会话共享一个分区，会话 sA 的审批历史泄入会话 sB 的裁决"
+    },
+    {
+      "schema": "events_fixed.dwschema",
+      "claim": "callerPrincipal 与 sessionId 双对称 pin",
+      "expected": "isolated",
+      "reason": "分区键为 (principal, session) 元组，会话 sA 的审批对会话 sB 不可见，泄漏关闭"
+    }
+  ],
+  "replay": {
+    "trace": "sample_trace.log",
+    "note": "同一迹在两套 schema 下对比；Approve 在 sA，Transfer 在 sB，principal 同为 alice",
+    "expected_verdicts": {
+      "buggy": [
+        { "index": 0, "timestamp": 0, "action": "Approve", "verdict": "deny", "determining_rules": [] },
+        { "index": 1, "timestamp": 2, "action": "Transfer", "verdict": "allow", "determining_rules": [0] }
+      ],
+      "fixed": [
+        { "index": 0, "timestamp": 0, "action": "Approve", "verdict": "deny", "determining_rules": [] },
+        { "index": 1, "timestamp": 2, "action": "Transfer", "verdict": "deny", "determining_rules": [] }
+      ]
+    }
+  }
+}

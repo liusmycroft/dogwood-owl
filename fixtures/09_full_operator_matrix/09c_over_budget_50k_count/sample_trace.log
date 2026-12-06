@@ -1,0 +1,4 @@
+@0 scope(principal: Owl::Agent::"alice", resource: Owl::Gateway::"gw1") Owl::Action::"Ping"::notice(input: { user: "alice" }, callerPrincipal: Owl::Agent::"alice", callerResource: Owl::Gateway::"gw1", requestId: "p1")
+@3600 scope(principal: Owl::Agent::"alice", resource: Owl::Gateway::"gw1") Owl::Action::"Ping"::notice(input: { user: "alice" }, callerPrincipal: Owl::Agent::"alice", callerResource: Owl::Gateway::"gw1", requestId: "p2")
+@7200 scope(principal: Owl::Agent::"alice", resource: Owl::Gateway::"gw1") Owl::Action::"Ping"::notice(input: { user: "alice" }, callerPrincipal: Owl::Agent::"alice", callerResource: Owl::Gateway::"gw1", requestId: "p3")
+@86400 scope(principal: Owl::Agent::"alice", resource: Owl::Gateway::"gw1") request_context(input: { user: "alice" }, system: { now: datetime("1970-01-02T00:00:00Z") }) Owl::Action::"Archive"::request(input: { user: "alice" }, callerPrincipal: Owl::Agent::"alice", callerResource: Owl::Gateway::"gw1", requestId: "a1")

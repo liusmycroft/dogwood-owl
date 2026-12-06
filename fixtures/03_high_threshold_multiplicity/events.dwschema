@@ -1,0 +1,18 @@
+// Fixture 03 event schema: universal symmetric pin on callerPrincipal confines
+// the count to this principal's own request events, so the multiplicity slot
+// reasons about a single partition's quota.
+
+decision event <A>::request {
+    ...inputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+}
+
+event <A>::response {
+    ...inputs(A),
+    ...outputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+}

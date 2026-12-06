@@ -1,0 +1,28 @@
+// Fixture 09d action schema: a scan tool whose payload is scored by the
+// Risk::Score information provider.
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type ScanInput = {
+    payload: String
+  };
+  type ScanOutput = {  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "Scan" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: ScanInput,
+      output?: ScanOutput,
+      system: SystemContext
+    }
+  };
+}

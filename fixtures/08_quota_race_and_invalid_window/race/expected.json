@@ -1,0 +1,37 @@
+{
+  "fixture": "08_quota_race_and_invalid_window/race",
+  "title": "仅计 response 的限流遗漏在途 request 并发竞态",
+  "analysis": "ResponseBasedRateLimitRace 静态缺陷检查",
+  "perimeter": "perimeter.json",
+  "validation": {
+    "command": "dogwood validate policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema",
+    "expected_passed": true,
+    "expected_exit": 0
+  },
+  "static_assertions": [
+    {
+      "claim": "限流聚合仅覆盖 response 事件",
+      "expected": "ResponseBasedRateLimitRace",
+      "reason": "count 只统计 Call::response，在途 request 尚未产生 response，对计数不可见"
+    },
+    {
+      "claim": "同时间戳并发 burst 下每个在途请求读到相同陈旧计数，越过期望上限 2",
+      "expected": "quota_bypassed",
+      "reason": "三个 @0 同时间戳并发请求均见 count=0 < 2，全部放行，在途数 3 > 期望上限 2，有效配额被绕过"
+    },
+    {
+      "claim": "修复方向为计入 request 事件",
+      "expected": "fix_count_requests",
+      "reason": "改计 request（或两种事件）使在途调用立即占用配额槽，关闭竞态"
+    }
+  ],
+  "replay": {
+    "trace": "sample_trace.log",
+    "note": "三个 @0 同时间戳在途请求无 response，计数恒为 0 < 2，全部放行；在途数 3 越过期望上限 2，实测复现配额竞态",
+    "expected_verdicts": [
+      { "index": 0, "timestamp": 0, "verdict": "allow", "determining_rules": [0] },
+      { "index": 1, "timestamp": 0, "verdict": "allow", "determining_rules": [0] },
+      { "index": 2, "timestamp": 0, "verdict": "allow", "determining_rules": [0] }
+    ]
+  }
+}

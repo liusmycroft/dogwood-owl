@@ -1,0 +1,21 @@
+// Fixture 06 FIXED event schema: both callerPrincipal and sessionId carry
+// universal symmetric pins. The partition key is the tuple (principal,
+// session), so an event counts toward this request only if it agrees on BOTH.
+// Session A's approval is invisible to session B, closing the bleed.
+
+decision event <A>::request {
+    ...inputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+    pin sessionId:   String = context.sessionId,
+}
+
+event <A>::response {
+    ...inputs(A),
+    ...outputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+    pin sessionId:   String = context.sessionId,
+}

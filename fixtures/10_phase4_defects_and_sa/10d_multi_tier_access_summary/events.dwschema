@@ -1,0 +1,19 @@
+// Fixture 10d event schema: request is the decision kind (HealthCheck, Read,
+// Write, Auth, AdminPurge); notice is a history-only kind logging Audit
+// evidence for the count guard. The identical symmetric pin on both kinds
+// keeps the pin universal, so the Auth window and the Audit count both read
+// the requesting principal's own slice.
+
+decision event <A>::request {
+    ...inputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+}
+
+event <A>::notice {
+    ...inputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+}

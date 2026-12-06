@@ -1,0 +1,41 @@
+// Fixture 09c: over-budget high-quota circuit breaker (decision 2A).
+//
+// R1 permits the Archive operation only when this principal's own Ping
+// notices reach 25000 within the last 24 hours. R2 forbids Archive below
+// that threshold. Ping is history-only, so the current Archive request does
+// not match the counted predicate and contributes nothing: the permit side
+// needs a history multiplicity m = 25000, i.e. 25001 concrete events
+// (25000 Pings + 1 Archive) to replay.
+//
+// Decision 2A: 25001 exceeds the default physical replay cap M_replay =
+// 10000. Tier-2 solves the single multiplicity slot symbolically (count = m,
+// m >= 25000) in milliseconds and must emit SymbolicSatOverBudget
+// { required_len: 25001, max_replay: 10000 } as symbolic existence evidence,
+// never a VerifiedReplay counterexample. The forbid side stays cheap: it is
+// SAT at m = 0 (Tier-0 zero history).
+
+permit (
+    principal,
+    action == Owl::Action::"Archive",
+    resource
+)
+when temporal {
+    exists (n: Long). (
+        (count for (t: Timepoint). where (
+            formerly within 24h (Owl::Action::"Ping"::notice{ input.user: context.input.user } && tp(t))
+        )) == n && n >= 25000
+    )
+};
+
+forbid (
+    principal,
+    action == Owl::Action::"Archive",
+    resource
+)
+when temporal {
+    exists (n: Long). (
+        (count for (t: Timepoint). where (
+            formerly within 24h (Owl::Action::"Ping"::notice{ input.user: context.input.user } && tp(t))
+        )) == n && n < 25000
+    )
+};

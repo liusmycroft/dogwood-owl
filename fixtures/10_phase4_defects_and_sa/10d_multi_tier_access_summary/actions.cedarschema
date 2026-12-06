@@ -1,0 +1,109 @@
+// Fixture 10d action schema: six tools across three access tiers. Read and
+// AdminPurge declare top-level context dimensions (tier, region, ticket)
+// beside the input/output/system groups. Audit supplies history-only audit
+// evidence for the AdminPurge count guard.
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type HealthCheckInput = {
+    probe: String
+  };
+  type HealthCheckOutput = {  };
+
+  type ReadInput = {
+    document: String
+  };
+  type ReadOutput = {  };
+
+  type WriteInput = {
+    document: String
+  };
+  type WriteOutput = {  };
+
+  type AuthInput = {
+    user: String
+  };
+  type AuthOutput = {  };
+
+  type AdminPurgeInput = {
+    user: String
+  };
+  type AdminPurgeOutput = {  };
+
+  type AuditInput = {
+    user: String
+  };
+  type AuditOutput = {  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "HealthCheck" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: HealthCheckInput,
+      output?: HealthCheckOutput,
+      system: SystemContext
+    }
+  };
+
+  action "Read" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: ReadInput,
+      output?: ReadOutput,
+      system: SystemContext,
+      tier: String
+    }
+  };
+
+  action "Write" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: WriteInput,
+      output?: WriteOutput,
+      system: SystemContext
+    }
+  };
+
+  action "Auth" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: AuthInput,
+      output?: AuthOutput,
+      system: SystemContext
+    }
+  };
+
+  action "AdminPurge" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: AdminPurgeInput,
+      output?: AdminPurgeOutput,
+      system: SystemContext,
+      region: String,
+      tier: String,
+      ticket: String
+    }
+  };
+
+  action "Audit" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: AuditInput,
+      output?: AuditOutput,
+      system: SystemContext
+    }
+  };
+}

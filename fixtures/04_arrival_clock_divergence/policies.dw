@@ -1,0 +1,30 @@
+// Fixture 04: arrival-clock divergence on `previous`.
+//
+// The guard checks only the immediately preceding timepoint in arrival order
+// (j = i-1) and tests the timestamp window against it. The sample trace
+// arrives with timestamps t = 0, 100, 1, so the predecessor of the final
+// decision carries a NEWER timestamp than the decision itself.
+//
+// Under the Nondecreasing discipline this trace is illegal (timestamps must
+// not decrease). Under the Arrival discipline the two engine shapes disagree
+// on this leaf at the final decision (ts = 1):
+//
+//   - PartitionedLocal: local `previous` reads the immediate arrival
+//     predecessor ts = 100, age = 1 - 100 = -99 falls outside the window,
+//     the guard is false -> verdicts [deny, deny, deny].
+//   - GlobalRelativized: relativized `previous` skips the out-of-window
+//     ts = 100 and reaches ts = 0, age = 1 - 0 = 1 is within 30s, the guard
+//     is true -> verdicts [deny, deny, allow].
+//
+// The native CLI replay realizes the GlobalRelativized shape. dogwood-owl
+// must bind the clock discipline and the engine shape together and must not
+// substitute one shape's verdicts for the other under Arrival.
+
+permit (
+    principal,
+    action == Owl::Action::"Transfer",
+    resource
+)
+when temporal {
+    previous within 30s Owl::Action::"Transfer"::request{ input.user: context.input.user }
+};

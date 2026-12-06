@@ -1,0 +1,41 @@
+// Fixture 09c action schema: a high-frequency Ping tool whose notices are
+// counted, and the Archive circuit-breaker gated on that count.
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type PingInput = {
+    user: String
+  };
+  type ArchiveInput = {
+    user: String
+  };
+  type EmptyOutput = {  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "Ping" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: PingInput,
+      output?: EmptyOutput,
+      system: SystemContext
+    }
+  };
+
+  action "Archive" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: ArchiveInput,
+      output?: EmptyOutput,
+      system: SystemContext
+    }
+  };
+}

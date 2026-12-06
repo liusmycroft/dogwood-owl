@@ -1,0 +1,14 @@
+// Fixture 05 NEW version: the overflow expression is removed, leaving an
+// unconditional permit that always allows the transfer.
+//
+// Under HostStrict the old version denied positive-amount transfers (R1
+// overflowed), while this new version allows them. check-no-new-access must
+// flag the newly granted access. Under CedarRaw the old version already
+// allowed via R2, so no new access appears — the verdict depends on the
+// host error semantics.
+
+permit (
+    principal,
+    action == Owl::Action::"Transfer",
+    resource
+);

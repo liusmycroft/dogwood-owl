@@ -1,0 +1,29 @@
+// Fixture 05 action schema: a Transfer whose amount feeds an overflow-prone
+// arithmetic guard in the old policy version.
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type TransferInput = {
+    amount: Long,
+    user: String
+  };
+  type TransferOutput = {  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "Transfer" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: TransferInput,
+      output?: TransferOutput,
+      system: SystemContext
+    }
+  };
+}

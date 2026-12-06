@@ -1,0 +1,9 @@
+// Fixture 09a event schema: universal symmetric pin on callerPrincipal confines
+// the sum to this principal's own transfer requests.
+
+decision event <A>::request {
+    ...inputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+}

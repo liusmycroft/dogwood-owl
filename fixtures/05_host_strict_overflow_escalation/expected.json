@@ -1,0 +1,70 @@
+{
+  "fixture": "05_host_strict_overflow_escalation",
+  "title": "宿主严格口径下的溢出升级与跨版本新增访问",
+  "analysis": "Reviewer M-1 护栏下的 check-no-new-access，HostStrict 与 CedarRaw 双口径",
+  "validation": {
+    "old": {
+      "command": "dogwood validate old_policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema",
+      "expected_passed": true,
+      "expected_exit": 0
+    },
+    "new": {
+      "command": "dogwood validate new_policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema",
+      "expected_passed": true,
+      "expected_exit": 0
+    }
+  },
+  "overflow_expression": "context.input.amount + 9223372036854775807 > 0",
+  "static_assertions": [
+    {
+      "version": "old",
+      "semantics": "CedarRaw",
+      "claim": "溢出规则报错被跳过，宽泛 permit 放行",
+      "expected": "allow",
+      "determining_rules": [1],
+      "error_substring": "integer overflow while attempting to add the values `100` and `9223372036854775807`",
+      "reason": "R1 对正金额溢出报错，原生口径跳过报错规则，R2 无条件放行"
+    },
+    {
+      "version": "old",
+      "semantics": "HostStrict",
+      "claim": "溢出报错即判拒绝",
+      "expected": "deny",
+      "reason": "宿主严格口径把任何求值错误判为 Deny，R1 溢出使整体拒绝"
+    },
+    {
+      "version": "new",
+      "semantics": "both",
+      "claim": "移除溢出表达式后恒放行",
+      "expected": "allow",
+      "determining_rules": [0],
+      "reason": "新版本仅保留无条件 permit，无求值错误"
+    },
+    {
+      "check": "check-no-new-access",
+      "semantics": "HostStrict",
+      "claim": "新版本相对旧版本引入新增访问",
+      "expected": "new_access_detected",
+      "reason": "HostStrict 下旧版本拒绝正金额转账，新版本放行，M-1 护栏须标记新增访问"
+    },
+    {
+      "check": "check-no-new-access",
+      "semantics": "CedarRaw",
+      "claim": "原生口径下无新增访问",
+      "expected": "no_new_access",
+      "reason": "CedarRaw 下旧版本已经由 R2 放行，新版本同样放行，裁决一致"
+    }
+  ],
+  "replay": {
+    "trace": "sample_trace.log",
+    "note": "CLI replay 采用 CedarRaw 口径；old 版本 allow 且携带溢出错误诊断，new 版本 allow 无错误",
+    "expected_verdicts": {
+      "old": [
+        { "index": 0, "timestamp": 0, "verdict": "allow", "determining_rules": [1], "has_overflow_error": true }
+      ],
+      "new": [
+        { "index": 0, "timestamp": 0, "verdict": "allow", "determining_rules": [0], "has_overflow_error": false }
+      ]
+    }
+  }
+}

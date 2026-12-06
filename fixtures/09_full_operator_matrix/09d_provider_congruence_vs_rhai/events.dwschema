@@ -1,0 +1,10 @@
+// Fixture 09d event schema: universal symmetric pin on callerPrincipal confines
+// the history to this principal's own scans. Provider guards are stateless, so
+// a single decision kind suffices.
+
+decision event <A>::request {
+    ...inputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+}

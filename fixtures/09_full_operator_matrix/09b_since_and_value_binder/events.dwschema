@@ -1,0 +1,18 @@
+// Fixture 09b event schema: request is the decision kind (Transfer); notice is
+// a history-only kind logging Login/Approve/Revoke evidence without decisions.
+// The identical symmetric pin on both kinds keeps the pin universal, so all
+// temporal leaves evaluate over the requesting principal's own slice.
+
+decision event <A>::request {
+    ...inputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+}
+
+event <A>::notice {
+    ...inputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+}

@@ -1,0 +1,59 @@
+// Fixture 10a action schema: Transfer carries the two defective guards,
+// Approve supplies history-only approval evidence, Read is the control tool.
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type TransferInput = {
+    user: String,
+    amount: Long
+  };
+  type TransferOutput = {  };
+
+  type ApproveInput = {
+    user: String
+  };
+  type ApproveOutput = {  };
+
+  type ReadInput = {
+    document: String
+  };
+  type ReadOutput = {  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "Transfer" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: TransferInput,
+      output?: TransferOutput,
+      system: SystemContext
+    }
+  };
+
+  action "Approve" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: ApproveInput,
+      output?: ApproveOutput,
+      system: SystemContext
+    }
+  };
+
+  action "Read" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: ReadInput,
+      output?: ReadOutput,
+      system: SystemContext
+    }
+  };
+}

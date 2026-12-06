@@ -1,0 +1,28 @@
+// Fixture 10b: a fully shadowed forbid rule.
+//
+// R1 permits Transfer unconditionally.
+// R2 forbids Transfer at amount >= 1000 and carries the effective boundary.
+// R3 forbids Transfer at amount >= 2000 in the same scope. R2 covers every
+//    request R3 covers, so deleting R3 leaves the policy semantics unchanged.
+//    R3 triggers ShadowedForbid; the checker re-lowers P_{-R3} and verifies
+//    A_P == A_{P_{-R3}} in both directions.
+
+permit (
+    principal,
+    action == Owl::Action::"Transfer",
+    resource
+);
+
+forbid (
+    principal,
+    action == Owl::Action::"Transfer",
+    resource
+)
+when { context.input.amount >= 1000 };
+
+forbid (
+    principal,
+    action == Owl::Action::"Transfer",
+    resource
+)
+when { context.input.amount >= 2000 };

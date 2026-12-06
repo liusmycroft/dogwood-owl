@@ -1,0 +1,91 @@
+{
+  "seed": 6511677462301118213,
+  "total_traces": 5500,
+  "total_submitted_events": 54827,
+  "total_solver_invocations": 459,
+  "soundness_mismatches": 0,
+  "sa_coverage_misses": 0,
+  "unreproducible_witnesses": 0,
+  "verified_witnesses_checked": 82,
+  "elapsed_ms": 14994,
+  "families": [
+    {
+      "id": "F1",
+      "name": "Tier-0/1 静态 + 多窗口 formerly + forbid 遮蔽（3x3 时钟×镜像矩阵）",
+      "traces": 950,
+      "submitted_events": 9878,
+      "solver_invocations": 54,
+      "counterexamples_detected": 18,
+      "verified_witnesses_checked": 18,
+      "soundness_mismatches": 0,
+      "sa_coverage_misses": 0,
+      "unreproducible_witnesses": 0,
+      "elapsed_ms": 8811
+    },
+    {
+      "id": "F2",
+      "name": "Tier-2 count/sum 线性重数 + Global vs Partitioned + 跨分区串扰 (#3)",
+      "traces": 950,
+      "submitted_events": 9936,
+      "solver_invocations": 26,
+      "counterexamples_detected": 7,
+      "verified_witnesses_checked": 7,
+      "soundness_mismatches": 0,
+      "sa_coverage_misses": 0,
+      "unreproducible_witnesses": 0,
+      "elapsed_ms": 14994
+    },
+    {
+      "id": "F3",
+      "name": "Tier-3 previous/since + exists 值绑定变量 + 有界 K 精确性",
+      "traces": 900,
+      "submitted_events": 6491,
+      "solver_invocations": 8,
+      "counterexamples_detected": 4,
+      "verified_witnesses_checked": 4,
+      "soundness_mismatches": 0,
+      "sa_coverage_misses": 0,
+      "unreproducible_witnesses": 0,
+      "elapsed_ms": 3873
+    },
+    {
+      "id": "F4",
+      "name": "HostStrict vs CedarRaw 报错短路 + 可选属性 + Rhai Provider 决策 1A",
+      "traces": 900,
+      "submitted_events": 9426,
+      "solver_invocations": 10,
+      "counterexamples_detected": 4,
+      "verified_witnesses_checked": 4,
+      "soundness_mismatches": 0,
+      "sa_coverage_misses": 0,
+      "unreproducible_witnesses": 0,
+      "elapsed_ms": 5269
+    },
+    {
+      "id": "F5",
+      "name": "五维分层抽象 Sigma_zero/may/cond 完备性 + 预算封顶 (决策 2A) + M1 反链",
+      "traces": 1000,
+      "submitted_events": 10447,
+      "solver_invocations": 335,
+      "counterexamples_detected": 0,
+      "verified_witnesses_checked": 40,
+      "soundness_mismatches": 0,
+      "sa_coverage_misses": 0,
+      "unreproducible_witnesses": 0,
+      "elapsed_ms": 12790
+    },
+    {
+      "id": "F6",
+      "name": "四维 Data Perimeter + 全部 6 类静态缺陷正负样本对拍",
+      "traces": 800,
+      "submitted_events": 8649,
+      "solver_invocations": 26,
+      "counterexamples_detected": 9,
+      "verified_witnesses_checked": 9,
+      "soundness_mismatches": 0,
+      "sa_coverage_misses": 0,
+      "unreproducible_witnesses": 0,
+      "elapsed_ms": 8309
+    }
+  ]
+}

@@ -1,0 +1,60 @@
+// Fixture 01 action schema: a read-only tool, a high-risk transfer, and the
+// human approval event that authorizes a transfer.
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type ReadInput = {
+    document: String
+  };
+  type ReadOutput = {  };
+
+  type TransferInput = {
+    amount: Long,
+    requestId: String
+  };
+  type TransferOutput = {  };
+
+  type ApproveInput = {
+    requestId: String,
+    approver: String
+  };
+  type ApproveOutput = {  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "Read" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: ReadInput,
+      output?: ReadOutput,
+      system: SystemContext
+    }
+  };
+
+  action "Transfer" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: TransferInput,
+      output?: TransferOutput,
+      system: SystemContext
+    }
+  };
+
+  action "Approve" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: ApproveInput,
+      output?: ApproveOutput,
+      system: SystemContext
+    }
+  };
+}

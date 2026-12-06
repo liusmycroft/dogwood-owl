@@ -1,0 +1,21 @@
+// Fixture 09c event schema: max_window raised explicitly to 24h so the policy's
+// within 24h window sits exactly at the cap (the default cap is also 24h; the
+// directive documents the retention requirement). notice is history-only and
+// logs the counted Ping events; request is the decision kind for Archive.
+// The identical symmetric pin on both kinds keeps the pin universal.
+
+max_window = 24h
+
+decision event <A>::request {
+    ...inputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+}
+
+event <A>::notice {
+    ...inputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+}

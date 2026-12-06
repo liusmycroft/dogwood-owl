@@ -1,0 +1,47 @@
+{
+  "fixture": "10_phase4_defects_and_sa/10a_unsat_and_redundant_guards",
+  "title": "同体异窗矛盾与自匹配冗余时序守卫",
+  "analysis": "UnsatisfiableTemporalGuard 与 RedundantTemporalGuard（跨可达 RequestEnv 聚合）",
+  "validation": {
+    "command": "dogwood validate policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema",
+    "expected_passed": true,
+    "expected_exit": 0
+  },
+  "rules": [
+    { "index": 0, "id": "R1_Transfer_unsat", "kind": "permit", "guard": "temporal: within 5m Approve && !(within 1h Approve)" },
+    { "index": 1, "id": "R2_Transfer_redundant", "kind": "permit", "guard": "temporal: within 10m Transfer::request 自匹配" },
+    { "index": 2, "id": "R3_Read_control", "kind": "permit", "guard": "unconditional" }
+  ],
+  "static_assertions": [
+    {
+      "claim": "R1 同体异窗合取恒不可满足",
+      "expected": "UnsatisfiableTemporalGuard",
+      "reason": "within 5m 窗口包含于 within 1h 窗口，同体 Approve 谓词下 5m 叶蕴含 1h 叶，合取 P && !Q 在所有可达历史恒假；窗口单调性引理精确证明 UNSAT，朴素叶松弛会产生假反例"
+    },
+    {
+      "claim": "R2 自匹配时序守卫恒真冗余",
+      "expected": "RedundantTemporalGuard",
+      "reason": "Observe-Before-Decide 使当前 Transfer::request 求值前入库并匹配自身空谓词，within 10m 叶在所有可达 Transfer 请求上恒真，删除该守卫语义不变"
+    },
+    {
+      "claim": "R3 正常规则无缺陷",
+      "expected": "no_finding",
+      "reason": "R3 无条件放行 Read，无时序守卫，作为健康对照"
+    },
+    {
+      "claim": "缺陷判定须跨全部可达 RequestEnv 聚合",
+      "expected": "cross_env_aggregation",
+      "reason": "单环境退化仅降为 Info；R1/R2 须在全部可达环境上成立才报规则级缺陷"
+    }
+  ],
+  "replay": {
+    "trace": "sample_trace.log",
+    "note": "Approve@60 为 history-only notice，无裁决；R1 在 Approve 窗内（@120）与窗外（@4000）均假；R2 自匹配恒真放行全部 Transfer；Read 经 R3 放行",
+    "expected_verdicts": [
+      { "index": 0, "timestamp": 0, "action": "Transfer", "verdict": "allow", "determining_rules": [1] },
+      { "index": 1, "timestamp": 120, "action": "Transfer", "verdict": "allow", "determining_rules": [1] },
+      { "index": 2, "timestamp": 4000, "action": "Transfer", "verdict": "allow", "determining_rules": [1] },
+      { "index": 3, "timestamp": 4001, "action": "Read", "verdict": "allow", "determining_rules": [2] }
+    ]
+  }
+}

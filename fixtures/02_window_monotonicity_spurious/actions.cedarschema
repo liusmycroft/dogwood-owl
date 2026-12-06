@@ -1,0 +1,45 @@
+// Fixture 02 action schema: a decision action (Read) and the Login event
+// whose two nested windows form the same-body monotone cluster.
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type ReadInput = {
+    document: String,
+    user: String
+  };
+  type ReadOutput = {  };
+
+  type LoginInput = {
+    server: String,
+    user: String
+  };
+  type LoginOutput = {  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "Read" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: ReadInput,
+      output?: ReadOutput,
+      system: SystemContext
+    }
+  };
+
+  action "Login" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: LoginInput,
+      output?: LoginOutput,
+      system: SystemContext
+    }
+  };
+}

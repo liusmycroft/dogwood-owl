@@ -1,0 +1,26 @@
+{
+  "availableProviders": {
+    "Risk::Score": {
+      "argumentTypes": [
+        { "paramType": "string" }
+      ],
+      "outputType": {
+        "paramType": "record",
+        "fields": { "score": { "paramType": "decimal" } },
+        "required": ["score"]
+      },
+      "availableMethods": {
+        "at": {
+          "argumentTypes": [
+            { "paramType": "decimal" }
+          ],
+          "outputType": { "paramType": "bool" }
+        }
+      },
+      "implementation": {
+        "kind": "rhai",
+        "script": "fn evaluate(payload) {\n    if type_of(payload) == \"()\" { return #{ score: parse_decimal(\"-1.0\") }; }\n    let score = if payload.contains(\"SECRET\") { parse_decimal(\"0.90\") } else { parse_decimal(\"0.10\") };\n    #{ score: score }\n}\nfn at(o, target) {\n    if type_of(target) == \"()\" { return false; }\n    o.score == target\n}"
+      }
+    }
+  }
+}

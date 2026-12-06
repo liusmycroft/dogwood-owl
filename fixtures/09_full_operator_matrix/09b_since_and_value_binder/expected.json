@@ -1,0 +1,40 @@
+{
+  "fixture": "09_full_operator_matrix/09b_since_and_value_binder",
+  "title": "since 连续区间阻断与数据变量绑定 exists 关联",
+  "analysis": "Tier-3 有界关系展开与 negated-left since 连续区间语义",
+  "validation": {
+    "command": "dogwood validate policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema",
+    "expected_passed": true,
+    "expected_exit": 0
+  },
+  "rules": [
+    { "index": 0, "id": "R1_Transfer_permit", "kind": "permit", "guard": "temporal: 同一 u 一小时内 Login 且 Approve 授予 limit，当前金额 <= limit，且自该 Approve 起无 Revoke" }
+  ],
+  "static_assertions": [
+    {
+      "claim": "exists 数据变量绑定跨事件关联同一用户与审批额度",
+      "expected": "value_binding_correlation",
+      "reason": "u 由 Login 与 Approve 两个 formerly 谓词共享绑定，limit 由 Approve 的 input.limit 捕获后供 context.input.amount <= limit 过滤；限制器先于消费者，满足 range-restriction 排序"
+    },
+    {
+      "claim": "negated-left since 要求锚点后每一步均无 Revoke",
+      "expected": "since_continuous_interval_block",
+      "reason": "!Revoke since Approve 在锚点 j 到决策点 i 的每个中间步检查缺席；Revoke 落在任一锚点之后即阻断该锚点，仅更晚的 Approve 能重开区间。单重数槽无法表达该逐步骤连续性，Tier-3 须做有界关系展开"
+    },
+    {
+      "claim": "since 锚点承担 u 与 limit 的 range-restriction",
+      "expected": "anchor_restricts_since_left",
+      "reason": "since 左操作数只消费变量，锚点 Approve{ input.user: u, input.limit: limit } 提供正向限制，前置 formerly 合取项为过滤器提供限制"
+    }
+  ],
+  "replay": {
+    "trace": "sample_trace.log",
+    "note": "Login/Approve/Revoke 以 history-only notice 事件入库，仅 Transfer request 产生裁决；@30 Revoke 阻断 @10 审批锚点，@50 重新审批重开区间，@70 金额 1500 超出全部可用 limit",
+    "expected_verdicts": [
+      { "tick": 20, "action": "Transfer", "verdict": "allow", "determining_rules": [0], "witness": { "u": "alice", "limit": 500, "anchor_tick": 10 } },
+      { "tick": 40, "action": "Transfer", "verdict": "deny", "determining_rules": [], "reason": "Revoke@30 落在 Approve@10 之后，since 连续缺席被破坏，无可用锚点" },
+      { "tick": 60, "action": "Transfer", "verdict": "allow", "determining_rules": [0], "witness": { "u": "alice", "limit": 1000, "anchor_tick": 50 } },
+      { "tick": 70, "action": "Transfer", "verdict": "deny", "determining_rules": [], "reason": "唯一未被撤销的锚点 Approve@50 授予 limit=1000，金额 1500 超限" }
+    ]
+  }
+}

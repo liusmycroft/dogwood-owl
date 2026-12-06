@@ -1,0 +1,19 @@
+[package]
+name = "dogwood-symcc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Symbolic compilation, tiered decidability, SMT proxy bridge, and native replay verification for Dogwood policies."
+
+[dependencies]
+dogwood-language.workspace = true
+dogwood-ops.workspace = true
+cedar-policy.workspace = true
+cedar-policy-core.workspace = true
+cedar-policy-symcc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol_str.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

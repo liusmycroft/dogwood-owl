@@ -1,0 +1,19 @@
+// Fixture 02 event schema: universal symmetric pin on callerPrincipal switches
+// temporal evaluation to key-local (partition-safe) semantics. Window
+// monotonicity holds under every clock rule, so the UNSAT verdict is stable
+// across Global and Partitioned engines.
+
+decision event <A>::request {
+    ...inputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+}
+
+event <A>::response {
+    ...inputs(A),
+    ...outputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+}

@@ -1,0 +1,39 @@
+{
+  "fixture": "03_high_threshold_multiplicity",
+  "title": "大阈值限流的单重数槽边界求解",
+  "analysis": "Tier-2 单重数槽求解 499/500 边界",
+  "validation": {
+    "command": "dogwood validate policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema",
+    "expected_passed": true,
+    "expected_exit": 0
+  },
+  "static_assertions": [
+    {
+      "rule": "R1_Call_permit",
+      "action": "Owl::Action::\"Call\"",
+      "claim": "count < 500 时放行",
+      "expected": "SAT_at_m_498",
+      "reason": "先观察后裁决：当前 Call::request 已入库并匹配自身谓词，恒贡献 +1；历史代表槽重数 m=498 时总计数 n=1+498=499 满足 n<500，无需求展开 500 个时点"
+    },
+    {
+      "rule": "R2_Call_forbid",
+      "action": "Owl::Action::\"Call\"",
+      "claim": "count >= 500 时禁止",
+      "expected": "SAT_at_m_499",
+      "reason": "同一代表槽重数 m=499 时总计数 n=1+499=500 使 n>=500 成立，触发 forbid；m=499 是 forbid 的最小触发历史重数"
+    },
+    {
+      "claim": "总计数边界精确落在 499 到 500，历史槽重数边界落在 498 到 499",
+      "expected": "boundary_m_498_499",
+      "reason": "两条规则共享同一聚合，计入当前请求 +1 后，重数槽在 m=498（n=499，permit）与 m=499（n=500，forbid）之间翻转裁决，避免 500 步逐步展开"
+    }
+  ],
+  "replay": {
+    "trace": "sample_trace.log",
+    "note": "计入当前请求自身后两次 Call 的窗口内计数分别为 1 与 2，均远小于 500，演示放行侧；500 边界由静态重数槽判定",
+    "expected_verdicts": [
+      { "tick": 0, "action": "Call", "verdict": "allow", "determining_rules": [0] },
+      { "tick": 2, "action": "Call", "verdict": "allow", "determining_rules": [0] }
+    ]
+  }
+}

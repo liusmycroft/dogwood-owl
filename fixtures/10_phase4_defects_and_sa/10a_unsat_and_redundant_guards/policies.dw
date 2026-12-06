@@ -1,0 +1,35 @@
+// Fixture 10a: unsatisfiable and redundant temporal guards.
+//
+// R1 conjoins two windows over the same Approve body. The 5m window sits
+//    inside the 1h window, so the conjunction stays false on every reachable
+//    history. R1 triggers UnsatisfiableTemporalGuard.
+// R2 guards Transfer with a 10m window over Transfer::request itself.
+//    Observe-Before-Decide stores the current request before evaluation, so
+//    the leaf matches the current request and stays true on every reachable
+//    Transfer request. R2 triggers RedundantTemporalGuard.
+// R3 permits Read unconditionally and serves as the healthy control rule.
+
+permit (
+    principal,
+    action == Owl::Action::"Transfer",
+    resource
+)
+when temporal {
+    formerly within 5m Owl::Action::"Approve"::notice{} &&
+    !(formerly within 1h Owl::Action::"Approve"::notice{})
+};
+
+permit (
+    principal,
+    action == Owl::Action::"Transfer",
+    resource
+)
+when temporal {
+    formerly within 10m Owl::Action::"Transfer"::request{}
+};
+
+permit (
+    principal,
+    action == Owl::Action::"Read",
+    resource
+);

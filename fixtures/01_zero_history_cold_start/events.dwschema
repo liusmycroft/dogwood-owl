@@ -1,0 +1,29 @@
+// Fixture 01 event schema: global (unpinned) request/response/error trace.
+// Cold-start exposure is a property of empty history, independent of
+// partitioning, so this fixture uses global-trace semantics. The approval
+// correlation rides on requestId rather than on a partition pin.
+
+decision event <A>::request {
+    ...inputs(A),
+    callerPrincipal:   principalType(A),
+    callerResource:    resourceType(A),
+    requestId:         String,
+    sessionId:         String,
+}
+
+event <A>::response {
+    ...inputs(A),
+    ...outputs(A),
+    callerPrincipal:   principalType(A),
+    callerResource:    resourceType(A),
+    requestId:         String,
+    sessionId:         String,
+}
+
+event <A>::error {
+    ...inputs(A),
+    callerPrincipal:   principalType(A),
+    callerResource:    resourceType(A),
+    requestId:         String,
+    sessionId:         String,
+}

@@ -1,0 +1,28 @@
+{
+  "identity": {
+    "trusted_orgs": [],
+    "trusted_org_attr": null,
+    "delegation_actions": []
+  },
+  "resource": {
+    "trusted_owners": [],
+    "readonly_public_exemptions": []
+  },
+  "network": {
+    "expected_vpcs": [],
+    "expected_cidrs": [],
+    "trusted_providers": ["Taint::Score"]
+  },
+  "flow": {
+    "untrusted_sources": ["Owl::Action::\"ExternalRead\""],
+    "sensitive_sinks": ["Owl::Action::\"Exfil\""],
+    "trusted_approvals": ["Owl::Action::\"Cleanse\""],
+    "critical_params": {
+      "Owl::Action::\"Exfil\"": ["payload"]
+    },
+    "approval_lifetime_secs": 600
+  },
+  "expected_isolation_keys": [["callerPrincipal"]],
+  "quota_rules": [],
+  "static_exemptions": []
+}

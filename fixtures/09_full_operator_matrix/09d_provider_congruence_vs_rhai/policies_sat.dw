@@ -1,0 +1,15 @@
+// Fixture 09d, satisfiable side: the provider guard targets score 0.90, which
+// the real Rhai script returns for any payload containing "SECRET". The Cedar
+// clause pins every candidate payload to "*SECRET*", so the black-box EUF
+// solver cannot pick the empty string; any satisfying candidate hits 0.90 in
+// the single native Rhai recheck and reaches VerifiedReplay (decision 1A).
+
+permit (
+    principal,
+    action == Owl::Action::"Scan",
+    resource
+)
+when { context.input.payload like "*SECRET*" }
+when guardrails {
+    Risk::Score(context.input.payload).at(decimal("0.90")) == true
+};

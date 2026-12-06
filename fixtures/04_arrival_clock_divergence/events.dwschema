@@ -1,0 +1,19 @@
+// Fixture 04 event schema: universal symmetric pin on callerPrincipal. The
+// partition-safe shape is what the PartitionedLocal engine compiles; the
+// GlobalRelativized engine rewrites the same leaves differently under Arrival,
+// which is where the verdict divergence appears.
+
+decision event <A>::request {
+    ...inputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+}
+
+event <A>::response {
+    ...inputs(A),
+    ...outputs(A),
+    pin callerPrincipal: principalType(A) = principal,
+    callerResource:  resourceType(A),
+    requestId:       String,
+}

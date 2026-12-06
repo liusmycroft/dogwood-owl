@@ -1,0 +1,33 @@
+{
+  "identity": {
+    "trusted_orgs": [],
+    "trusted_org_attr": null,
+    "delegation_actions": []
+  },
+  "resource": {
+    "trusted_owners": [],
+    "readonly_public_exemptions": []
+  },
+  "network": {
+    "expected_vpcs": [],
+    "expected_cidrs": [],
+    "trusted_providers": []
+  },
+  "flow": {
+    "untrusted_sources": [],
+    "sensitive_sinks": [],
+    "trusted_approvals": [],
+    "critical_params": {},
+    "approval_lifetime_secs": null
+  },
+  "expected_isolation_keys": [["callerPrincipal"]],
+  "quota_rules": [
+    {
+      "request_action": "Owl::Action::\"Call\"",
+      "completion_action": "Owl::Action::\"Call\"",
+      "intended_limit": 2,
+      "window_secs": 3600
+    }
+  ],
+  "static_exemptions": []
+}

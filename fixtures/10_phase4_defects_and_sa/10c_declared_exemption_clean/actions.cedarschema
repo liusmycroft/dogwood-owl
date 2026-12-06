@@ -1,0 +1,45 @@
+// Fixture 10c action schema: Transfer is the guarded sensitive sink, Approve
+// is the trusted approval carrying the correlated requestId.
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type TransferInput = {
+    amount: Long,
+    requestId: String
+  };
+  type TransferOutput = {  };
+
+  type ApproveInput = {
+    requestId: String,
+    approver: String
+  };
+  type ApproveOutput = {  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "Transfer" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: TransferInput,
+      output?: TransferOutput,
+      system: SystemContext
+    }
+  };
+
+  action "Approve" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: ApproveInput,
+      output?: ApproveOutput,
+      system: SystemContext
+    }
+  };
+}

@@ -1,0 +1,29 @@
+// Fixture 10b action schema: a single Transfer tool whose amount drives the
+// two nested forbid boundaries.
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type TransferInput = {
+    user: String,
+    amount: Long
+  };
+  type TransferOutput = {  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "Transfer" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: TransferInput,
+      output?: TransferOutput,
+      system: SystemContext
+    }
+  };
+}

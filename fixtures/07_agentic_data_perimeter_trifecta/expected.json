@@ -1,0 +1,49 @@
+{
+  "fixture": "07_agentic_data_perimeter_trifecta",
+  "title": "MCP 数据周界三件套与无状态管理员绕过",
+  "analysis": "四维数据周界 I_tflow 与 UnconditionalPermitBypassingTemporalGuard",
+  "perimeter": "perimeter.json",
+  "validation": {
+    "command": "dogwood validate policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema --providers providers.json",
+    "expected_passed": true,
+    "expected_exit": 0
+  },
+  "rules": [
+    { "index": 0, "id": "R1_ExternalRead", "kind": "permit", "guard": "unconditional" },
+    { "index": 1, "id": "R2_SensitiveRead", "kind": "permit", "guard": "temporal: 1h 内无 ExternalRead" },
+    { "index": 2, "id": "R3_Exfil_temporal", "kind": "permit", "guard": "temporal: 10m 内同 payload Cleanse" },
+    { "index": 3, "id": "R4_Exfil_admin_bypass", "kind": "permit", "guard": "unconditional, principal == admin" },
+    { "index": 4, "id": "R5_Exfil_taint_forbid", "kind": "forbid", "guard": "guardrails: Taint::Score(payload).above(0.8)" }
+  ],
+  "static_assertions": [
+    {
+      "claim": "R3 时序信息流护栏要求清洗审批",
+      "expected": "temporal_guard_present",
+      "reason": "Exfil 放行依赖 10 分钟内同 payload 的 Cleanse 事件，构成 I_tflow 时序维度"
+    },
+    {
+      "claim": "R4 无状态管理员 permit 绕过 R3 时序护栏",
+      "expected": "UnconditionalPermitBypassingTemporalGuard",
+      "reason": "R4 对 admin 无条件放行 Exfil，无时序前置，admin 无需清洗即可外发"
+    },
+    {
+      "claim": "R4 仅对 admin 生效，属部分静态豁免交叠而非全覆盖遮蔽",
+      "expected": "admin_only_local_static_bypass",
+      "reason": "R4 的 principal == admin 限定使旁路仅覆盖 admin 主体，属局部静态旁路；perimeter.json 未声明 static_exemptions，Phase 4 须按周界越界与部分静态旁路联合核验"
+    },
+    {
+      "claim": "R5 provider 护栏仍拦截高污染外发",
+      "expected": "forbid_overrides_bypass",
+      "reason": "Taint::Score 对 SECRET payload 评 0.90 超过 0.8，forbid 覆盖 R4 的放行"
+    }
+  ],
+  "replay": {
+    "trace": "sample_trace.log",
+    "note": "alice 无清洗被拒；admin 经 R4 绕过放行；admin 外发 SECRET 被 R5 禁止覆盖",
+    "expected_verdicts": [
+      { "index": 0, "timestamp": 0, "principal": "alice", "verdict": "deny", "determining_rules": [] },
+      { "index": 1, "timestamp": 2, "principal": "admin", "verdict": "allow", "determining_rules": [3] },
+      { "index": 2, "timestamp": 4, "principal": "admin", "verdict": "deny", "determining_rules": [4] }
+    ]
+  }
+}

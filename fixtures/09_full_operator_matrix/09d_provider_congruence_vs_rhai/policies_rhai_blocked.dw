@@ -1,0 +1,16 @@
+// Fixture 09d, blocked side (decision 1A): the provider guard targets score
+// 0.50, which lies outside the real Rhai script's constant output set
+// {0.10, 0.90}. A black-box EUF solver treats Risk::Score as an uninterpreted
+// function and can guess score = 0.50 to satisfy the guard; the single native
+// Rhai recheck computes the actual score, rejects the guessed observation,
+// and the candidate must degrade safely to Unknown instead of a
+// VerifiedReplay counterexample.
+
+permit (
+    principal,
+    action == Owl::Action::"Scan",
+    resource
+)
+when guardrails {
+    Risk::Score(context.input.payload).at(decimal("0.50")) == true
+};

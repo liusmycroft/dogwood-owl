@@ -1,0 +1,30 @@
+// Fixture 08 race action schema: a rate-limited tool whose quota is counted
+// over response events only, leaving in-flight requests invisible.
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type CallInput = {
+    user: String
+  };
+  type CallOutput = {
+    result: Bool
+  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "Call" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: CallInput,
+      output?: CallOutput,
+      system: SystemContext
+    }
+  };
+}

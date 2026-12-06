@@ -1,0 +1,49 @@
+// Fixture 07: agentic data-perimeter trifecta with a stateless bypass defect.
+//
+// R1 permits the untrusted external read (a plain read tool).
+// R2 permits the internal sensitive read only when no external read happened
+//    in the last hour (taint isolation along the info-flow perimeter).
+// R3 permits the high-risk exfil only when a cleanse approval for the same
+//    payload happened in the last 10 minutes (the temporal info-flow guard).
+// R4 is the DEFECT: an unconditional admin permit on Exfil that bypasses R3's
+//    temporal guard entirely (UnconditionalPermitBypassingTemporalGuard).
+// R5 forbids exfil of a high-taint payload, scored by the Taint::Score provider.
+
+permit (
+    principal,
+    action == Owl::Action::"ExternalRead",
+    resource
+);
+
+permit (
+    principal,
+    action == Owl::Action::"SensitiveRead",
+    resource
+)
+when temporal {
+    !(formerly within 1h Owl::Action::"ExternalRead"::request{})
+};
+
+permit (
+    principal,
+    action == Owl::Action::"Exfil",
+    resource
+)
+when temporal {
+    formerly within 10m Owl::Action::"Cleanse"::request{ input.payload: context.input.payload }
+};
+
+permit (
+    principal == Owl::Agent::"admin",
+    action == Owl::Action::"Exfil",
+    resource
+);
+
+forbid (
+    principal,
+    action == Owl::Action::"Exfil",
+    resource
+)
+when guardrails {
+    Taint::Score(context.input.payload).above(decimal("0.8")) == true
+};

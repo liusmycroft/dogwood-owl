@@ -1,0 +1,16 @@
+// Fixture 06: cross-partition state bleed via a missing sessionId pin.
+//
+// The transfer requires some approval event within the last 10 minutes. The
+// approval predicate correlates on no session-specific field (approver is a
+// wildcard), so session isolation must be enforced by the event schema's
+// sessionId pin. The buggy schema pins only callerPrincipal; the fixed schema
+// pins callerPrincipal AND sessionId.
+
+permit (
+    principal,
+    action == Owl::Action::"Transfer",
+    resource
+)
+when temporal {
+    formerly within 10m Owl::Action::"Approve"::request{ input.approver: _ }
+};

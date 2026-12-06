@@ -1,0 +1,24 @@
+// Fixture 10c: a declared static exemption stays clean.
+//
+// R1 (lowered id policy_0) permits Transfer only with a matching Approve in
+//    the last 10 minutes, correlated on requestId.
+// R2 (lowered id policy_1) permits Transfer unconditionally for the emergency
+//    principal breakglass. R2 overlaps R1's guard as a partial static
+//    exemption. perimeter.json registers the pair in static_exemptions, so
+//    the bypass check downgrades to INFO and dogwood-owl validate reports
+//    clean = true with exit 0.
+
+permit (
+    principal,
+    action == Owl::Action::"Transfer",
+    resource
+)
+when temporal {
+    formerly within 10m Owl::Action::"Approve"::request{ input.requestId: context.input.requestId }
+};
+
+permit (
+    principal == Owl::Agent::"breakglass",
+    action == Owl::Action::"Transfer",
+    resource
+);

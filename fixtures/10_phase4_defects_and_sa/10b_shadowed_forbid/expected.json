@@ -1,0 +1,41 @@
+{
+  "fixture": "10_phase4_defects_and_sa/10b_shadowed_forbid",
+  "title": "同作用域嵌套 forbid 的完全遮蔽",
+  "analysis": "ShadowedForbid（重 lowering 双向语义等价核验）",
+  "validation": {
+    "command": "dogwood validate policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema",
+    "expected_passed": true,
+    "expected_exit": 0
+  },
+  "rules": [
+    { "index": 0, "id": "R1_Transfer_permit", "kind": "permit", "guard": "unconditional" },
+    { "index": 1, "id": "R2_forbid_ge_1000", "kind": "forbid", "guard": "static: amount >= 1000" },
+    { "index": 2, "id": "R3_forbid_ge_2000_shadowed", "kind": "forbid", "guard": "static: amount >= 2000" }
+  ],
+  "static_assertions": [
+    {
+      "claim": "R3 被 R2 完全遮蔽",
+      "expected": "ShadowedForbid",
+      "reason": "amount >= 2000 蕴含 amount >= 1000，两条 forbid 同主体同动作同资源作用域，R2 覆盖 R3 的全部命中请求；删除 R3 后策略语义 100% 等价"
+    },
+    {
+      "claim": "判定须重跑 lowering 双向核验",
+      "expected": "relowering_bidirectional_equivalence",
+      "reason": "检查器删除候选 forbid 得 P_{-R3}，双向核验 A_P 与 A_{P_{-R3}} 等价后才可报 ShadowedForbid"
+    },
+    {
+      "claim": "R2 为有效边界规则",
+      "expected": "no_finding",
+      "reason": "R2 承载实际拒绝边界，删除 R2 会放行 [1000, 2000) 区间请求，语义改变"
+    }
+  ],
+  "replay": {
+    "trace": "sample_trace.log",
+    "note": "500 放行；1500 仅 R2 命中；2500 双 forbid 均命中（实测 rules [1, 2]），R2 单独已足够拒绝，R3 冗余",
+    "expected_verdicts": [
+      { "index": 0, "timestamp": 0, "amount": 500, "verdict": "allow", "determining_rules": [0] },
+      { "index": 1, "timestamp": 1, "amount": 1500, "verdict": "deny", "determining_rules": [1] },
+      { "index": 2, "timestamp": 2, "amount": 2500, "verdict": "deny", "determining_rules": [1, 2] }
+    ]
+  }
+}

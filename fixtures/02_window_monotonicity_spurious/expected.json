@@ -1,0 +1,37 @@
+{
+  "fixture": "02_window_monotonicity_spurious",
+  "title": "同体异窗单调性消除假反例",
+  "analysis": "Tier-1/Tier-2 窗口单调性引理",
+  "validation": {
+    "command": "dogwood validate policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema",
+    "expected_passed": true,
+    "expected_exit": 0
+  },
+  "static_assertions": [
+    {
+      "rule": "R1_Read",
+      "action": "Owl::Action::\"Read\"",
+      "claim": "时序前置整体不可满足",
+      "expected": "UNSAT",
+      "reason": "within 5m 窗口包含于 within 1h 窗口，同体谓词下 within5m 蕴含 within1h，合取 within5m && !within1h 恒假"
+    },
+    {
+      "claim": "朴素叶松弛产生假反例",
+      "expected": "spurious_SAT",
+      "reason": "松弛把两个 formerly 叶当作独立布尔，可赋值 within5m=true 且 within1h=false，该赋值在真实迹上不可实现"
+    },
+    {
+      "claim": "窗口单调性引理精确判定",
+      "expected": "UNSAT_proved",
+      "reason": "引理按窗口包含链连接同体叶，排除独立赋值，证明 UNSAT"
+    }
+  ],
+  "replay": {
+    "trace": "sample_trace.log",
+    "note": "Login 发生在 Read 前 10 分钟，满足 within1h 但不满足 within5m，Read 被拒绝；任何迹都无法放行该规则",
+    "expected_verdicts": [
+      { "tick": 0, "action": "Login", "verdict": "deny", "determining_rules": [] },
+      { "tick": 2, "action": "Read", "verdict": "deny", "determining_rules": [] }
+    ]
+  }
+}

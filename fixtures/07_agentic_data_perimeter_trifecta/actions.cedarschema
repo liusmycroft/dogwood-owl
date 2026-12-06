@@ -1,0 +1,76 @@
+// Fixture 07 action schema: an MCP tool gateway with an untrusted external
+// read, an internal sensitive read, a high-risk exfil, and an approval cleanse
+// tool. A taint-label provider scores exfil payloads.
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type ExternalReadInput = {
+    url: String
+  };
+  type ExternalReadOutput = {  };
+
+  type SensitiveReadInput = {
+    store: String
+  };
+  type SensitiveReadOutput = {  };
+
+  type ExfilInput = {
+    payload: String,
+    destination: String
+  };
+  type ExfilOutput = {  };
+
+  type CleanseInput = {
+    payload: String,
+    approver: String
+  };
+  type CleanseOutput = {  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "ExternalRead" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: ExternalReadInput,
+      output?: ExternalReadOutput,
+      system: SystemContext
+    }
+  };
+
+  action "SensitiveRead" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: SensitiveReadInput,
+      output?: SensitiveReadOutput,
+      system: SystemContext
+    }
+  };
+
+  action "Exfil" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: ExfilInput,
+      output?: ExfilOutput,
+      system: SystemContext
+    }
+  };
+
+  action "Cleanse" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: CleanseInput,
+      output?: CleanseOutput,
+      system: SystemContext
+    }
+  };
+}

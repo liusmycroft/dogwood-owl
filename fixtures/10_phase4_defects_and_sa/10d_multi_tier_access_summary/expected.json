@@ -1,0 +1,58 @@
+{
+  "fixture": "10_phase4_defects_and_sa/10d_multi_tier_access_summary",
+  "title": "三层访问摘要对照与小预算封顶过近似",
+  "analysis": "决策 1A：Sigma_zero / Sigma_may / Sigma_cond 三层摘要；决策 2A：BudgetCappedOverApprox 封顶不漏报",
+  "validation": {
+    "command": "dogwood validate policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema",
+    "expected_passed": true,
+    "expected_exit": 0
+  },
+  "rules": [
+    { "index": 0, "id": "R1_HealthCheck", "kind": "permit", "guard": "unconditional", "summary_tier": "Sigma_zero" },
+    { "index": 1, "id": "R2_Read_public", "kind": "permit", "guard": "static: context.tier == public", "summary_tier": "Sigma_zero_with_static_predicate" },
+    { "index": 2, "id": "R3_Write_auth", "kind": "permit", "guard": "static: principal == writer; temporal: 15m 内 Auth::request", "summary_tier": "Sigma_may_and_Sigma_cond" },
+    { "index": 3, "id": "R4_AdminPurge", "kind": "permit", "guard": "static: principal == admin && region == cn-hangzhou && tier == internal && ticket == ops-42; temporal: 1h 内本人 Audit::notice 计数 >= 3", "summary_tier": "Sigma_may_and_Sigma_cond_budget_capped" }
+  ],
+  "static_assertions": [
+    {
+      "claim": "R1 落入 Sigma_zero",
+      "expected": "sigma_zero_unconditional",
+      "reason": "R1 无条件放行 HealthCheck，空历史即可满足，属零历史冷启动暴露面"
+    },
+    {
+      "claim": "R2 落入带静态谓词的 Sigma_zero",
+      "expected": "sigma_zero_static_predicate",
+      "reason": "R2 无时序守卫，tier == public 在空历史上可满足，摘要须保留静态谓词"
+    },
+    {
+      "claim": "R3 排除出 Sigma_zero，落入 Sigma_may 与 Sigma_cond",
+      "expected": "sigma_may_sigma_cond_history_unlock",
+      "reason": "空历史上 formerly 叶为假，R3 不可满足；存在 15m 内 Auth 的历史解锁条件，摘要须携带该条件"
+    },
+    {
+      "claim": "R4 在小查询预算下触发封顶过近似",
+      "expected": "BudgetCappedOverApprox",
+      "reason": "R4 叠加 principal/region/tier/ticket 四维静态条件与计数守卫，--max-queries 3 预算不足以穷尽组合；决策 2A 要求封顶后保持过近似可靠性，禁止漏报暴露面"
+    }
+  ],
+  "dogwood_owl_analysis": {
+    "max_queries": 3,
+    "expected_finding": "BudgetCappedOverApprox",
+    "soundness": "over_approximation_no_missed_exposure"
+  },
+  "replay": {
+    "trace": "sample_trace.log",
+    "note": "Audit@900/901/902 为 history-only notice，无裁决；Auth 自身无 permit 规则被拒（仅入库供解锁）；AdminPurge@1000 计数 3 达标且四维静态条件全合；@1001 ticket 不符被拒；writer@1002 距 Auth@4 已 998 秒超 15m 窗被拒",
+    "expected_verdicts": [
+      { "index": 0, "timestamp": 0, "principal": "alice", "action": "HealthCheck", "verdict": "allow", "determining_rules": [0] },
+      { "index": 1, "timestamp": 1, "principal": "alice", "action": "Read", "verdict": "allow", "determining_rules": [1] },
+      { "index": 2, "timestamp": 2, "principal": "alice", "action": "Read", "verdict": "deny", "determining_rules": [] },
+      { "index": 3, "timestamp": 3, "principal": "writer", "action": "Write", "verdict": "deny", "determining_rules": [] },
+      { "index": 4, "timestamp": 4, "principal": "writer", "action": "Auth", "verdict": "deny", "determining_rules": [] },
+      { "index": 5, "timestamp": 60, "principal": "writer", "action": "Write", "verdict": "allow", "determining_rules": [2] },
+      { "index": 6, "timestamp": 1000, "principal": "admin", "action": "AdminPurge", "verdict": "allow", "determining_rules": [3] },
+      { "index": 7, "timestamp": 1001, "principal": "admin", "action": "AdminPurge", "verdict": "deny", "determining_rules": [] },
+      { "index": 8, "timestamp": 1002, "principal": "writer", "action": "Write", "verdict": "deny", "determining_rules": [] }
+    ]
+  }
+}

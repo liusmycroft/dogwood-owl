@@ -1,0 +1,46 @@
+{
+  "fixture": "09_full_operator_matrix/09c_over_budget_50k_count",
+  "title": "超物理重放预算的高配额熔断与符号 SAT 直签",
+  "analysis": "决策 2A：Tier-2 符号重数槽超出 M_replay 时直签 SymbolicSatOverBudget",
+  "validation": {
+    "command": "dogwood validate policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema",
+    "expected_passed": true,
+    "expected_exit": 0
+  },
+  "rules": [
+    { "index": 0, "id": "R1_Archive_permit", "kind": "permit", "guard": "temporal: 24h 内本人 Ping notice 计数 >= 25000" },
+    { "index": 1, "id": "R2_Archive_forbid", "kind": "forbid", "guard": "temporal: 24h 内本人 Ping notice 计数 < 25000" }
+  ],
+  "schema_notes": {
+    "max_window": "24h",
+    "reason": "within 24h 恰好触达窗口上限（闭边界允许）；默认上限同为 24h，显式声明记录保留需求",
+    "counted_kind": "notice 为 history-only，Archive 决策事件不匹配被计数谓词，无 +1 自贡献"
+  },
+  "static_assertions": [
+    {
+      "rule": "R1_Archive_permit",
+      "claim": "permit 侧最小见证需 25000 条历史 Ping",
+      "expected": "SymbolicSatOverBudget",
+      "expected_witness_status": { "kind": "symbolic-sat-over-budget", "required_len": 25001, "max_replay": 10000 },
+      "reason": "单重数槽解 count = m 且 m >= 25000，最小 m = 25000；加重放决策点共需 25001 个具体事件，超出默认物理重放上限 10000。Tier-2 须秒级符号直签 SymbolicSatOverBudget，禁止物化 25000 条事件，禁止标注 VerifiedReplay"
+    },
+    {
+      "rule": "R2_Archive_forbid",
+      "claim": "forbid 侧零历史即可满足",
+      "expected": "SAT_at_m_0",
+      "reason": "空历史下 count = 0 < 25000，Tier-0 零历史折叠直接给出 VerifiedReplay 级短见证，与 permit 侧的超预算形成对照"
+    },
+    {
+      "claim": "24h 窗口闭边界包含恰好 86400 秒前的事件",
+      "expected": "closed_window_boundary",
+      "reason": "Ping@0 距 Archive@86400 恰为 24h，仍在窗口内；样例迹计数为 3"
+    }
+  ],
+  "replay": {
+    "trace": "sample_trace.log",
+    "note": "样例迹仅 3 条 Ping，Archive 被 R2 禁止；25000 阈值边界由静态符号重数槽判定，物理重放仅覆盖 forbid 侧",
+    "expected_verdicts": [
+      { "tick": 86400, "action": "Archive", "verdict": "deny", "determining_rules": [1], "window_count": 3 }
+    ]
+  }
+}

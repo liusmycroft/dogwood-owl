@@ -1,0 +1,47 @@
+{
+  "fixture": "04_arrival_clock_divergence",
+  "title": "乱序到达时钟下 previous 的裁决分歧",
+  "analysis": "Nondecreasing 与 Arrival 时钟回归，Global 与 Partitioned 形态分歧",
+  "validation": {
+    "command": "dogwood validate policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema",
+    "expected_passed": true,
+    "expected_exit": 0
+  },
+  "trace_arrival_order": [0, 100, 1],
+  "static_assertions": [
+    {
+      "clock": "Nondecreasing",
+      "claim": "该迹违反非递减时间戳约束",
+      "expected": "trace_illegal",
+      "reason": "时间戳序列 0,100,1 在末尾下降，Nondecreasing 纪律拒绝该迹"
+    },
+    {
+      "clock": "Arrival",
+      "engine": "GlobalRelativized",
+      "claim": "相对化 previous 跳过超窗乱序前驱后放行末步",
+      "expected": "verdicts_deny_deny_allow",
+      "reason": "ts=1 的决策其到达前驱 ts=100 超窗，相对化 previous 继续回溯命中 ts=0，年龄 1 落在 30s 窗内判 allow；原生 CLI replay 默认走该形态"
+    },
+    {
+      "clock": "Arrival",
+      "engine": "PartitionedLocal",
+      "claim": "局部 previous 只读紧邻到达前驱，负年龄使守卫为假",
+      "expected": "verdicts_deny_deny_deny",
+      "reason": "ts=1 的决策其局部前驱为 ts=100，年龄 1-100=-99 落在窗外，守卫为假判 deny，三步全 deny"
+    },
+    {
+      "claim": "Global 与 Partitioned 形态须绑定时钟纪律",
+      "expected": "no_cross_shape_substitution_under_arrival",
+      "reason": "Arrival 下 GlobalRelativized 与 PartitionedLocal 编码对 previous/since 叶可能分歧，禁止跨形态等价代换"
+    }
+  ],
+  "replay": {
+    "trace": "sample_trace.log",
+    "note": "原生 CLI replay 默认 GlobalRelativized 形态的实测裁决；ts=1 处放行是相对化 previous 跳过超窗乱序前驱的分歧点，PartitionedLocal 形态该步为 deny",
+    "expected_verdicts": [
+      { "index": 0, "timestamp": 0, "verdict": "deny", "determining_rules": [] },
+      { "index": 1, "timestamp": 100, "verdict": "deny", "determining_rules": [] },
+      { "index": 2, "timestamp": 1, "verdict": "allow", "determining_rules": [0] }
+    ]
+  }
+}

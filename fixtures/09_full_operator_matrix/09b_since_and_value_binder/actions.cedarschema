@@ -1,0 +1,69 @@
+// Fixture 09b action schema: a session flow (Login), a limit-granting approval
+// (Approve), its revocation (Revoke), and the guarded transfer (Transfer).
+
+namespace Owl {
+  type SystemContext = {
+    now: datetime
+  };
+
+  type LoginInput = {
+    user: String
+  };
+  type ApproveInput = {
+    user: String,
+    limit: Long
+  };
+  type RevokeInput = {
+    user: String
+  };
+  type TransferInput = {
+    user: String,
+    amount: Long
+  };
+  type EmptyOutput = {  };
+
+  entity Gateway;
+  entity Agent = {
+    id: String
+  };
+
+  action "Login" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: LoginInput,
+      output?: EmptyOutput,
+      system: SystemContext
+    }
+  };
+
+  action "Approve" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: ApproveInput,
+      output?: EmptyOutput,
+      system: SystemContext
+    }
+  };
+
+  action "Revoke" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: RevokeInput,
+      output?: EmptyOutput,
+      system: SystemContext
+    }
+  };
+
+  action "Transfer" appliesTo {
+    principal: [Agent],
+    resource: [Gateway],
+    context: {
+      input: TransferInput,
+      output?: EmptyOutput,
+      system: SystemContext
+    }
+  };
+}

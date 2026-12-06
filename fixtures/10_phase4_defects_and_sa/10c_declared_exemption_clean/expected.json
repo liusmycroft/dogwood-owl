@@ -1,0 +1,43 @@
+{
+  "fixture": "10_phase4_defects_and_sa/10c_declared_exemption_clean",
+  "title": "显式登记静态豁免的应急放行保持 clean",
+  "analysis": "UnconditionalPermitBypassingTemporalGuard 分级判别（显式豁免降级 INFO）",
+  "perimeter": "perimeter.json",
+  "validation": {
+    "command": "dogwood validate policies.dw --policy-schema actions.cedarschema --event-schema events.dwschema",
+    "expected_passed": true,
+    "expected_exit": 0
+  },
+  "rules": [
+    { "index": 0, "lowered_id": "policy_0", "id": "R1_Transfer_guarded", "kind": "permit", "guard": "temporal: 10m 内同 requestId Approve" },
+    { "index": 1, "lowered_id": "policy_1", "id": "R2_Transfer_breakglass", "kind": "permit", "guard": "unconditional, principal == breakglass" }
+  ],
+  "static_assertions": [
+    {
+      "claim": "R2 对 R1 构成部分静态豁免交叠",
+      "expected": "partial_static_exemption_overlap",
+      "reason": "R2 仅对 breakglass 主体无条件放行 Transfer，覆盖 R1 护栏的一个主体子集，属局部静态旁路"
+    },
+    {
+      "claim": "perimeter.json 显式登记该豁免组合",
+      "expected": "declared_exemption_downgrades_to_INFO",
+      "reason": "static_exemptions 登记 guarded_policy_id=policy_0 与 exempt_policy_ids=[policy_1]，Cedar lowering 后规则 ID 为 policy_0/policy_1；检查器命中登记组合后降级为 INFO"
+    },
+    {
+      "claim": "dogwood-owl validate 返回 clean",
+      "expected": "clean_true_exit_0",
+      "reason": "显式登记豁免后无 High 级缺陷，dogwood-owl validate 报告 clean = true，退出码 0"
+    }
+  ],
+  "dogwood_owl_validate_expected": { "clean": true, "exit": 0 },
+  "replay": {
+    "trace": "sample_trace.log",
+    "note": "alice 无审批被拒；Approve 自身无 permit 规则被拒（仅入库供关联）；alice 携审批经 R1 放行；breakglass 经 R2 静态豁免放行",
+    "expected_verdicts": [
+      { "index": 0, "timestamp": 0, "principal": "alice", "action": "Transfer", "verdict": "deny", "determining_rules": [] },
+      { "index": 1, "timestamp": 1, "principal": "alice", "action": "Approve", "verdict": "deny", "determining_rules": [] },
+      { "index": 2, "timestamp": 60, "principal": "alice", "action": "Transfer", "verdict": "allow", "determining_rules": [0] },
+      { "index": 3, "timestamp": 120, "principal": "breakglass", "action": "Transfer", "verdict": "allow", "determining_rules": [1] }
+    ]
+  }
+}

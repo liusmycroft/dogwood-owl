@@ -1,0 +1,42 @@
+// Fixture 09a: sum-based spending quota (999/1000 total-amount boundary).
+//
+// R1 permits a Transfer while the summed amount of this user's transfer
+// requests over the last hour stays below 1000. R2 forbids the Transfer once
+// the sum reaches 1000. Both rules share one sum aggregation.
+//
+// Observe-Before-Decide: the current Transfer::request is stored before
+// evaluation and matches its own predicate, so its amount contributes to the
+// sum. The two-binder domain for (a: Long), (t: Timepoint). keeps equal
+// amounts at distinct timepoints as separate rows; a value-only domain would
+// deduplicate them and undercount the quota.
+//
+// Tier-2 encodes the sum with a linear contribution slot: one representative
+// history event with amount v and multiplicity m contributes m * v, and the
+// total is context.input.amount + m * v. The boundary total 999 -> 1000 is
+// solved arithmetically over (v, m) without materializing concrete events.
+
+permit (
+    principal,
+    action == Owl::Action::"Transfer",
+    resource
+)
+when temporal {
+    exists (total: Long). (
+        (sum a for (a: Long), (t: Timepoint). where (
+            formerly within 1h (Owl::Action::"Transfer"::request{ input.user: context.input.user, input.amount: a } && tp(t))
+        )) == total && total < 1000
+    )
+};
+
+forbid (
+    principal,
+    action == Owl::Action::"Transfer",
+    resource
+)
+when temporal {
+    exists (total: Long). (
+        (sum a for (a: Long), (t: Timepoint). where (
+            formerly within 1h (Owl::Action::"Transfer"::request{ input.user: context.input.user, input.amount: a } && tp(t))
+        )) == total && total >= 1000
+    )
+};
