@@ -1,22 +1,23 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use cedar_policy::{Effect, EntityUid, Policy, PolicySet};
+use cedar_policy::{Effect, EntityUid, Policy};
 use cedar_policy_core::ast::{
     EntityReference, Expr, ExprKind, Policy as CorePolicy, PrincipalOrResourceConstraint, Var,
 };
 use cedar_policy_symcc::op::Op;
-use cedar_policy_symcc::term::Term;
+use cedar_policy_symcc::term::{Term, TermVar};
 use cedar_policy_symcc::term_type::TermType;
 use cedar_policy_symcc::type_abbrevs::{Attr, ExtType};
 use cedar_policy_symcc::{SymEnv, term_factory};
-use dogwood_language::ParsedPolicySet;
+use dogwood_language::{EventSignature, ParsedPolicySet};
 use dogwood_symcc::{
     AnalysisConfig, BoundCertificate, CheckOutcome, CompiledDogwoodBundle, CompiledEnvBundle,
-    CustomEnvQuery, DecisionKind, DeploymentSchedule, EnvQueryMode, Error, FlowQuerySpec,
-    ProofScope, ProviderModelTier, QuotaRaceQuerySpec, RequestEnvSummary, Result, TierLevel,
-    check_always_denies, check_equivalent, solve_cross_partition_bleed, solve_env_custom_query,
+    CustomEnvQuery, DecisionKind, DecisionMode, DeploymentSchedule, EnvCustomQuerySession,
+    EnvQueryMode, Error, FlowQuerySpec, ProofScope, ProviderModelTier, QuotaRaceQuerySpec,
+    RequestEnvSummary, Result, TierLevel, check_always_denies, check_equivalent,
+    solve_cross_partition_bleed, solve_env_custom_query, solve_env_custom_query_with_session,
     solve_flow_perimeter_query, solve_quota_race_query,
 };
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,6 @@ use serde::{Deserialize, Serialize};
 use crate::report::{
     DefectFinding, DefectKind, PerimeterDimension, PerimeterReport, PerimeterViolation, Severity,
 };
-use crate::sa::DualOracle;
 
 /// 身份与委托周界配置（$I_{\rm id}$）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +130,7 @@ pub async fn check_data_perimeter(
     config: &AnalysisConfig,
 ) -> Result<PerimeterReport> {
     config.validate()?;
+    validate_perimeter_action_specs(bundle, perimeter)?;
     let mut violations = Vec::new();
     let mut dimension_scopes: BTreeMap<String, ProofScope> = BTreeMap::new();
 
@@ -189,6 +190,26 @@ pub async fn check_data_perimeter(
             warnings.push(format!(
                 "有界证明告警：数据周界维度 `{dim}` 处于 {:?}（K={k}）有界检验作用域，仅证明长度 <= {k} 历史内无越界",
                 scope.tier_used
+            ));
+        } else if scope
+            .bound_certificate
+            .as_ref()
+            .is_some_and(|c| !c.is_unbounded_complete())
+        {
+            warnings.push(format!(
+                "有界证明告警：数据周界维度 `{dim}` 仅获得非无界完备证书 {:?}（K={:?}）",
+                scope.bound_certificate, scope.history_bound
+            ));
+        }
+        if let Some(requested) = scope.requested_domain {
+            warnings.push(format!(
+                "域窄化告警：数据周界维度 `{dim}` 请求域 {requested} 被收窄至 {}，无法签发全域通过结论",
+                scope.domain
+            ));
+        }
+        if scope.provider_tier == ProviderModelTier::ContractOverApprox {
+            warnings.push(format!(
+                "Provider 过近似告警：数据周界维度 `{dim}` 依赖 ContractOverApprox 抽象，无法签发无条件通过结论"
             ));
         }
     }
@@ -270,6 +291,34 @@ pub async fn check_temporal_guard_degeneracy(
     check_temporal_guard_degeneracy_into(bundle, config, &mut warnings).await
 }
 
+#[derive(Default)]
+struct LeafDegeneracyAcc {
+    reachable_envs: Vec<RequestEnvSummary>,
+    unsat_true_envs: Vec<RequestEnvSummary>,
+    unsat_false_envs: Vec<RequestEnvSummary>,
+    has_unknown_reach_env: bool,
+    true_scope: Option<ProofScope>,
+    false_scope: Option<ProofScope>,
+    leaf_warnings: Vec<String>,
+}
+
+#[derive(Default)]
+struct RuleDegeneracyAcc {
+    static_reach_envs: Vec<RequestEnvSummary>,
+    rule_unsat_envs: Vec<RequestEnvSummary>,
+    has_unknown_env: bool,
+    rule_scope: Option<ProofScope>,
+    rule_warnings: Vec<String>,
+    leaves: Vec<LeafDegeneracyAcc>,
+}
+
+struct PreparedDegeneracyRule {
+    rule_idx: usize,
+    m_r: Term,
+    proj: Option<LinearLeafProjection>,
+    leaves: Vec<(usize, Term, Term)>,
+}
+
 async fn check_temporal_guard_degeneracy_into(
     bundle: &CompiledDogwoodBundle,
     config: &AnalysisConfig,
@@ -284,256 +333,395 @@ async fn check_temporal_guard_degeneracy_into(
         .iter()
         .map(|l| l.id.as_str())
         .collect();
-    let mut findings = Vec::new();
 
+    let mut target_rules: Vec<(String, Vec<String>)> = Vec::new();
     for policy in bundle.lowered().as_cedar().policies() {
-        let pid = policy.id().to_string();
         let referenced = collect_referenced_leaves(policy, &leaf_ids);
-        if referenced.is_empty() {
+        if !referenced.is_empty() {
+            target_rules.push((policy.id().to_string(), referenced));
+        }
+    }
+    if target_rules.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut active_env_counts = vec![0usize; target_rules.len()];
+    for env_bundle in bundle.envs() {
+        if !bundle.env_has_decision_sig(env_bundle) {
+            continue;
+        }
+        for (rule_idx, (pid, _)) in target_rules.iter().enumerate() {
+            if env_bundle
+                .rule_match_term(pid)
+                .is_some_and(|m| m != Term::from(false))
+            {
+                active_env_counts[rule_idx] += 1;
+            }
+        }
+    }
+
+    let mut accs: Vec<RuleDegeneracyAcc> = target_rules
+        .iter()
+        .map(|(_, referenced)| RuleDegeneracyAcc {
+            leaves: (0..referenced.len())
+                .map(|_| LeafDegeneracyAcc::default())
+                .collect(),
+            ..RuleDegeneracyAcc::default()
+        })
+        .collect();
+
+    for env_bundle in bundle.envs() {
+        if !bundle.env_has_decision_sig(env_bundle) {
+            continue;
+        }
+        let ctx_term = &env_bundle.symenv().request.context;
+        let ctx_ty = ctx_term.type_of();
+        let ctx_rty = match &ctx_ty {
+            TermType::Record { rty } => Some(rty),
+            _ => None,
+        };
+
+        let mut prepared: Vec<PreparedDegeneracyRule> = Vec::new();
+        let mut registered: Vec<Term> = Vec::new();
+        let mut seen_reg: BTreeSet<Term> = BTreeSet::new();
+
+        for (rule_idx, (pid, referenced)) in target_rules.iter().enumerate() {
+            let Some(m_r) = env_bundle.rule_match_term(pid) else {
+                continue;
+            };
+            if m_r == Term::from(false) {
+                continue;
+            }
+            let proj = if referenced.len() >= 2 {
+                let p = project_leaves_linear(
+                    &m_r,
+                    ctx_term,
+                    referenced,
+                    &format!("__dw_deg_r{rule_idx}_"),
+                );
+                push_unique_bool_term(&mut registered, &mut seen_reg, m_r.clone());
+                push_unique_bool_term(&mut registered, &mut seen_reg, p.term.clone());
+                for (_, var_term) in &p.free_vars {
+                    push_unique_bool_term(&mut registered, &mut seen_reg, var_term.clone());
+                }
+                Some(p)
+            } else {
+                None
+            };
+
+            let mut leaf_items: Vec<(usize, Term, Term)> = Vec::new();
+            if let Some(rty) = ctx_rty {
+                for (leaf_idx, leaf_id) in referenced.iter().enumerate() {
+                    if !rty.contains_key(leaf_id.as_str()) {
+                        continue;
+                    }
+                    // 在编译期 Term 上通过 Shannon 余因子求精确位置读取前件 Read_{r,l} = M_r[T] XOR M_r[F]。
+                    let read_term = leaf_pivot_read_term(&m_r, ctx_term, leaf_id);
+                    if read_term == Term::from(false) {
+                        continue;
+                    }
+                    let leaf_term = term_factory::record_get(ctx_term.clone(), &Attr::new(leaf_id));
+                    push_unique_bool_term(&mut registered, &mut seen_reg, read_term.clone());
+                    push_unique_bool_term(&mut registered, &mut seen_reg, leaf_term.clone());
+                    leaf_items.push((leaf_idx, read_term, leaf_term));
+                }
+            }
+
+            if proj.is_some() || !leaf_items.is_empty() {
+                prepared.push(PreparedDegeneracyRule {
+                    rule_idx,
+                    m_r,
+                    proj,
+                    leaves: leaf_items,
+                });
+            }
+        }
+
+        if prepared.is_empty() {
             continue;
         }
 
-        // 多叶规则先检验整体时序可满足性，捕获跨 when/unless 块同体异窗矛盾（落实 C-4）。
-        if referenced.len() >= 2 {
-            let mut static_reach_envs: Vec<RequestEnvSummary> = Vec::new();
-            let mut rule_unsat_envs: Vec<RequestEnvSummary> = Vec::new();
-            let mut has_unknown_env = false;
-            let mut rule_scope: Option<ProofScope> = None;
-            for env_bundle in bundle.envs() {
-                if !bundle.env_has_decision_sig(env_bundle) {
+        let env_sum = env_bundle.env_summary().clone();
+        let mut session = Box::pin(EnvCustomQuerySession::new(
+            bundle,
+            env_bundle,
+            &registered,
+            config,
+        ))
+        .await?;
+        let env_res: Result<()> = async {
+            for item in prepared {
+                let (pid, referenced) = &target_rules[item.rule_idx];
+                let acc = &mut accs[item.rule_idx];
+                let mut rule_unsat_this_env = false;
+
+                // 多叶规则先检验整体时序可满足性，捕获跨 when/unless 块同体异窗矛盾（落实 C-4）。
+                if let Some(proj) = item.proj {
+                    let static_sat = if proj.term == Term::from(false) {
+                        TermSat::Unsat
+                    } else if proj.free_vars.is_empty() {
+                        static_term_satisfiable_with_session(
+                            &mut session,
+                            bundle,
+                            env_bundle,
+                            &proj.term,
+                            config,
+                        )
+                        .await?
+                    } else {
+                        match term_satisfiable_in_mode_with_session(
+                            &mut session,
+                            bundle,
+                            env_bundle,
+                            &proj.term,
+                            EnvQueryMode::OverApproxTier1,
+                            false,
+                            config,
+                        )
+                        .await?
+                        {
+                            TermSat::Unknown(reason)
+                                if reason.contains("Tier-1 过近似可满足") =>
+                            {
+                                TermSat::Sat
+                            }
+                            other => other,
+                        }
+                    };
+                    match static_sat {
+                        TermSat::Unsat => {}
+                        TermSat::Unknown(reason) => {
+                            acc.has_unknown_env = true;
+                            acc.rule_warnings.push(format!(
+                                "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} @ {env_sum}: 静态可达性检验返回 unknown: {reason}"
+                            ));
+                        }
+                        TermSat::Sat => {
+                            acc.static_reach_envs.push(env_sum.clone());
+                            let q_rule = CustomEnvQuery {
+                                target_terms: vec![item.m_r],
+                                mode: EnvQueryMode::ExactOrBounded,
+                                expected_decision: None,
+                                expect_error: false,
+                                expected_leaves: BTreeMap::new(),
+                            };
+                            match run_session_query(
+                                &mut session,
+                                bundle,
+                                env_bundle,
+                                &q_rule,
+                                &[],
+                                config,
+                            )
+                            .await
+                            {
+                                Ok(CheckOutcome::Proved { scope }) if is_global_proof(&scope) => {
+                                    rule_unsat_this_env = true;
+                                    acc.rule_unsat_envs.push(env_sum.clone());
+                                    ProofScope::merge_into(&mut acc.rule_scope, scope);
+                                }
+                                Ok(CheckOutcome::Proved { scope }) => {
+                                    acc.has_unknown_env = true;
+                                    acc.rule_warnings.push(format!(
+                                        "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} @ {env_sum}: {}，无法全局判定不可满足",
+                                        format_non_global_scope_reason(&scope)
+                                    ));
+                                }
+                                Ok(
+                                    CheckOutcome::Counterexample { .. }
+                                    | CheckOutcome::SymbolicSat { .. },
+                                ) => {}
+                                Ok(CheckOutcome::Unknown { reason }) => {
+                                    acc.has_unknown_env = true;
+                                    acc.rule_warnings.push(format!(
+                                        "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} @ {env_sum}: {reason}"
+                                    ));
+                                }
+                                Err(Error::ReplayMismatch { step, detail }) => {
+                                    acc.has_unknown_env = true;
+                                    acc.rule_warnings.push(format!(
+                                        "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} @ {env_sum}: 重放失配（step={step}）: {detail}"
+                                    ));
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    }
+                }
+
+                if rule_unsat_this_env && active_env_counts[item.rule_idx] == 1 {
                     continue;
                 }
-                let Some(m_r) = env_bundle.rule_match_term(&pid) else {
-                    continue;
-                };
-                if m_r == Term::from(false) {
-                    continue;
-                }
-                let env_sum = env_bundle.env_summary().clone();
-                let ctx_term = &env_bundle.symenv().request.context;
-                let static_sat = if referenced.len() <= 8 {
-                    let s_r = existential_project_leaves(&m_r, ctx_term, &referenced);
-                    static_term_satisfiable(bundle, env_bundle, &s_r, config).await?
-                } else {
-                    match term_satisfiable_in_mode(
+
+                for (leaf_idx, read_term, leaf_term) in item.leaves {
+                    let leaf_id = &referenced[leaf_idx];
+                    let lacc = &mut acc.leaves[leaf_idx];
+                    let read_sat = if referenced.len() == 1 {
+                        static_term_satisfiable_with_session(
+                            &mut session,
+                            bundle,
+                            env_bundle,
+                            &read_term,
+                            config,
+                        )
+                        .await?
+                    } else {
+                        match term_satisfiable_in_mode_with_session(
+                            &mut session,
+                            bundle,
+                            env_bundle,
+                            &read_term,
+                            EnvQueryMode::ZeroHistory,
+                            false,
+                            config,
+                        )
+                        .await?
+                        {
+                            TermSat::Sat => TermSat::Sat,
+                            TermSat::Unsat => TermSat::Unsat,
+                            TermSat::Unknown(zero_reason)
+                                if zero_reason.starts_with(BOUNDED_PROOF_REASON_PREFIX) =>
+                            {
+                                term_satisfiable_in_mode_with_session(
+                                    &mut session,
+                                    bundle,
+                                    env_bundle,
+                                    &read_term,
+                                    EnvQueryMode::ExactOrBounded,
+                                    false,
+                                    config,
+                                )
+                                .await?
+                            }
+                            TermSat::Unknown(zero_reason) => TermSat::Unknown(zero_reason),
+                        }
+                    };
+                    match read_sat {
+                        TermSat::Unsat => continue,
+                        TermSat::Unknown(reason) => {
+                            lacc.has_unknown_reach_env = true;
+                            lacc.leaf_warnings.push(format!(
+                                "缺陷检查未决 [TemporalGuardDegeneracy] policy={pid} leaf={leaf_id} @ {env_sum}: 读取前件可达性检验返回 unknown: {reason}"
+                            ));
+                            continue;
+                        }
+                        TermSat::Sat => {}
+                    }
+
+                    lacc.reachable_envs.push(env_sum.clone());
+
+                    let q_true = CustomEnvQuery {
+                        target_terms: vec![read_term.clone(), leaf_term.clone()],
+                        mode: EnvQueryMode::ExactOrBounded,
+                        expected_decision: None,
+                        expect_error: false,
+                        expected_leaves: BTreeMap::from([(leaf_id.clone(), true)]),
+                    };
+                    match run_session_query(
+                        &mut session,
                         bundle,
                         env_bundle,
-                        &m_r,
-                        EnvQueryMode::OverApproxTier1,
+                        &q_true,
+                        &[],
                         config,
                     )
                     .await?
                     {
-                        TermSat::Unknown(reason) if reason.contains("Tier-1 过近似可满足") => {
-                            TermSat::Sat
+                        CheckOutcome::Proved { scope } if is_global_proof(&scope) => {
+                            lacc.unsat_true_envs.push(env_sum.clone());
+                            ProofScope::merge_into(&mut lacc.true_scope, scope);
                         }
-                        other => other,
+                        CheckOutcome::Proved { scope } => {
+                            lacc.leaf_warnings.push(format!(
+                                "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} leaf={leaf_id} @ {env_sum}: {}，无法全局判定不可满足",
+                                format_non_global_scope_reason(&scope)
+                            ));
+                        }
+                        CheckOutcome::Counterexample { .. } | CheckOutcome::SymbolicSat { .. } => {}
+                        CheckOutcome::Unknown { reason } => {
+                            lacc.leaf_warnings.push(format!(
+                                "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} leaf={leaf_id} @ {env_sum}: {reason}"
+                            ));
+                        }
                     }
-                };
-                match static_sat {
-                    TermSat::Unsat => continue,
-                    TermSat::Unknown(reason) => {
-                        has_unknown_env = true;
-                        warnings.push(format!(
-                            "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} @ {env_sum}: 静态可达性检验返回 unknown: {reason}"
-                        ));
-                        continue;
+
+                    let q_false = CustomEnvQuery {
+                        target_terms: vec![read_term, term_factory::not(leaf_term)],
+                        mode: EnvQueryMode::ExactOrBounded,
+                        expected_decision: None,
+                        expect_error: false,
+                        expected_leaves: BTreeMap::from([(leaf_id.clone(), false)]),
+                    };
+                    match run_session_query(
+                        &mut session,
+                        bundle,
+                        env_bundle,
+                        &q_false,
+                        &[],
+                        config,
+                    )
+                    .await?
+                    {
+                        CheckOutcome::Proved { scope } if is_global_proof(&scope) => {
+                            lacc.unsat_false_envs.push(env_sum.clone());
+                            ProofScope::merge_into(&mut lacc.false_scope, scope);
+                        }
+                        CheckOutcome::Proved { scope } => {
+                            lacc.leaf_warnings.push(format!(
+                                "缺陷检查未决 [RedundantTemporalGuard] policy={pid} leaf={leaf_id} @ {env_sum}: {}，无法全局判定恒真",
+                                format_non_global_scope_reason(&scope)
+                            ));
+                        }
+                        CheckOutcome::Counterexample { .. } | CheckOutcome::SymbolicSat { .. } => {}
+                        CheckOutcome::Unknown { reason } => {
+                            lacc.leaf_warnings.push(format!(
+                                "缺陷检查未决 [RedundantTemporalGuard] policy={pid} leaf={leaf_id} @ {env_sum}: {reason}"
+                            ));
+                        }
                     }
-                    TermSat::Sat => {}
-                }
-                static_reach_envs.push(env_sum.clone());
-                let q_rule = CustomEnvQuery {
-                    target_terms: vec![m_r],
-                    mode: EnvQueryMode::ExactOrBounded,
-                    expected_decision: None,
-                    expect_error: false,
-                    expected_leaves: BTreeMap::new(),
-                };
-                match solve_env_custom_query(bundle, env_bundle, &q_rule, config).await {
-                    Ok(CheckOutcome::Proved { scope }) if is_global_proof(&scope) => {
-                        rule_unsat_envs.push(env_sum);
-                        ProofScope::merge_into(&mut rule_scope, scope);
-                    }
-                    Ok(CheckOutcome::Proved { scope }) => {
-                        has_unknown_env = true;
-                        warnings.push(format!(
-                            "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} @ {env_sum}: {BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}），无法全局判定不可满足",
-                            scope.tier_used, scope.history_bound
-                        ));
-                    }
-                    Ok(CheckOutcome::Counterexample { .. } | CheckOutcome::SymbolicSat { .. }) => {}
-                    Ok(CheckOutcome::Unknown { reason }) => {
-                        has_unknown_env = true;
-                        warnings.push(format!(
-                            "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} @ {env_sum}: {reason}"
-                        ));
-                    }
-                    Err(Error::ReplayMismatch { step, detail }) => {
-                        has_unknown_env = true;
-                        warnings.push(format!(
-                            "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} @ {env_sum}: 重放失配（step={step}）: {detail}"
-                        ));
-                    }
-                    Err(err) => return Err(err),
                 }
             }
-            if !rule_unsat_envs.is_empty() {
-                let all_envs = !has_unknown_env && rule_unsat_envs.len() == static_reach_envs.len();
-                findings.push(DefectFinding {
-                    kind: DefectKind::UnsatisfiableTemporalGuard,
-                    severity: if all_envs {
-                        Severity::High
-                    } else {
-                        Severity::Info
-                    },
-                    policy_id: Some(pid.clone()),
-                    leaf_id: None,
-                    envs: rule_unsat_envs,
-                    message: if all_envs {
-                        format!("规则 `{pid}` 的多块时序守卫合取在全部可达环境均不可满足")
-                    } else {
-                        format!("规则 `{pid}` 的多块时序守卫合取在部分可达环境不可满足")
-                    },
-                    proof_scope: rule_scope,
-                    witnesses: Vec::new(),
-                });
-                if all_envs {
-                    continue;
-                }
+            Ok(())
+        }
+        .await;
+        session.shutdown().await;
+        env_res?;
+    }
+
+    let mut findings = Vec::new();
+    for ((pid, referenced), acc) in target_rules.into_iter().zip(accs) {
+        warnings.extend(acc.rule_warnings);
+        if referenced.len() >= 2 && !acc.rule_unsat_envs.is_empty() {
+            let all_envs =
+                !acc.has_unknown_env && acc.rule_unsat_envs.len() == acc.static_reach_envs.len();
+            findings.push(DefectFinding {
+                kind: DefectKind::UnsatisfiableTemporalGuard,
+                severity: if all_envs {
+                    Severity::High
+                } else {
+                    Severity::Info
+                },
+                policy_id: Some(pid.clone()),
+                leaf_id: None,
+                envs: acc.rule_unsat_envs,
+                message: if all_envs {
+                    format!("规则 `{pid}` 的多块时序守卫合取在全部可达环境均不可满足")
+                } else {
+                    format!("规则 `{pid}` 的多块时序守卫合取在部分可达环境不可满足")
+                },
+                proof_scope: acc.rule_scope,
+                witnesses: Vec::new(),
+            });
+            if all_envs {
+                continue;
             }
         }
 
-        for leaf_id in &referenced {
-            let mut reachable_envs: Vec<RequestEnvSummary> = Vec::new();
-            let mut unsat_true_envs: Vec<RequestEnvSummary> = Vec::new();
-            let mut unsat_false_envs: Vec<RequestEnvSummary> = Vec::new();
-            let mut has_unknown_reach_env = false;
-            let mut true_scope: Option<ProofScope> = None;
-            let mut false_scope: Option<ProofScope> = None;
-
-            for env_bundle in bundle.envs() {
-                if !bundle.env_has_decision_sig(env_bundle) {
-                    continue;
-                }
-                let TermType::Record { rty } = env_bundle.symenv().request.context.type_of() else {
-                    continue;
-                };
-                if !rty.contains_key(leaf_id.as_str()) {
-                    continue;
-                }
-                let Some(m_r) = env_bundle.rule_match_term(&pid) else {
-                    continue;
-                };
-                if m_r == Term::from(false) {
-                    continue;
-                }
-                // 在编译期 Term 上通过 Shannon 余因子求精确位置读取前件 Read_{r,l} = M_r[T] XOR M_r[F]。
-                let ctx_term = &env_bundle.symenv().request.context;
-                let read_term = leaf_pivot_read_term(&m_r, ctx_term, leaf_id);
-                if read_term == Term::from(false) {
-                    continue;
-                }
-                let env_sum = env_bundle.env_summary().clone();
-                let read_sat = if referenced.len() == 1 {
-                    static_term_satisfiable(bundle, env_bundle, &read_term, config).await?
-                } else {
-                    match term_satisfiable_in_mode(
-                        bundle,
-                        env_bundle,
-                        &read_term,
-                        EnvQueryMode::ZeroHistory,
-                        config,
-                    )
-                    .await?
-                    {
-                        TermSat::Sat => TermSat::Sat,
-                        TermSat::Unsat => TermSat::Unsat,
-                        TermSat::Unknown(zero_reason)
-                            if zero_reason.starts_with(BOUNDED_PROOF_REASON_PREFIX) =>
-                        {
-                            term_satisfiable_in_mode(
-                                bundle,
-                                env_bundle,
-                                &read_term,
-                                EnvQueryMode::ExactOrBounded,
-                                config,
-                            )
-                            .await?
-                        }
-                        TermSat::Unknown(zero_reason) => TermSat::Unknown(zero_reason),
-                    }
-                };
-                match read_sat {
-                    TermSat::Unsat => continue,
-                    TermSat::Unknown(reason) => {
-                        has_unknown_reach_env = true;
-                        warnings.push(format!(
-                            "缺陷检查未决 [TemporalGuardDegeneracy] policy={pid} leaf={leaf_id} @ {env_sum}: 读取前件可达性检验返回 unknown: {reason}"
-                        ));
-                        continue;
-                    }
-                    TermSat::Sat => {}
-                }
-
-                reachable_envs.push(env_sum.clone());
-
-                let leaf_term = term_factory::record_get(ctx_term.clone(), &Attr::new(leaf_id));
-                let q_true = CustomEnvQuery {
-                    target_terms: vec![read_term.clone(), leaf_term.clone()],
-                    mode: EnvQueryMode::ExactOrBounded,
-                    expected_decision: None,
-                    expect_error: false,
-                    expected_leaves: BTreeMap::from([(leaf_id.clone(), true)]),
-                };
-                match solve_env_custom_query(bundle, env_bundle, &q_true, config).await? {
-                    CheckOutcome::Proved { scope } if is_global_proof(&scope) => {
-                        unsat_true_envs.push(env_sum.clone());
-                        ProofScope::merge_into(&mut true_scope, scope);
-                    }
-                    CheckOutcome::Proved { scope } => {
-                        warnings.push(format!(
-                            "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} leaf={leaf_id} @ {env_sum}: {BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}），无法全局判定不可满足",
-                            scope.tier_used, scope.history_bound
-                        ));
-                    }
-                    CheckOutcome::Counterexample { .. } | CheckOutcome::SymbolicSat { .. } => {}
-                    CheckOutcome::Unknown { reason } => {
-                        warnings.push(format!(
-                            "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} leaf={leaf_id} @ {env_sum}: {reason}"
-                        ));
-                    }
-                }
-
-                let q_false = CustomEnvQuery {
-                    target_terms: vec![read_term, term_factory::not(leaf_term)],
-                    mode: EnvQueryMode::ExactOrBounded,
-                    expected_decision: None,
-                    expect_error: false,
-                    expected_leaves: BTreeMap::from([(leaf_id.clone(), false)]),
-                };
-                match solve_env_custom_query(bundle, env_bundle, &q_false, config).await? {
-                    CheckOutcome::Proved { scope } if is_global_proof(&scope) => {
-                        unsat_false_envs.push(env_sum);
-                        ProofScope::merge_into(&mut false_scope, scope);
-                    }
-                    CheckOutcome::Proved { scope } => {
-                        warnings.push(format!(
-                            "缺陷检查未决 [RedundantTemporalGuard] policy={pid} leaf={leaf_id} @ {env_sum}: {BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}），无法全局判定恒真",
-                            scope.tier_used, scope.history_bound
-                        ));
-                    }
-                    CheckOutcome::Counterexample { .. } | CheckOutcome::SymbolicSat { .. } => {}
-                    CheckOutcome::Unknown { reason } => {
-                        warnings.push(format!(
-                            "缺陷检查未决 [RedundantTemporalGuard] policy={pid} leaf={leaf_id} @ {env_sum}: {reason}"
-                        ));
-                    }
-                }
-            }
-
-            if !unsat_true_envs.is_empty() {
-                let all_envs =
-                    !has_unknown_reach_env && unsat_true_envs.len() == reachable_envs.len();
+        for (leaf_id, lacc) in referenced.into_iter().zip(acc.leaves) {
+            warnings.extend(lacc.leaf_warnings);
+            if !lacc.unsat_true_envs.is_empty() {
+                let all_envs = !lacc.has_unknown_reach_env
+                    && lacc.unsat_true_envs.len() == lacc.reachable_envs.len();
                 findings.push(DefectFinding {
                     kind: DefectKind::UnsatisfiableTemporalGuard,
                     severity: if all_envs {
@@ -543,19 +731,19 @@ async fn check_temporal_guard_degeneracy_into(
                     },
                     policy_id: Some(pid.clone()),
                     leaf_id: Some(leaf_id.clone()),
-                    envs: unsat_true_envs,
+                    envs: lacc.unsat_true_envs,
                     message: if all_envs {
                         format!("规则 `{pid}` 的时序叶 `{leaf_id}` 在全部可达环境均不可满足")
                     } else {
                         format!("规则 `{pid}` 的时序叶 `{leaf_id}` 在部分可达环境不可满足")
                     },
-                    proof_scope: true_scope,
+                    proof_scope: lacc.true_scope,
                     witnesses: Vec::new(),
                 });
             }
-            if !unsat_false_envs.is_empty() {
-                let all_envs =
-                    !has_unknown_reach_env && unsat_false_envs.len() == reachable_envs.len();
+            if !lacc.unsat_false_envs.is_empty() {
+                let all_envs = !lacc.has_unknown_reach_env
+                    && lacc.unsat_false_envs.len() == lacc.reachable_envs.len();
                 findings.push(DefectFinding {
                     kind: DefectKind::RedundantTemporalGuard,
                     severity: if all_envs {
@@ -565,7 +753,7 @@ async fn check_temporal_guard_degeneracy_into(
                     },
                     policy_id: Some(pid.clone()),
                     leaf_id: Some(leaf_id.clone()),
-                    envs: unsat_false_envs,
+                    envs: lacc.unsat_false_envs,
                     message: if all_envs {
                         format!(
                             "规则 `{pid}` 的时序叶 `{leaf_id}` 在全部可达环境恒为真（冗余守卫）"
@@ -573,7 +761,7 @@ async fn check_temporal_guard_degeneracy_into(
                     } else {
                         format!("规则 `{pid}` 的时序叶 `{leaf_id}` 在部分可达环境恒为真")
                     },
-                    proof_scope: false_scope,
+                    proof_scope: lacc.false_scope,
                     witnesses: Vec::new(),
                 });
             }
@@ -612,11 +800,10 @@ async fn check_cross_partition_state_bleed_into(
             CheckOutcome::Proved { scope } if is_global_proof(&scope) => {}
             CheckOutcome::Proved { scope } => {
                 warnings.push(format!(
-                    "缺陷检查未决 [CrossPartitionStateBleed] @ {}（期望隔离键 [{}]）: {BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}），无法全局排除跨分区状态泄漏",
+                    "缺陷检查未决 [CrossPartitionStateBleed] @ {}（期望隔离键 [{}]）: {}，无法全局排除跨分区状态泄漏",
                     env_bundle.env_summary(),
                     key_desc.join(", "),
-                    scope.tier_used,
-                    scope.history_bound
+                    format_non_global_scope_reason(&scope),
                 ));
             }
             CheckOutcome::Counterexample { witness } => {
@@ -678,6 +865,16 @@ pub async fn check_unconditional_permit_bypass(
     check_unconditional_permit_bypass_into(bundle, exemptions, config, &mut warnings).await
 }
 
+struct PreparedBypassRule<'a> {
+    rg_idx: usize,
+    r_g: &'a Policy,
+    rg_id: String,
+    m_g: Term,
+    proj: LinearLeafProjection,
+    has_exemptions: bool,
+    exempt_disj: Term,
+}
+
 async fn check_unconditional_permit_bypass_into(
     bundle: &CompiledDogwoodBundle,
     exemptions: &[StaticExemptionDecl],
@@ -694,184 +891,365 @@ async fn check_unconditional_permit_bypass_into(
         .map(|l| l.id.as_str())
         .collect();
 
-    let mut guarded_permits: Vec<&Policy> = Vec::new();
-    let mut unconditional_permits: Vec<&Policy> = Vec::new();
+    let mut guarded_permits: Vec<(&Policy, String, Vec<String>)> = Vec::new();
+    let mut guarded_ids: BTreeSet<String> = BTreeSet::new();
+    let mut unconditional_permits: Vec<(&Policy, String)> = Vec::new();
     for p in bundle.lowered().as_cedar().policies() {
         if p.effect() != Effect::Permit {
             continue;
         }
-        if collect_referenced_leaves(p, &leaf_ids).is_empty() {
-            unconditional_permits.push(p);
+        let pid = p.id().to_string();
+        let leaves = collect_referenced_leaves(p, &leaf_ids);
+        if leaves.is_empty() {
+            unconditional_permits.push((p, pid));
         } else {
-            guarded_permits.push(p);
+            guarded_ids.insert(pid.clone());
+            guarded_permits.push((p, pid, leaves));
         }
     }
     if guarded_permits.is_empty() || unconditional_permits.is_empty() {
         return Ok(Vec::new());
     }
 
-    let oracle = DualOracle::new(bundle, config);
-    let mut findings = Vec::new();
+    let mut per_rule_findings: Vec<Vec<DefectFinding>> = vec![Vec::new(); guarded_permits.len()];
+    let mut per_rule_warnings: Vec<Vec<String>> = vec![Vec::new(); guarded_permits.len()];
 
-    for r_g in guarded_permits {
-        let rg_id = r_g.id().to_string();
-        let rg_leaves = collect_referenced_leaves(r_g, &leaf_ids);
-        let scope_only_g = synthesize_scope_only_policy(r_g)?;
-        let pset_without_rg = build_policyset_without(bundle.lowered().as_cedar(), &rg_id)?;
+    for env_bundle in bundle.envs() {
+        if !bundle.env_has_decision_sig(env_bundle) {
+            continue;
+        }
+        let applicable_uncond: Vec<(&Policy, &str, Term)> = unconditional_permits
+            .iter()
+            .filter_map(|(p, pid)| {
+                let m = env_bundle.rule_match_term(pid)?;
+                (m != Term::from(false)).then_some((*p, pid.as_str(), m))
+            })
+            .collect();
+        if applicable_uncond.is_empty() {
+            continue;
+        }
 
-        for env_bundle in bundle.envs() {
-            if !bundle.env_has_decision_sig(env_bundle) {
-                continue;
-            }
-            let Some(m_g) = env_bundle.rule_match_term(&rg_id) else {
+        // 对比集剥离全部读取时序叶的 permit 规则（保留全部 forbid 与纯静态 permit），
+        // 且按 RequestEnv 外提一次构造决策 Term（落实 P1-2 / P2-1）。
+        let rule_entries = collect_compiled_rule_entries(env_bundle);
+        let a_static = subset_decision_term_from_entries(
+            &rule_entries,
+            |id| !guarded_ids.contains(id),
+            config.decision_mode,
+        );
+        let a_static_has_leaf = term_mentions_temporal_leaf(&a_static, env_bundle, bundle);
+        let a_p = env_bundle.decision_term(config.decision_mode).clone();
+        let ctx_term = &env_bundle.symenv().request.context;
+
+        let mut prepared: Vec<PreparedBypassRule<'_>> = Vec::new();
+        let mut registered: Vec<Term> = Vec::new();
+        let mut seen_reg: BTreeSet<Term> = BTreeSet::new();
+        push_unique_bool_term(&mut registered, &mut seen_reg, a_static.clone());
+        push_unique_bool_term(&mut registered, &mut seen_reg, a_p.clone());
+        for (_, _, m_b) in &applicable_uncond {
+            push_unique_bool_term(&mut registered, &mut seen_reg, m_b.clone());
+        }
+
+        for (rg_idx, (r_g, rg_id, rg_leaves)) in guarded_permits.iter().enumerate() {
+            let Some(m_g) = env_bundle.rule_match_term(rg_id) else {
                 continue;
             };
             if m_g == Term::from(false) {
                 continue;
             }
-            // 用编译期 Term 布尔析取消元求精确静态投影 S_g = exists b. M_{r_g}（落实 C-4）。
-            let s_g = if rg_leaves.len() <= 6 {
-                existential_project_leaves(&m_g, &env_bundle.symenv().request.context, &rg_leaves)
-            } else {
-                bundle.compile_policy_match_term(&scope_only_g, env_bundle.env())?
-            };
-            if s_g == Term::from(false) {
+            // 以 O(|M_r|) 线性极性消元 + 自由布尔 Term::Var 替换时序叶（废除 2^k 复制与 6 叶硬截断）。
+            let proj =
+                project_leaves_linear(&m_g, ctx_term, rg_leaves, &format!("__dw_byp_r{rg_idx}_"));
+            if proj.term == Term::from(false) {
                 continue;
             }
-            let applicable_uncond: Vec<&Policy> = unconditional_permits
-                .iter()
-                .copied()
-                .filter(|p| env_bundle.rule_match_term(p.id().as_ref()) != Some(Term::from(false)))
-                .collect();
-            if applicable_uncond.is_empty() {
-                continue;
-            }
-
-            let guard_failed = term_factory::and(s_g.clone(), term_factory::not(m_g));
-            let a_rest = bundle.compile_pset_decision_term(
-                &pset_without_rg,
-                env_bundle.env(),
-                config.decision_mode,
-            )?;
-            let env_sum = env_bundle.env_summary().clone();
-
-            // 1. 检查全覆盖遮蔽：S_g && !T_g && !A_{P \ {r_g}} 全局 UNSAT，且 S_g && !T_g 可满足。
-            let full_shadow_formula =
-                term_factory::and(guard_failed.clone(), term_factory::not(a_rest.clone()));
-            if let Some(scope) = oracle.over_unsat(&env_sum, &full_shadow_formula).await? {
-                let fail_sat_q = CustomEnvQuery {
-                    target_terms: vec![
-                        guard_failed.clone(),
-                        env_bundle.decision_term(config.decision_mode).clone(),
-                    ],
-                    mode: EnvQueryMode::ZeroHistory,
-                    expected_decision: Some(DecisionKind::Allow),
-                    expect_error: false,
-                    expected_leaves: BTreeMap::new(),
-                };
-                let mut outcome =
-                    solve_env_custom_query(bundle, env_bundle, &fail_sat_q, config).await?;
-                if matches!(outcome, CheckOutcome::Proved { .. }) {
-                    let q2 = CustomEnvQuery {
-                        mode: EnvQueryMode::ExactOrBounded,
-                        ..fail_sat_q
-                    };
-                    outcome = solve_env_custom_query(bundle, env_bundle, &q2, config).await?;
-                }
-                match classify_full_shadow_bypass_outcome(&rg_id, env_sum, scope, outcome) {
-                    FullShadowOutcome::Bypass(finding) => {
-                        findings.push(*finding);
-                        continue;
-                    }
-                    FullShadowOutcome::Inconclusive(warning) => {
-                        warnings.push(warning);
-                        continue;
-                    }
-                    FullShadowOutcome::NoBypass => continue,
+            let mut has_exemptions = false;
+            let mut exempt_disj = Term::from(false);
+            for (r_b, rb_id, m_b) in &applicable_uncond {
+                if is_exemption_declared(exemptions, rg_id, rb_id, r_g, r_b) {
+                    has_exemptions = true;
+                    exempt_disj = term_factory::or(exempt_disj, m_b.clone());
                 }
             }
-
-            // 2. 检查局部无状态旁路：逐条无条件 permit 检查 S_g && !T_g && M_bypass && A_P。
-            for r_bypass in applicable_uncond {
-                let rb_id = r_bypass.id().to_string();
-                let m_bypass = env_bundle
-                    .rule_match_term(&rb_id)
-                    .unwrap_or_else(|| Term::from(false));
-                let target_terms = vec![
-                    guard_failed.clone(),
-                    m_bypass,
-                    a_rest.clone(),
-                    env_bundle.decision_term(config.decision_mode).clone(),
-                ];
-                let q_zero = CustomEnvQuery {
-                    target_terms: target_terms.clone(),
-                    mode: EnvQueryMode::ZeroHistory,
-                    expected_decision: Some(DecisionKind::Allow),
-                    expect_error: false,
-                    expected_leaves: BTreeMap::new(),
-                };
-                let mut outcome =
-                    solve_env_custom_query(bundle, env_bundle, &q_zero, config).await?;
-                if matches!(outcome, CheckOutcome::Proved { .. }) {
-                    let q_full = CustomEnvQuery {
-                        mode: EnvQueryMode::ExactOrBounded,
-                        ..q_zero
-                    };
-                    outcome = solve_env_custom_query(bundle, env_bundle, &q_full, config).await?;
-                }
-                match outcome {
-                    CheckOutcome::Counterexample { witness } => {
-                        let exempted =
-                            is_exemption_declared(exemptions, &rg_id, &rb_id, r_g, r_bypass);
-                        findings.push(DefectFinding {
-                            kind: DefectKind::UnconditionalPermitBypassingTemporalGuard,
-                            severity: if exempted { Severity::Info } else { Severity::Medium },
-                            policy_id: Some(rg_id.clone()),
-                            leaf_id: None,
-                            envs: vec![env_sum.clone()],
-                            message: if exempted {
-                                format!(
-                                    "无条件规则 `{rb_id}` 在局部域绕过带时序护栏的规则 `{rg_id}`（已在 static_exemptions 显式声明豁免）"
-                                )
-                            } else {
-                                format!(
-                                    "无条件规则 `{rb_id}` 在局部域绕过带时序护栏的规则 `{rg_id}`，且未在 static_exemptions 显式声明豁免"
-                                )
-                            },
-                            proof_scope: None,
-                            witnesses: vec![witness],
-                        });
-                    }
-                    CheckOutcome::SymbolicSat { scope, witness, .. } => {
-                        let exempted =
-                            is_exemption_declared(exemptions, &rg_id, &rb_id, r_g, r_bypass);
-                        findings.push(DefectFinding {
-                            kind: DefectKind::UnconditionalPermitBypassingTemporalGuard,
-                            severity: if exempted { Severity::Info } else { Severity::Medium },
-                            policy_id: Some(rg_id.clone()),
-                            leaf_id: None,
-                            envs: vec![env_sum.clone()],
-                            message: format!(
-                                "无条件规则 `{rb_id}` 存在绕过带时序护栏规则 `{rg_id}` 的符号旁路模型"
-                            ),
-                            proof_scope: Some(scope),
-                            witnesses: witness.into_iter().collect(),
-                        });
-                    }
-                    CheckOutcome::Proved { .. } => {}
-                    CheckOutcome::Unknown { reason } => {
-                        warnings.push(format!(
-                            "缺陷检查未决 [UnconditionalPermitBypassingTemporalGuard] policy={rg_id} bypass={rb_id} @ {env_sum}: {reason}"
-                        ));
-                    }
-                }
+            push_unique_bool_term(&mut registered, &mut seen_reg, m_g.clone());
+            push_unique_bool_term(&mut registered, &mut seen_reg, proj.term.clone());
+            for (_, var_term) in &proj.free_vars {
+                push_unique_bool_term(&mut registered, &mut seen_reg, var_term.clone());
             }
+            prepared.push(PreparedBypassRule {
+                rg_idx,
+                r_g,
+                rg_id: rg_id.clone(),
+                m_g,
+                proj,
+                has_exemptions,
+                exempt_disj,
+            });
         }
+
+        if prepared.is_empty() {
+            continue;
+        }
+
+        let env_sum = env_bundle.env_summary().clone();
+        let mut session = Box::pin(EnvCustomQuerySession::new(
+            bundle,
+            env_bundle,
+            &registered,
+            config,
+        ))
+        .await?;
+        let env_res: Result<()> = async {
+            for item in prepared {
+                let rg_findings = &mut per_rule_findings[item.rg_idx];
+                let rg_warnings = &mut per_rule_warnings[item.rg_idx];
+                let not_mg = term_factory::not(item.m_g.clone());
+
+                // 1. 检查全覆盖遮蔽：S_g && !M_g && !A_static 全局 UNSAT；
+                //    命中后仍须扣除 static_exemptions 白名单谓词。
+                let full_shadow_mode = if item.proj.free_vars.is_empty() && a_static_has_leaf {
+                    EnvQueryMode::ExactOrBounded
+                } else {
+                    EnvQueryMode::OverApproxTier1
+                };
+                let full_shadow_q = CustomEnvQuery {
+                    target_terms: vec![
+                        item.proj.term.clone(),
+                        not_mg.clone(),
+                        term_factory::not(a_static.clone()),
+                    ],
+                    mode: full_shadow_mode,
+                    expected_decision: None,
+                    expect_error: false,
+                    expected_leaves: BTreeMap::new(),
+                };
+                let full_shadow_scope = match run_session_query(
+                    &mut session,
+                    bundle,
+                    env_bundle,
+                    &full_shadow_q,
+                    &[],
+                    config,
+                )
+                .await
+                {
+                    Ok(CheckOutcome::Proved { scope }) if is_global_proof(&scope) => Some(scope),
+                    Ok(_) | Err(Error::ReplayMismatch { .. }) => None,
+                    Err(err) => return Err(err),
+                };
+
+                if let Some(scope) = full_shadow_scope {
+                    if item.has_exemptions {
+                        let unexempted_base = [
+                            not_mg.clone(),
+                            term_factory::not(item.exempt_disj.clone()),
+                            a_p.clone(),
+                        ];
+                        let unexempted_outcome = solve_projected_witness_with_session(
+                            &mut session,
+                            bundle,
+                            env_bundle,
+                            &item.proj,
+                            &unexempted_base,
+                            Some(DecisionKind::Allow),
+                            config,
+                        )
+                        .await?;
+                        match classify_full_shadow_bypass_outcome(
+                            &item.rg_id,
+                            env_sum.clone(),
+                            scope.clone(),
+                            unexempted_outcome,
+                        ) {
+                            FullShadowOutcome::Bypass(finding) => {
+                                rg_findings.push(*finding);
+                                continue;
+                            }
+                            FullShadowOutcome::Inconclusive(warning) => {
+                                rg_warnings.push(warning);
+                                continue;
+                            }
+                            FullShadowOutcome::NoBypass => {
+                                // 全部被遮蔽请求均命中 static_exemptions 显式白名单：验证可达后降级为 Info。
+                                let full_base = [not_mg.clone(), a_p.clone()];
+                                let full_outcome = solve_projected_witness_with_session(
+                                    &mut session,
+                                    bundle,
+                                    env_bundle,
+                                    &item.proj,
+                                    &full_base,
+                                    Some(DecisionKind::Allow),
+                                    config,
+                                )
+                                .await?;
+                                match classify_full_shadow_bypass_outcome_with_exemption(
+                                    &item.rg_id,
+                                    env_sum.clone(),
+                                    scope,
+                                    full_outcome,
+                                    true,
+                                ) {
+                                    FullShadowOutcome::Bypass(finding) => {
+                                        rg_findings.push(*finding);
+                                        continue;
+                                    }
+                                    FullShadowOutcome::Inconclusive(warning) => {
+                                        rg_warnings.push(warning);
+                                        continue;
+                                    }
+                                    FullShadowOutcome::NoBypass => continue,
+                                }
+                            }
+                        }
+                    }
+
+                    let full_base = [not_mg.clone(), a_p.clone()];
+                    let outcome = solve_projected_witness_with_session(
+                        &mut session,
+                        bundle,
+                        env_bundle,
+                        &item.proj,
+                        &full_base,
+                        Some(DecisionKind::Allow),
+                        config,
+                    )
+                    .await?;
+                    match classify_full_shadow_bypass_outcome(
+                        &item.rg_id,
+                        env_sum.clone(),
+                        scope,
+                        outcome,
+                    ) {
+                        FullShadowOutcome::Bypass(finding) => {
+                            rg_findings.push(*finding);
+                            continue;
+                        }
+                        FullShadowOutcome::Inconclusive(warning) => {
+                            rg_warnings.push(warning);
+                            continue;
+                        }
+                        FullShadowOutcome::NoBypass => continue,
+                    }
+                }
+
+                // 2. 检查局部无状态旁路：逐条无条件 permit 复用当前环境持久化会话检查 S_g && !M_g && M_bypass && A_static && A_P。
+                for (r_bypass, rb_id, m_bypass) in &applicable_uncond {
+                    let base_terms = [
+                        not_mg.clone(),
+                        m_bypass.clone(),
+                        a_static.clone(),
+                        a_p.clone(),
+                    ];
+                    let outcome = solve_projected_witness_with_session(
+                        &mut session,
+                        bundle,
+                        env_bundle,
+                        &item.proj,
+                        &base_terms,
+                        Some(DecisionKind::Allow),
+                        config,
+                    )
+                    .await?;
+                    match outcome {
+                        CheckOutcome::Counterexample { witness } => {
+                            let exempted = is_exemption_declared(
+                                exemptions,
+                                &item.rg_id,
+                                rb_id,
+                                item.r_g,
+                                r_bypass,
+                            );
+                            rg_findings.push(DefectFinding {
+                                kind: DefectKind::UnconditionalPermitBypassingTemporalGuard,
+                                severity: if exempted {
+                                    Severity::Info
+                                } else {
+                                    Severity::Medium
+                                },
+                                policy_id: Some(item.rg_id.clone()),
+                                leaf_id: None,
+                                envs: vec![env_sum.clone()],
+                                message: if exempted {
+                                    format!(
+                                        "无条件规则 `{rb_id}` 在局部域绕过带时序护栏的规则 `{}`（已在 static_exemptions 显式声明豁免）",
+                                        item.rg_id
+                                    )
+                                } else {
+                                    format!(
+                                        "无条件规则 `{rb_id}` 在局部域绕过带时序护栏的规则 `{}`，且未在 static_exemptions 显式声明豁免",
+                                        item.rg_id
+                                    )
+                                },
+                                proof_scope: None,
+                                witnesses: vec![witness],
+                            });
+                        }
+                        CheckOutcome::SymbolicSat { scope, witness, .. } => {
+                            let exempted = is_exemption_declared(
+                                exemptions,
+                                &item.rg_id,
+                                rb_id,
+                                item.r_g,
+                                r_bypass,
+                            );
+                            rg_findings.push(DefectFinding {
+                                kind: DefectKind::UnconditionalPermitBypassingTemporalGuard,
+                                severity: if exempted {
+                                    Severity::Info
+                                } else {
+                                    Severity::Medium
+                                },
+                                policy_id: Some(item.rg_id.clone()),
+                                leaf_id: None,
+                                envs: vec![env_sum.clone()],
+                                message: format!(
+                                    "无条件规则 `{rb_id}` 存在绕过带时序护栏规则 `{}` 的符号旁路模型",
+                                    item.rg_id
+                                ),
+                                proof_scope: Some(scope),
+                                witnesses: witness.into_iter().collect(),
+                            });
+                        }
+                        CheckOutcome::Proved { scope } if is_global_proof(&scope) => {}
+                        CheckOutcome::Proved { scope } => {
+                            rg_warnings.push(format!(
+                                "缺陷检查未决 [UnconditionalPermitBypassingTemporalGuard] policy={} bypass={rb_id} @ {env_sum}: {}",
+                                item.rg_id,
+                                format_non_global_scope_reason(&scope)
+                            ));
+                        }
+                        CheckOutcome::Unknown { reason } => {
+                            rg_warnings.push(format!(
+                                "缺陷检查未决 [UnconditionalPermitBypassingTemporalGuard] policy={} bypass={rb_id} @ {env_sum}: {reason}",
+                                item.rg_id
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+        session.shutdown().await;
+        env_res?;
+    }
+
+    let mut findings = Vec::new();
+    for (rf, rw) in per_rule_findings.into_iter().zip(per_rule_warnings) {
+        findings.extend(rf);
+        warnings.extend(rw);
     }
     Ok(findings)
 }
 
-/// 缺陷 #5：重跑 lowering 得到 $P_{-f}$ 并双向验证被遮蔽 `forbid`。
+struct ForbidCheckState {
+    id: String,
+    alive: bool,
+    has_unique_non_opt: bool,
+    best_scope: Option<ProofScope>,
+}
+
+/// 缺陷 #5：直接对比已编译决策项 $A_P$ 与 $A_{P \setminus \{f\}}$ 验证被遮蔽 `forbid`（复用单环境持久化会话）。
 pub async fn check_shadowed_forbid(
     bundle: &CompiledDogwoodBundle,
     config: &AnalysisConfig,
@@ -896,34 +1274,172 @@ async fn check_shadowed_forbid_into(
         return Ok(Vec::new());
     }
 
-    let mut findings = Vec::new();
-    for f_pol in forbids {
+    let has_source_ctx = bundle.source_context().is_some();
+    let mut states: Vec<ForbidCheckState> = Vec::with_capacity(forbids.len());
+    for f_pol in &forbids {
         let f_id = f_pol.id().to_string();
-        let shadowed_scope = check_single_forbid_shadowed(bundle, &f_id, config, warnings).await?;
-        if let Some(scope) = shadowed_scope {
-            let scope_only = synthesize_scope_only_policy(f_pol)?;
-            let mut envs: Vec<RequestEnvSummary> = Vec::new();
-            for e in bundle.envs() {
-                if !bundle.env_has_decision_sig(e) {
-                    continue;
+        let unique_non_opt = forbid_unique_non_optional_providers(bundle, &f_id);
+        let has_unique_non_opt = !unique_non_opt.is_empty();
+        let alive = if has_unique_non_opt && !has_source_ctx {
+            warnings.push(format!(
+                "缺陷检查未决 [ShadowedForbid] policy={f_id}: 缺少源码上下文，且移除该 forbid 会消除独有的非可选 Provider [{}]，其 pre-Cedar fail-closed 报错可能改变授权结果，已保守跳过判定",
+                unique_non_opt.join(", ")
+            ));
+            false
+        } else {
+            true
+        };
+        states.push(ForbidCheckState {
+            id: f_id,
+            alive,
+            has_unique_non_opt,
+            best_scope: None,
+        });
+    }
+
+    let zero_scope =
+        ProofScope::from_config(config, ProviderModelTier::None, TierLevel::Tier0ZeroHistory)
+            .with_bound_certificate(Some(BoundCertificate::ZeroHistory));
+    let zero_scope_is_global = is_global_proof(&zero_scope);
+
+    for env_bundle in bundle.envs() {
+        if !bundle.env_has_decision_sig(env_bundle) {
+            continue;
+        }
+        if !states.iter().any(|s| s.alive) {
+            break;
+        }
+        let rule_entries = collect_compiled_rule_entries(env_bundle);
+        let a_orig = env_bundle.decision_term(config.decision_mode).clone();
+
+        let mut pending: Vec<(usize, Term)> = Vec::new();
+        let mut registered: Vec<Term> = Vec::new();
+        let mut seen_reg: BTreeSet<Term> = BTreeSet::new();
+
+        for (idx, state) in states.iter_mut().enumerate() {
+            if !state.alive {
+                continue;
+            }
+            let f_active = rule_entries
+                .iter()
+                .find(|(id, _, _, _)| *id == state.id.as_str())
+                .is_some_and(|(_, _, m_f, err_f)| {
+                    *m_f != Term::from(false)
+                        || (config.decision_mode == DecisionMode::HostStrict
+                            && *err_f != Term::from(false))
+                });
+            if !f_active {
+                if zero_scope_is_global {
+                    ProofScope::merge_into(&mut state.best_scope, zero_scope.clone());
+                } else {
+                    state.alive = false;
                 }
-                if bundle.compile_policy_match_term(&scope_only, e.env())? != Term::from(false) {
-                    envs.push(e.env_summary().clone());
+                continue;
+            }
+            let a_without = subset_decision_term_from_entries(
+                &rule_entries,
+                |id| id != state.id.as_str(),
+                config.decision_mode,
+            );
+            let xor_term = term_factory::not(term_factory::eq(a_orig.clone(), a_without));
+            if xor_term == Term::from(false) {
+                if zero_scope_is_global {
+                    ProofScope::merge_into(&mut state.best_scope, zero_scope.clone());
+                } else {
+                    state.alive = false;
+                }
+                continue;
+            }
+            push_unique_bool_term(&mut registered, &mut seen_reg, xor_term.clone());
+            pending.push((idx, xor_term));
+        }
+
+        if pending.is_empty() {
+            continue;
+        }
+
+        let env_sum = env_bundle.env_summary().clone();
+        let mut session = Box::pin(EnvCustomQuerySession::new(
+            bundle,
+            env_bundle,
+            &registered,
+            config,
+        ))
+        .await?;
+        let env_res: Result<()> = async {
+            for (idx, xor_term) in pending {
+                let q = CustomEnvQuery {
+                    target_terms: vec![xor_term],
+                    mode: EnvQueryMode::ExactOrBounded,
+                    expected_decision: None,
+                    expect_error: false,
+                    expected_leaves: BTreeMap::new(),
+                };
+                match run_session_query(&mut session, bundle, env_bundle, &q, &[], config).await {
+                    Ok(CheckOutcome::Proved { scope }) if is_global_proof(&scope) => {
+                        ProofScope::merge_into(&mut states[idx].best_scope, scope);
+                    }
+                    Ok(_) => {
+                        states[idx].alive = false;
+                    }
+                    Err(Error::ReplayMismatch { step, detail }) => {
+                        states[idx].alive = false;
+                        warnings.push(format!(
+                            "缺陷检查未决 [ShadowedForbid] policy={} @ {env_sum}: 重放失配（step={step}）: {detail}",
+                            states[idx].id
+                        ));
+                    }
+                    Err(err) => return Err(err),
                 }
             }
-            findings.push(DefectFinding {
-                kind: DefectKind::ShadowedForbid,
-                severity: Severity::Medium,
-                policy_id: Some(f_id.clone()),
-                leaf_id: None,
-                envs,
-                message: format!(
-                    "forbid 规则 `{f_id}` 被遮蔽或不可达：移除该规则后策略集在全部适用环境上授权等价"
-                ),
-                proof_scope: Some(scope),
-                witnesses: Vec::new(),
-            });
+            Ok(())
         }
+        .await;
+        session.shutdown().await;
+        env_res?;
+    }
+
+    let mut findings = Vec::new();
+    for (f_pol, mut state) in forbids.into_iter().zip(states) {
+        if !state.alive {
+            continue;
+        }
+        let Some(mut scope) = state.best_scope.take() else {
+            continue;
+        };
+        if state.has_unique_non_opt {
+            // 仅当该 forbid 持有独有非可选 Provider 且所有适用环境决策项均等价时，
+            // 才通过源码重 lowering 复核 pre-Cedar fail-closed 报错差异。
+            let Some(src_scope) =
+                check_single_forbid_shadowed_with_source(bundle, &state.id, config).await?
+            else {
+                continue;
+            };
+            scope = src_scope;
+        }
+        let scope_only = synthesize_scope_only_policy(f_pol)?;
+        let mut envs: Vec<RequestEnvSummary> = Vec::new();
+        for e in bundle.envs() {
+            if !bundle.env_has_decision_sig(e) {
+                continue;
+            }
+            if bundle.compile_policy_match_term(&scope_only, e.env())? != Term::from(false) {
+                envs.push(e.env_summary().clone());
+            }
+        }
+        findings.push(DefectFinding {
+            kind: DefectKind::ShadowedForbid,
+            severity: Severity::Medium,
+            policy_id: Some(state.id.clone()),
+            leaf_id: None,
+            envs,
+            message: format!(
+                "forbid 规则 `{}` 被遮蔽或不可达：移除该规则后策略集在全部适用环境上授权等价",
+                state.id
+            ),
+            proof_scope: Some(scope),
+            witnesses: Vec::new(),
+        });
     }
     Ok(findings)
 }
@@ -962,6 +1478,7 @@ async fn check_response_based_rate_limit_race_with_keys(
     if quota_rules.is_empty() {
         return Ok(Vec::new());
     }
+    validate_quota_rule_actions(bundle, quota_rules)?;
     let mut findings = Vec::new();
     for rule in quota_rules {
         for env_bundle in bundle.envs() {
@@ -986,13 +1503,12 @@ async fn check_response_based_rate_limit_race_with_keys(
                 CheckOutcome::Proved { scope } if is_global_proof(&scope) => {}
                 CheckOutcome::Proved { scope } => {
                     warnings.push(format!(
-                        "缺陷检查未决 [ResponseBasedRateLimitRace] action=`{}` @ {}（上限 {}，窗口 {}s）: {BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}），无法全局排除配额竞态",
+                        "缺陷检查未决 [ResponseBasedRateLimitRace] action=`{}` @ {}（上限 {}，窗口 {}s）: {}，无法全局排除配额竞态",
                         rule.request_action,
                         env_bundle.env_summary(),
                         rule.intended_limit,
                         rule.window_secs,
-                        scope.tier_used,
-                        scope.history_bound
+                        format_non_global_scope_reason(&scope),
                     ));
                 }
                 CheckOutcome::Counterexample { witness } => {
@@ -1082,7 +1598,12 @@ async fn check_identity_dimension(
                 expected_isolation_keys: perimeter.expected_isolation_keys.clone(),
                 extra_cedar_terms: vec![term_factory::not(trusted_id)],
                 approval_trusted_orgs: perimeter.identity.trusted_orgs.clone(),
-                approval_trusted_org_attr: perimeter.identity.trusted_org_attr.clone(),
+                approval_trusted_org_attr: perimeter
+                    .identity
+                    .trusted_org_attr
+                    .as_deref()
+                    .map(|s| strip_leading_principal_prefix(s).to_string())
+                    .filter(|s| !s.is_empty()),
             };
             solve_flow_perimeter_query(bundle, env_bundle, &spec, config).await?
         } else {
@@ -1100,15 +1621,14 @@ async fn check_identity_dimension(
             solve_env_custom_query(bundle, env_bundle, &q, config).await?
         };
 
-        match outcome {
-            CheckOutcome::Proved { scope } => ProofScope::merge_into(&mut best_scope, scope),
-            other => violations.push(PerimeterViolation {
-                dimension: PerimeterDimension::Identity,
-                env: env_sum,
-                message: "允许的请求主体不属于受信任组织且缺少有效委托前提".into(),
-                outcome: other,
-            }),
-        }
+        record_perimeter_outcome(
+            PerimeterDimension::Identity,
+            env_sum,
+            outcome,
+            "允许的请求主体不属于受信任组织且缺少有效委托前提",
+            &mut best_scope,
+            violations,
+        );
     }
     if let Some(scope) = best_scope {
         dimension_scopes.insert(PerimeterDimension::Identity.to_string(), scope);
@@ -1142,15 +1662,15 @@ async fn check_resource_dimension(
             expect_error: false,
             expected_leaves: BTreeMap::new(),
         };
-        match solve_env_custom_query(bundle, env_bundle, &q, config).await? {
-            CheckOutcome::Proved { scope } => ProofScope::merge_into(&mut best_scope, scope),
-            other => violations.push(PerimeterViolation {
-                dimension: PerimeterDimension::Resource,
-                env: env_sum,
-                message: "允许的请求访问了非受信任所有者资源且未命中只读公开白名单".into(),
-                outcome: other,
-            }),
-        }
+        let outcome = solve_env_custom_query(bundle, env_bundle, &q, config).await?;
+        record_perimeter_outcome(
+            PerimeterDimension::Resource,
+            env_sum,
+            outcome,
+            "允许的请求访问了非受信任所有者资源且未命中只读公开白名单",
+            &mut best_scope,
+            violations,
+        );
     }
     if let Some(scope) = best_scope {
         dimension_scopes.insert(PerimeterDimension::Resource.to_string(), scope);
@@ -1217,18 +1737,32 @@ async fn check_network_dimension(
     }
 
     // 1. 检查未列入 trusted_providers 白名单的外部 Provider 调用。
+    //    将与 Provider 无关的 Allow 可满足性查询外提至 RequestEnv 层，每环境至多执行一次（P2-4）。
     if !net.trusted_providers.is_empty() || net.block_all_providers {
+        let untrusted_providers: Vec<(&str, String)> = bundle
+            .lowered()
+            .provider_fields()
+            .filter_map(|pf| {
+                let pname = pf.invocation.key();
+                if net.trusted_providers.iter().any(|tp| tp == &pname) {
+                    None
+                } else {
+                    Some((pf.id.as_str(), pname))
+                }
+            })
+            .collect();
         let mut untrusted_by_env = false;
-        for pf in bundle.lowered().provider_fields() {
-            let pname = pf.invocation.key();
-            if net.trusted_providers.iter().any(|tp| tp == &pname) {
-                continue;
-            }
+        if !untrusted_providers.is_empty() {
             for env_bundle in bundle.envs() {
                 if !bundle.env_has_decision_sig(env_bundle) {
                     continue;
                 }
-                if !env_has_provider_field(env_bundle, &pf.id) {
+                let env_untrusted: Vec<&str> = untrusted_providers
+                    .iter()
+                    .filter(|(fid, _)| env_has_provider_field(env_bundle, fid))
+                    .map(|(_, pname)| pname.as_str())
+                    .collect();
+                if env_untrusted.is_empty() {
                     continue;
                 }
                 untrusted_by_env = true;
@@ -1241,16 +1775,36 @@ async fn check_network_dimension(
                 };
                 match solve_env_custom_query(bundle, env_bundle, &q, config).await? {
                     CheckOutcome::Proved { scope } => {
-                        ProofScope::merge_into(&mut best_scope, scope);
+                        let global = is_global_proof(&scope);
+                        ProofScope::merge_into(&mut best_scope, scope.clone());
+                        if !global {
+                            violations.push(PerimeterViolation {
+                                dimension: PerimeterDimension::Network,
+                                env: env_bundle.env_summary().clone(),
+                                message: format!(
+                                    "{}（涉及未列入 trusted_providers 的 Provider [{}]）",
+                                    format_inconclusive_perimeter_message(
+                                        PerimeterDimension::Network,
+                                        &scope
+                                    ),
+                                    env_untrusted.join(", ")
+                                ),
+                                outcome: CheckOutcome::Proved { scope },
+                            });
+                        }
                     }
-                    other => violations.push(PerimeterViolation {
-                        dimension: PerimeterDimension::Network,
-                        env: env_bundle.env_summary().clone(),
-                        message: format!(
-                            "允许的请求触发未列入 trusted_providers 白名单的 Provider `{pname}`"
-                        ),
-                        outcome: other,
-                    }),
+                    other => {
+                        for pname in env_untrusted {
+                            violations.push(PerimeterViolation {
+                                dimension: PerimeterDimension::Network,
+                                env: env_bundle.env_summary().clone(),
+                                message: format!(
+                                    "允许的请求触发未列入 trusted_providers 白名单的 Provider `{pname}`"
+                                ),
+                                outcome: other.clone(),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1290,15 +1844,15 @@ async fn check_network_dimension(
                 expect_error: false,
                 expected_leaves: BTreeMap::new(),
             };
-            match solve_env_custom_query(bundle, env_bundle, &q, config).await? {
-                CheckOutcome::Proved { scope } => ProofScope::merge_into(&mut best_scope, scope),
-                other => violations.push(PerimeterViolation {
-                    dimension: PerimeterDimension::Network,
-                    env: env_bundle.env_summary().clone(),
-                    message: "允许的请求来自非预期 VPC 或 CIDR 网段".into(),
-                    outcome: other,
-                }),
-            }
+            let outcome = solve_env_custom_query(bundle, env_bundle, &q, config).await?;
+            record_perimeter_outcome(
+                PerimeterDimension::Network,
+                env_bundle.env_summary().clone(),
+                outcome,
+                "允许的请求来自非预期 VPC 或 CIDR 网段",
+                &mut best_scope,
+                violations,
+            );
         }
     }
     if let Some(scope) = best_scope {
@@ -1339,15 +1893,15 @@ async fn check_flow_dimension(
             approval_trusted_orgs: Vec::new(),
             approval_trusted_org_attr: None,
         };
-        match solve_flow_perimeter_query(bundle, env_bundle, &spec, config).await? {
-            CheckOutcome::Proved { scope } => ProofScope::merge_into(&mut best_scope, scope),
-            other => violations.push(PerimeterViolation {
-                dimension: PerimeterDimension::Flow,
-                env: env_sum,
-                message: "高敏汇动作可在缺少同隔离域有效绑定审批或未经清洗的情况下放行".into(),
-                outcome: other,
-            }),
-        }
+        let outcome = solve_flow_perimeter_query(bundle, env_bundle, &spec, config).await?;
+        record_perimeter_outcome(
+            PerimeterDimension::Flow,
+            env_sum,
+            outcome,
+            "高敏汇动作可在缺少同隔离域有效绑定审批或未经清洗的情况下放行",
+            &mut best_scope,
+            violations,
+        );
     }
     if let Some(scope) = best_scope {
         dimension_scopes.insert(PerimeterDimension::Flow.to_string(), scope);
@@ -1359,98 +1913,61 @@ async fn check_flow_dimension(
 // 静态缺陷辅助函数（forbid 重 lowering、静态条件拆分、豁免匹配）
 // ---------------------------------------------------------------------------
 
-async fn check_single_forbid_shadowed(
+async fn check_single_forbid_shadowed_with_source(
     bundle: &CompiledDogwoodBundle,
     forbid_id: &str,
     config: &AnalysisConfig,
-    warnings: &mut Vec<String>,
 ) -> Result<Option<ProofScope>> {
-    if let Some(ctx) = bundle.source_context()
-        && let Some(rule_ref) = bundle.lowered().rule_ref(forbid_id)
-    {
-        let parsed = ParsedPolicySet::parse(&ctx.source, &ctx.service_schema)?;
-        let kept: Vec<String> = parsed
-            .policies()
-            .filter(|p| p.index() != rule_ref.rule_index)
-            .map(|p| p.expanded_source())
-            .collect();
-        if kept.is_empty() {
-            return match check_always_denies(bundle, config).await? {
-                CheckOutcome::Proved { scope } if is_global_proof(&scope) => Ok(Some(scope)),
-                _ => Ok(None),
-            };
-        }
-        let src_without = kept.join("\n");
-        let bundle_without = CompiledDogwoodBundle::from_source(
-            &src_without,
-            &ctx.service_schema,
-            &ctx.policy_schema,
-            config,
-        )?;
-        let report = check_equivalent(
-            bundle,
-            &bundle_without,
-            DeploymentSchedule::ColdStart,
-            config,
-        )
-        .await?;
-        if !report.passed {
-            return Ok(None);
-        }
-        let mut best: Option<ProofScope> = None;
-        for entry in report.env_outcomes {
-            match entry.outcome {
-                CheckOutcome::Proved { scope } if is_global_proof(&scope) => {
-                    ProofScope::merge_into(&mut best, scope);
-                }
-                _ => return Ok(None),
-            }
-        }
-        return Ok(best);
+    let Some(ctx) = bundle.source_context() else {
+        return Ok(None);
+    };
+    let Some(rule_ref) = bundle.lowered().rule_ref(forbid_id) else {
+        return Ok(None);
+    };
+    let parsed = ParsedPolicySet::parse(&ctx.source, &ctx.service_schema)?;
+    let kept: Vec<String> = parsed
+        .policies()
+        .filter(|p| p.index() != rule_ref.rule_index)
+        .map(|p| p.expanded_source())
+        .collect();
+    if kept.is_empty() {
+        return match check_always_denies(bundle, config).await? {
+            CheckOutcome::Proved { scope } if is_global_proof(&scope) => Ok(Some(scope)),
+            _ => Ok(None),
+        };
     }
-
-    // 回退路径（未保存源码上下文时）：在同一 SymEnv 上对比移除该 forbid 后的决策项。
-    let pset_without = build_policyset_without(bundle.lowered().as_cedar(), forbid_id)?;
-    let unique_non_opt = forbid_unique_non_optional_providers(bundle, forbid_id, &pset_without);
-    if !unique_non_opt.is_empty() {
-        warnings.push(format!(
-            "缺陷检查未决 [ShadowedForbid] policy={forbid_id}: 缺少源码上下文，且移除该 forbid 会消除独有的非可选 Provider [{}]，其 pre-Cedar fail-closed 报错可能改变授权结果，已保守跳过判定",
-            unique_non_opt.join(", ")
-        ));
+    let src_without = kept.join("\n");
+    let bundle_without = CompiledDogwoodBundle::from_source(
+        &src_without,
+        &ctx.service_schema,
+        &ctx.policy_schema,
+        config,
+    )?;
+    let report = check_equivalent(
+        bundle,
+        &bundle_without,
+        DeploymentSchedule::ColdStart,
+        config,
+    )
+    .await?;
+    if !report.passed {
         return Ok(None);
     }
-    let oracle = DualOracle::new(bundle, config);
     let mut best: Option<ProofScope> = None;
-    for env_bundle in bundle.envs() {
-        if !bundle.env_has_decision_sig(env_bundle) {
-            continue;
-        }
-        let a_orig = env_bundle.decision_term(config.decision_mode).clone();
-        let a_without = bundle.compile_pset_decision_term(
-            &pset_without,
-            env_bundle.env(),
-            config.decision_mode,
-        )?;
-        let xor_term = term_factory::not(term_factory::eq(a_orig, a_without));
-        match oracle
-            .over_unsat(env_bundle.env_summary(), &xor_term)
-            .await?
-        {
-            Some(scope) => ProofScope::merge_into(&mut best, scope),
-            None => {
-                oracle.shutdown().await;
-                return Ok(None);
+    for entry in report.env_outcomes {
+        match entry.outcome {
+            CheckOutcome::Proved { scope } if is_global_proof(&scope) => {
+                ProofScope::merge_into(&mut best, scope);
             }
+            _ => return Ok(None),
         }
     }
-    oracle.shutdown().await;
     Ok(best)
 }
 
 fn forbid_unique_non_optional_providers(
     bundle: &CompiledDogwoodBundle,
     forbid_id: &str,
-    pset_without: &PolicySet,
 ) -> Vec<String> {
     let all_provider_ids: BTreeSet<&str> = bundle
         .lowered()
@@ -1473,8 +1990,10 @@ fn forbid_unique_non_optional_providers(
         return Vec::new();
     }
     let mut kept_providers = BTreeSet::new();
-    for pol in pset_without.policies() {
-        kept_providers.extend(collect_referenced_providers(pol, &all_provider_ids));
+    for pol in bundle.lowered().as_cedar().policies() {
+        if AsRef::<str>::as_ref(pol.id()) != forbid_id {
+            kept_providers.extend(collect_referenced_providers(pol, &all_provider_ids));
+        }
     }
     bundle
         .lowered()
@@ -1634,6 +2153,153 @@ fn collect_referenced_leaves(policy: &Policy, leaf_ids: &BTreeSet<&str>) -> Vec<
 }
 
 const BOUNDED_PROOF_REASON_PREFIX: &str = "仅获得有界证明";
+const MAX_BIPOLAR_WITNESS_ITERS: usize = 16;
+
+fn format_non_global_scope_reason(scope: &ProofScope) -> String {
+    let mut parts = Vec::new();
+    let is_bounded = matches!(scope.tier_used, TierLevel::Tier3BoundedK(_))
+        || scope
+            .bound_certificate
+            .as_ref()
+            .is_some_and(|c| !c.is_unbounded_complete());
+    if is_bounded {
+        parts.push(format!(
+            "{BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}）",
+            scope.tier_used, scope.history_bound
+        ));
+    }
+    if let Some(requested) = scope.requested_domain {
+        parts.push(format!("查询域由 {requested} 收窄至 {}", scope.domain));
+    }
+    if scope.provider_tier == ProviderModelTier::ContractOverApprox {
+        parts.push("Provider 处于 ContractOverApprox 过近似层".to_string());
+    }
+    if parts.is_empty() {
+        format!(
+            "{BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}）",
+            scope.tier_used, scope.history_bound
+        )
+    } else {
+        parts.join("；")
+    }
+}
+
+fn format_inconclusive_perimeter_message(
+    dimension: PerimeterDimension,
+    scope: &ProofScope,
+) -> String {
+    format!(
+        "Inconclusive：周界维度 `{dimension}` 未获得无界全域证明（{}）",
+        format_non_global_scope_reason(scope)
+    )
+}
+
+fn record_perimeter_outcome(
+    dimension: PerimeterDimension,
+    env: RequestEnvSummary,
+    outcome: CheckOutcome,
+    violation_message: impl Into<String>,
+    best_scope: &mut Option<ProofScope>,
+    violations: &mut Vec<PerimeterViolation>,
+) {
+    match outcome {
+        CheckOutcome::Proved { scope } => {
+            let global = is_global_proof(&scope);
+            ProofScope::merge_into(best_scope, scope.clone());
+            if !global {
+                violations.push(PerimeterViolation {
+                    dimension,
+                    env,
+                    message: format_inconclusive_perimeter_message(dimension, &scope),
+                    outcome: CheckOutcome::Proved { scope },
+                });
+            }
+        }
+        other => violations.push(PerimeterViolation {
+            dimension,
+            env,
+            message: violation_message.into(),
+            outcome: other,
+        }),
+    }
+}
+
+fn push_unique_bool_term(out: &mut Vec<Term>, seen: &mut BTreeSet<Term>, term: Term) {
+    if term == Term::from(true) || term == Term::from(false) || term.type_of() != TermType::Bool {
+        return;
+    }
+    if seen.insert(term.clone()) {
+        out.push(term);
+    }
+}
+
+async fn run_session_query(
+    session: &mut EnvCustomQuerySession,
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    query: &CustomEnvQuery,
+    assumptions: &[(String, Term)],
+    config: &AnalysisConfig,
+) -> Result<CheckOutcome> {
+    let out = Box::pin(solve_env_custom_query_with_session(
+        session,
+        bundle,
+        env_bundle,
+        query,
+        assumptions,
+        false,
+        config,
+    ))
+    .await?;
+    Ok(out.outcome)
+}
+
+fn collect_compiled_rule_entries(
+    env_bundle: &CompiledEnvBundle,
+) -> Vec<(&str, Effect, Term, Term)> {
+    env_bundle
+        .compiled_rules()
+        .iter()
+        .map(|rule| {
+            let m = env_bundle
+                .rule_match_term(&rule.policy_id)
+                .unwrap_or_else(|| Term::from(false));
+            let err = if rule.can_error_statically {
+                rule.error_term.clone()
+            } else {
+                Term::from(false)
+            };
+            (rule.policy_id.as_str(), rule.effect, m, err)
+        })
+        .collect()
+}
+
+fn subset_decision_term_from_entries(
+    entries: &[(&str, Effect, Term, Term)],
+    keep: impl Fn(&str) -> bool,
+    mode: DecisionMode,
+) -> Term {
+    let mut any_permit = Term::from(false);
+    let mut any_forbid = Term::from(false);
+    let mut any_error = Term::from(false);
+    for (id, effect, m, err) in entries {
+        if !keep(id) {
+            continue;
+        }
+        match effect {
+            Effect::Permit => any_permit = term_factory::or(any_permit, m.clone()),
+            Effect::Forbid => any_forbid = term_factory::or(any_forbid, m.clone()),
+        }
+        if mode == DecisionMode::HostStrict && *err != Term::from(false) {
+            any_error = term_factory::or(any_error, err.clone());
+        }
+    }
+    let raw_allow = term_factory::and(any_permit, term_factory::not(any_forbid));
+    match mode {
+        DecisionMode::CedarRaw => raw_allow,
+        DecisionMode::HostStrict => term_factory::and(raw_allow, term_factory::not(any_error)),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TermSat {
@@ -1655,6 +2321,16 @@ fn classify_full_shadow_bypass_outcome(
     shadow_scope: ProofScope,
     outcome: CheckOutcome,
 ) -> FullShadowOutcome {
+    classify_full_shadow_bypass_outcome_with_exemption(rg_id, env_sum, shadow_scope, outcome, false)
+}
+
+fn classify_full_shadow_bypass_outcome_with_exemption(
+    rg_id: &str,
+    env_sum: RequestEnvSummary,
+    shadow_scope: ProofScope,
+    outcome: CheckOutcome,
+    exempted: bool,
+) -> FullShadowOutcome {
     let witnesses = match outcome {
         CheckOutcome::Counterexample { witness } => vec![witness],
         CheckOutcome::SymbolicSat { witness, .. } => witness.into_iter().collect(),
@@ -1665,21 +2341,34 @@ fn classify_full_shadow_bypass_outcome(
         }
         CheckOutcome::Proved { scope } if !is_global_proof(&scope) => {
             return FullShadowOutcome::Inconclusive(format!(
-                "缺陷检查未决 [UnconditionalPermitBypassingTemporalGuard] policy={rg_id} @ {env_sum}: 全覆盖遮蔽可满足性{BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}）",
-                scope.tier_used, scope.history_bound
+                "缺陷检查未决 [UnconditionalPermitBypassingTemporalGuard] policy={rg_id} @ {env_sum}: 全覆盖遮蔽可满足性{}",
+                format_non_global_scope_reason(&scope)
             ));
         }
         CheckOutcome::Proved { .. } => return FullShadowOutcome::NoBypass,
     };
+    let (severity, message) = if exempted {
+        (
+            Severity::Info,
+            format!(
+                "规则 `{rg_id}` 的时序护栏被无条件 permit 规则全量遮蔽（已在 static_exemptions 显式声明豁免）"
+            ),
+        )
+    } else {
+        (
+            Severity::High,
+            format!(
+                "规则 `{rg_id}` 的时序护栏被无条件 permit 规则全量遮蔽，即使时序条件不满足也会全部放行"
+            ),
+        )
+    };
     FullShadowOutcome::Bypass(Box::new(DefectFinding {
         kind: DefectKind::UnconditionalPermitBypassingTemporalGuard,
-        severity: Severity::High,
+        severity,
         policy_id: Some(rg_id.to_string()),
         leaf_id: None,
         envs: vec![env_sum],
-        message: format!(
-            "规则 `{rg_id}` 的时序护栏被无条件 permit 规则全量遮蔽，即使时序条件不满足也会全部放行"
-        ),
+        message,
         proof_scope: Some(shadow_scope),
         witnesses,
     }))
@@ -1761,6 +2450,8 @@ fn is_leaf_free_zero_history_proof(bundle: &CompiledDogwoodBundle, scope: &Proof
             .filter(|sig| sig.is_decision())
             .all(|sig| !decision_kind_requires_prior_request(sig.kind()));
     scope.tier_used == TierLevel::Tier0ZeroHistory
+        && !scope.is_domain_narrowed()
+        && scope.provider_tier != ProviderModelTier::ContractOverApprox
         && prior_history_not_required
         && matches!(
             scope.bound_certificate,
@@ -1769,38 +2460,13 @@ fn is_leaf_free_zero_history_proof(bundle: &CompiledDogwoodBundle, scope: &Proof
         )
 }
 
-async fn term_satisfiable_in_mode(
+fn map_term_sat_result(
     bundle: &CompiledDogwoodBundle,
-    env_bundle: &CompiledEnvBundle,
-    term: &Term,
-    mode: EnvQueryMode,
-    config: &AnalysisConfig,
-) -> Result<TermSat> {
-    term_satisfiable_in_mode_inner(bundle, env_bundle, term, mode, false, config).await
-}
-
-async fn term_satisfiable_in_mode_inner(
-    bundle: &CompiledDogwoodBundle,
-    env_bundle: &CompiledEnvBundle,
-    term: &Term,
     mode: EnvQueryMode,
     accept_k0_leaf_free: bool,
-    config: &AnalysisConfig,
+    res: Result<CheckOutcome>,
 ) -> Result<TermSat> {
-    if *term == Term::from(false) {
-        return Ok(TermSat::Unsat);
-    }
-    // `solve_env_custom_query` 内部以 `allow_pre_cedar_fail_closed = false` 执行，
-    // 已对已编译非可选 Provider 施加 `(not err_smt)` 守卫（S11）；
-    // 若仍出现残余 `ReplayMismatch`，保守降级为 `TermSat::Unknown` 避免中断缺陷检查。
-    let q = CustomEnvQuery {
-        target_terms: vec![term.clone()],
-        mode,
-        expected_decision: None,
-        expect_error: false,
-        expected_leaves: BTreeMap::new(),
-    };
-    match solve_env_custom_query(bundle, env_bundle, &q, config).await {
+    match res {
         Ok(CheckOutcome::Proved { scope })
             if is_global_proof(&scope)
                 || (accept_k0_leaf_free
@@ -1810,8 +2476,8 @@ async fn term_satisfiable_in_mode_inner(
             Ok(TermSat::Unsat)
         }
         Ok(CheckOutcome::Proved { scope }) => Ok(TermSat::Unknown(format!(
-            "{BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}），无法全局判定不可满足",
-            scope.tier_used, scope.history_bound
+            "{}，无法全局判定不可满足",
+            format_non_global_scope_reason(&scope)
         ))),
         Ok(CheckOutcome::Counterexample { .. } | CheckOutcome::SymbolicSat { .. }) => {
             Ok(TermSat::Sat)
@@ -1824,6 +2490,230 @@ async fn term_satisfiable_in_mode_inner(
     }
 }
 
+async fn term_satisfiable_in_mode_with_session(
+    session: &mut EnvCustomQuerySession,
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    term: &Term,
+    mode: EnvQueryMode,
+    accept_k0_leaf_free: bool,
+    config: &AnalysisConfig,
+) -> Result<TermSat> {
+    if *term == Term::from(false) {
+        return Ok(TermSat::Unsat);
+    }
+    let q = CustomEnvQuery {
+        target_terms: vec![term.clone()],
+        mode,
+        expected_decision: None,
+        expect_error: false,
+        expected_leaves: BTreeMap::new(),
+    };
+    let res = run_session_query(session, bundle, env_bundle, &q, &[], config).await;
+    map_term_sat_result(bundle, mode, accept_k0_leaf_free, res)
+}
+
+async fn static_term_satisfiable_with_session(
+    session: &mut EnvCustomQuerySession,
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    term: &Term,
+    config: &AnalysisConfig,
+) -> Result<TermSat> {
+    let leaf_free = !term_mentions_temporal_leaf(term, env_bundle, bundle);
+    match term_satisfiable_in_mode_with_session(
+        session,
+        bundle,
+        env_bundle,
+        term,
+        EnvQueryMode::ZeroHistory,
+        leaf_free,
+        config,
+    )
+    .await?
+    {
+        TermSat::Sat => Ok(TermSat::Sat),
+        TermSat::Unsat => Ok(TermSat::Unsat),
+        TermSat::Unknown(zero_reason) if zero_reason.starts_with(BOUNDED_PROOF_REASON_PREFIX) => {
+            match term_satisfiable_in_mode_with_session(
+                session,
+                bundle,
+                env_bundle,
+                term,
+                EnvQueryMode::OverApproxTier1,
+                false,
+                config,
+            )
+            .await?
+            {
+                TermSat::Unsat => Ok(TermSat::Unsat),
+                TermSat::Sat => Ok(TermSat::Sat),
+                TermSat::Unknown(_) => Ok(TermSat::Unknown(zero_reason)),
+            }
+        }
+        TermSat::Unknown(zero_reason) => Ok(TermSat::Unknown(zero_reason)),
+    }
+}
+
+async fn solve_projected_witness_with_session(
+    session: &mut EnvCustomQuerySession,
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    proj: &LinearLeafProjection,
+    base_terms: &[Term],
+    expected_decision: Option<DecisionKind>,
+    config: &AnalysisConfig,
+) -> Result<CheckOutcome> {
+    if proj.term == Term::from(false) || base_terms.iter().any(|t| *t == Term::from(false)) {
+        return Ok(CheckOutcome::Proved {
+            scope: ProofScope::from_config(
+                config,
+                ProviderModelTier::None,
+                TierLevel::Tier0ZeroHistory,
+            )
+            .with_bound_certificate(Some(BoundCertificate::ZeroHistory)),
+        });
+    }
+    if proj.free_vars.is_empty() {
+        let mut target_terms = Vec::with_capacity(base_terms.len() + 1);
+        target_terms.push(proj.term.clone());
+        target_terms.extend(base_terms.iter().cloned());
+        let q_zero = CustomEnvQuery {
+            target_terms,
+            mode: EnvQueryMode::ZeroHistory,
+            expected_decision,
+            expect_error: false,
+            expected_leaves: BTreeMap::new(),
+        };
+        let outcome = run_session_query(session, bundle, env_bundle, &q_zero, &[], config).await?;
+        if matches!(outcome, CheckOutcome::Proved { .. }) {
+            let q_full = CustomEnvQuery {
+                mode: EnvQueryMode::ExactOrBounded,
+                ..q_zero
+            };
+            return run_session_query(session, bundle, env_bundle, &q_full, &[], config).await;
+        }
+        return Ok(outcome);
+    }
+
+    // 含双极性（bipolar）时序叶：在持久化 Tier-1 增量会话内执行 O(|free_vars|) 线性自归约，
+    // 抽取满足 S_g && base_terms 的自由布尔变量具体赋值并替换 Term::Var 后再行原生重放，
+    // 避免 witness.rs 将未映射 Term::Var 默认求值为 false 触发伪 ReplayMismatch。
+    let mut blocking_clauses: Vec<Term> = Vec::new();
+    for _ in 0..MAX_BIPOLAR_WITNESS_ITERS {
+        let mut t1_terms = Vec::with_capacity(base_terms.len() + blocking_clauses.len() + 1);
+        t1_terms.push(proj.term.clone());
+        t1_terms.extend(base_terms.iter().cloned());
+        t1_terms.extend(blocking_clauses.iter().cloned());
+        let q_t1 = CustomEnvQuery {
+            target_terms: t1_terms,
+            mode: EnvQueryMode::OverApproxTier1,
+            expected_decision: None,
+            expect_error: false,
+            expected_leaves: BTreeMap::new(),
+        };
+        match run_session_query(session, bundle, env_bundle, &q_t1, &[], config).await? {
+            CheckOutcome::Proved { scope } => return Ok(CheckOutcome::Proved { scope }),
+            CheckOutcome::Unknown { reason } if reason.contains("Tier-1 过近似可满足") => {}
+            other => return Ok(other),
+        }
+
+        let mut assumptions: Vec<(String, Term)> = Vec::with_capacity(proj.free_vars.len());
+        let mut var_replacements: BTreeMap<TermVar, Term> = BTreeMap::new();
+        let mut chosen_lits: Vec<Term> = Vec::with_capacity(proj.free_vars.len());
+        for (idx, (tv, var_term)) in proj.free_vars.iter().enumerate() {
+            assumptions.push((format!("dw_bproj_{idx}"), var_term.clone()));
+            match run_session_query(session, bundle, env_bundle, &q_t1, &assumptions, config)
+                .await?
+            {
+                CheckOutcome::Unknown { reason } if reason.contains("Tier-1 过近似可满足") => {
+                    var_replacements.insert(tv.clone(), Term::from(true));
+                    chosen_lits.push(var_term.clone());
+                }
+                CheckOutcome::Proved { .. } => {
+                    let neg = term_factory::not(var_term.clone());
+                    if let Some(last) = assumptions.last_mut() {
+                        last.1 = neg.clone();
+                    }
+                    var_replacements.insert(tv.clone(), Term::from(false));
+                    chosen_lits.push(neg);
+                }
+                other => return Ok(other),
+            }
+        }
+
+        let concrete_sg = subst_vars_in_term(&proj.term, &var_replacements);
+        let mut target_terms = Vec::with_capacity(base_terms.len() + 1);
+        target_terms.push(concrete_sg);
+        target_terms.extend(base_terms.iter().cloned());
+        let q_zero = CustomEnvQuery {
+            target_terms,
+            mode: EnvQueryMode::ZeroHistory,
+            expected_decision,
+            expect_error: false,
+            expected_leaves: BTreeMap::new(),
+        };
+        let mut outcome =
+            run_session_query(session, bundle, env_bundle, &q_zero, &[], config).await?;
+        if matches!(outcome, CheckOutcome::Proved { .. }) {
+            let q_full = CustomEnvQuery {
+                mode: EnvQueryMode::ExactOrBounded,
+                ..q_zero
+            };
+            outcome = run_session_query(session, bundle, env_bundle, &q_full, &[], config).await?;
+        }
+        match outcome {
+            CheckOutcome::Proved { scope } if is_global_proof(&scope) => {
+                let mut conj = Term::from(true);
+                for lit in chosen_lits {
+                    conj = term_factory::and(conj, lit);
+                }
+                blocking_clauses.push(term_factory::not(conj));
+            }
+            other => return Ok(other),
+        }
+    }
+
+    Ok(CheckOutcome::Unknown {
+        reason: "双极性时序叶线性投影自归约达到重试上限，保守降级为 Unknown".into(),
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+async fn term_satisfiable_in_mode(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    term: &Term,
+    mode: EnvQueryMode,
+    config: &AnalysisConfig,
+) -> Result<TermSat> {
+    term_satisfiable_in_mode_inner(bundle, env_bundle, term, mode, false, config).await
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+async fn term_satisfiable_in_mode_inner(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    term: &Term,
+    mode: EnvQueryMode,
+    accept_k0_leaf_free: bool,
+    config: &AnalysisConfig,
+) -> Result<TermSat> {
+    if *term == Term::from(false) {
+        return Ok(TermSat::Unsat);
+    }
+    let q = CustomEnvQuery {
+        target_terms: vec![term.clone()],
+        mode,
+        expected_decision: None,
+        expect_error: false,
+        expected_leaves: BTreeMap::new(),
+    };
+    let res = solve_env_custom_query(bundle, env_bundle, &q, config).await;
+    map_term_sat_result(bundle, mode, accept_k0_leaf_free, res)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 async fn static_term_satisfiable(
     bundle: &CompiledDogwoodBundle,
     env_bundle: &CompiledEnvBundle,
@@ -1862,6 +2752,200 @@ async fn static_term_satisfiable(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LeafSign {
+    Pos,
+    Neg,
+    Both,
+}
+
+impl LeafSign {
+    fn flip(self) -> Self {
+        match self {
+            Self::Pos => Self::Neg,
+            Self::Neg => Self::Pos,
+            Self::Both => Self::Both,
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        if self == other { self } else { Self::Both }
+    }
+}
+
+struct LinearLeafProjection {
+    term: Term,
+    free_vars: Vec<(TermVar, Term)>,
+}
+
+/// 线性 O(|M_r|) 存在投影：单调正/负时序叶分别精确折叠为 `true` / `false`，
+/// 双极性时序叶替换为独立新鲜自由布尔变量 `Term::Var(TermVar { id, ty: TermType::Bool })`，
+/// 彻底消除 `O(2^k)` 项树复制与 6/8 叶硬截断（P1-2 / P2-3）。
+fn project_leaves_linear(
+    m_r: &Term,
+    ctx_term: &Term,
+    leaves: &[String],
+    var_prefix: &str,
+) -> LinearLeafProjection {
+    let leaf_set: BTreeSet<&str> = leaves.iter().map(String::as_str).collect();
+    let mut visited: HashSet<(*const Term, LeafSign)> = HashSet::new();
+    let mut polarities: BTreeMap<&str, LeafSign> = BTreeMap::new();
+    collect_leaf_polarities_in_term(
+        m_r,
+        ctx_term,
+        &leaf_set,
+        LeafSign::Pos,
+        &mut visited,
+        &mut polarities,
+    );
+
+    let mut replacements: BTreeMap<&str, Term> = BTreeMap::new();
+    let mut free_vars: Vec<(TermVar, Term)> = Vec::new();
+    for (idx, leaf_id) in leaves.iter().enumerate() {
+        match polarities.get(leaf_id.as_str()).copied() {
+            Some(LeafSign::Pos) => {
+                replacements.insert(leaf_id.as_str(), Term::from(true));
+            }
+            Some(LeafSign::Neg) => {
+                replacements.insert(leaf_id.as_str(), Term::from(false));
+            }
+            Some(LeafSign::Both) => {
+                let tv = TermVar {
+                    id: Attr::new(format!("{var_prefix}{idx}")),
+                    ty: TermType::Bool,
+                };
+                let vt = Term::Var(tv.clone());
+                free_vars.push((tv, vt.clone()));
+                replacements.insert(leaf_id.as_str(), vt);
+            }
+            None => {}
+        }
+    }
+
+    let term = if replacements.is_empty() {
+        m_r.clone()
+    } else {
+        subst_leaves_in_term(m_r, ctx_term, &replacements)
+    };
+    LinearLeafProjection { term, free_vars }
+}
+
+fn record_leaf_sign<'a>(out: &mut BTreeMap<&'a str, LeafSign>, key: &'a str, sign: LeafSign) {
+    out.entry(key)
+        .and_modify(|prev| *prev = prev.merge(sign))
+        .or_insert(sign);
+}
+
+fn collect_leaf_polarities_in_term<'a>(
+    term: &Term,
+    ctx_term: &Term,
+    leaf_set: &BTreeSet<&'a str>,
+    sign: LeafSign,
+    visited: &mut HashSet<(*const Term, LeafSign)>,
+    out: &mut BTreeMap<&'a str, LeafSign>,
+) {
+    if !visited.insert((term as *const Term, sign)) {
+        return;
+    }
+    if term == ctx_term {
+        for &leaf in leaf_set {
+            record_leaf_sign(out, leaf, LeafSign::Both);
+        }
+        return;
+    }
+    match term {
+        Term::App {
+            op: Op::RecordGet(attr),
+            args,
+            ..
+        } if args.len() == 1 && &args[0] == ctx_term => {
+            if let Some(&key) = leaf_set.get(attr.as_str()) {
+                record_leaf_sign(out, key, sign);
+            }
+        }
+        Term::App { op, args, .. } => match (op, args.as_slice()) {
+            (Op::Not, [a]) => {
+                collect_leaf_polarities_in_term(a, ctx_term, leaf_set, sign.flip(), visited, out);
+            }
+            (Op::And, [a, b]) | (Op::Or, [a, b]) => {
+                collect_leaf_polarities_in_term(a, ctx_term, leaf_set, sign, visited, out);
+                collect_leaf_polarities_in_term(b, ctx_term, leaf_set, sign, visited, out);
+            }
+            (Op::Ite, [c, t, e]) => {
+                collect_leaf_polarities_in_term(
+                    c,
+                    ctx_term,
+                    leaf_set,
+                    LeafSign::Both,
+                    visited,
+                    out,
+                );
+                collect_leaf_polarities_in_term(t, ctx_term, leaf_set, sign, visited, out);
+                collect_leaf_polarities_in_term(e, ctx_term, leaf_set, sign, visited, out);
+            }
+            (Op::Eq, [a, b]) if *a == Term::from(true) => {
+                collect_leaf_polarities_in_term(b, ctx_term, leaf_set, sign, visited, out);
+            }
+            (Op::Eq, [a, b]) if *b == Term::from(true) => {
+                collect_leaf_polarities_in_term(a, ctx_term, leaf_set, sign, visited, out);
+            }
+            (Op::Eq, [a, b]) if *a == Term::from(false) => {
+                collect_leaf_polarities_in_term(b, ctx_term, leaf_set, sign.flip(), visited, out);
+            }
+            (Op::Eq, [a, b]) if *b == Term::from(false) => {
+                collect_leaf_polarities_in_term(a, ctx_term, leaf_set, sign.flip(), visited, out);
+            }
+            _ => {
+                for a in args.iter() {
+                    collect_leaf_polarities_in_term(
+                        a,
+                        ctx_term,
+                        leaf_set,
+                        LeafSign::Both,
+                        visited,
+                        out,
+                    );
+                }
+            }
+        },
+        Term::Some(inner) => {
+            collect_leaf_polarities_in_term(
+                inner,
+                ctx_term,
+                leaf_set,
+                LeafSign::Both,
+                visited,
+                out,
+            );
+        }
+        Term::Set { elts, .. } => {
+            for elt in elts.iter() {
+                collect_leaf_polarities_in_term(
+                    elt,
+                    ctx_term,
+                    leaf_set,
+                    LeafSign::Both,
+                    visited,
+                    out,
+                );
+            }
+        }
+        Term::Record(rec) => {
+            for val in rec.values() {
+                collect_leaf_polarities_in_term(
+                    val,
+                    ctx_term,
+                    leaf_set,
+                    LeafSign::Both,
+                    visited,
+                    out,
+                );
+            }
+        }
+        Term::Prim(_) | Term::Var(_) | Term::None(_) => {}
+    }
+}
+
 /// 通过编译期 Shannon 余因子计算精确位置读取前件 `Read_{r,l} = M_r[b_l=T] XOR M_r[b_l=F]`。
 fn leaf_pivot_read_term(m_r: &Term, ctx_term: &Term, leaf_id: &str) -> Term {
     let m_true = subst_leaf_in_term(m_r, ctx_term, leaf_id, Term::from(true));
@@ -1869,27 +2953,20 @@ fn leaf_pivot_read_term(m_r: &Term, ctx_term: &Term, leaf_id: &str) -> Term {
     term_factory::not(term_factory::eq(m_true, m_false))
 }
 
-/// 逐叶执行布尔析取消元得到精确静态投影 `S_r = exists b_1..b_k. M_r`。
-fn existential_project_leaves(m_r: &Term, ctx_term: &Term, leaves: &[String]) -> Term {
-    let mut cur = m_r.clone();
-    for leaf_id in leaves {
-        let pos = subst_leaf_in_term(&cur, ctx_term, leaf_id, Term::from(true));
-        let neg = subst_leaf_in_term(&cur, ctx_term, leaf_id, Term::from(false));
-        cur = term_factory::or(pos, neg);
-    }
-    cur
-}
-
 fn subst_leaf_in_term(term: &Term, ctx_term: &Term, leaf_id: &str, replacement: Term) -> Term {
-    let mut cache: HashMap<*const Term, Term> = HashMap::new();
-    subst_leaf_in_term_rec(term, ctx_term, leaf_id, &replacement, &mut cache)
+    let replacements = BTreeMap::from([(leaf_id, replacement)]);
+    subst_leaves_in_term(term, ctx_term, &replacements)
 }
 
-fn subst_leaf_in_term_rec(
+fn subst_leaves_in_term(term: &Term, ctx_term: &Term, replacements: &BTreeMap<&str, Term>) -> Term {
+    let mut cache: HashMap<*const Term, Term> = HashMap::new();
+    subst_leaves_in_term_rec(term, ctx_term, replacements, &mut cache)
+}
+
+fn subst_leaves_in_term_rec(
     term: &Term,
     ctx_term: &Term,
-    leaf_id: &str,
-    replacement: &Term,
+    replacements: &BTreeMap<&str, Term>,
     cache: &mut HashMap<*const Term, Term>,
 ) -> Term {
     let ptr = term as *const Term;
@@ -1901,13 +2978,17 @@ fn subst_leaf_in_term_rec(
             op: Op::RecordGet(attr),
             args,
             ..
-        } if args.len() == 1 && &args[0] == ctx_term && attr.as_str() == leaf_id => {
-            replacement.clone()
+        } if args.len() == 1 && &args[0] == ctx_term => {
+            if let Some(rep) = replacements.get(attr.as_str()) {
+                rep.clone()
+            } else {
+                term.clone()
+            }
         }
         Term::App { op, args, ret_ty } => {
             let new_args: Vec<Term> = args
                 .iter()
-                .map(|a| subst_leaf_in_term_rec(a, ctx_term, leaf_id, replacement, cache))
+                .map(|a| subst_leaves_in_term_rec(a, ctx_term, replacements, cache))
                 .collect();
             if new_args == *args.as_ref() {
                 term.clone()
@@ -1916,7 +2997,7 @@ fn subst_leaf_in_term_rec(
             }
         }
         Term::Some(inner) => {
-            let ni = subst_leaf_in_term_rec(inner, ctx_term, leaf_id, replacement, cache);
+            let ni = subst_leaves_in_term_rec(inner, ctx_term, replacements, cache);
             if ni == **inner {
                 term.clone()
             } else {
@@ -1926,24 +3007,100 @@ fn subst_leaf_in_term_rec(
         Term::Set { elts, elts_ty } => {
             let nelts: BTreeSet<Term> = elts
                 .iter()
-                .map(|e| subst_leaf_in_term_rec(e, ctx_term, leaf_id, replacement, cache))
+                .map(|e| subst_leaves_in_term_rec(e, ctx_term, replacements, cache))
                 .collect();
-            Term::Set {
-                elts: Arc::new(nelts),
-                elts_ty: elts_ty.clone(),
+            if nelts == *elts.as_ref() {
+                term.clone()
+            } else {
+                Term::Set {
+                    elts: Arc::new(nelts),
+                    elts_ty: elts_ty.clone(),
+                }
             }
         }
-        Term::Record(rec) => Term::Record(Arc::new(
-            rec.iter()
+        Term::Record(rec) => {
+            let nrec: BTreeMap<Attr, Term> = rec
+                .iter()
                 .map(|(k, v)| {
                     (
                         k.clone(),
-                        subst_leaf_in_term_rec(v, ctx_term, leaf_id, replacement, cache),
+                        subst_leaves_in_term_rec(v, ctx_term, replacements, cache),
                     )
                 })
-                .collect(),
-        )),
+                .collect();
+            if nrec == *rec.as_ref() {
+                term.clone()
+            } else {
+                Term::Record(Arc::new(nrec))
+            }
+        }
         Term::Prim(_) | Term::Var(_) | Term::None(_) => term.clone(),
+    };
+    cache.insert(ptr, out.clone());
+    out
+}
+
+fn subst_vars_in_term(term: &Term, replacements: &BTreeMap<TermVar, Term>) -> Term {
+    let mut cache: HashMap<*const Term, Term> = HashMap::new();
+    subst_vars_in_term_rec(term, replacements, &mut cache)
+}
+
+fn subst_vars_in_term_rec(
+    term: &Term,
+    replacements: &BTreeMap<TermVar, Term>,
+    cache: &mut HashMap<*const Term, Term>,
+) -> Term {
+    let ptr = term as *const Term;
+    if let Some(hit) = cache.get(&ptr) {
+        return hit.clone();
+    }
+    let out = match term {
+        Term::Var(v) => replacements.get(v).cloned().unwrap_or_else(|| term.clone()),
+        Term::App { op, args, ret_ty } => {
+            let new_args: Vec<Term> = args
+                .iter()
+                .map(|a| subst_vars_in_term_rec(a, replacements, cache))
+                .collect();
+            if new_args == *args.as_ref() {
+                term.clone()
+            } else {
+                rebuild_term_app(op, new_args, ret_ty)
+            }
+        }
+        Term::Some(inner) => {
+            let ni = subst_vars_in_term_rec(inner, replacements, cache);
+            if ni == **inner {
+                term.clone()
+            } else {
+                term_factory::some_of(ni)
+            }
+        }
+        Term::Set { elts, elts_ty } => {
+            let nelts: BTreeSet<Term> = elts
+                .iter()
+                .map(|e| subst_vars_in_term_rec(e, replacements, cache))
+                .collect();
+            if nelts == *elts.as_ref() {
+                term.clone()
+            } else {
+                Term::Set {
+                    elts: Arc::new(nelts),
+                    elts_ty: elts_ty.clone(),
+                }
+            }
+        }
+        Term::Record(rec) => {
+            let nrec: BTreeMap<Attr, Term> = rec
+                .iter()
+                .map(|(k, v)| (k.clone(), subst_vars_in_term_rec(v, replacements, cache)))
+                .collect();
+            if nrec == *rec.as_ref() {
+                term.clone()
+            } else {
+                Term::Record(Arc::new(nrec))
+            }
+        }
+        Term::Prim(_) | Term::None(_) => term.clone(),
     };
     cache.insert(ptr, out.clone());
     out
@@ -2012,17 +3169,6 @@ fn render_scope_constraint(var: &str, c: &PrincipalOrResourceConstraint) -> Stri
     }
 }
 
-fn build_policyset_without(pset: &PolicySet, drop_id: &str) -> Result<PolicySet> {
-    let mut out = PolicySet::new();
-    for pol in pset.policies() {
-        if AsRef::<str>::as_ref(pol.id()) != drop_id {
-            out.add(pol.clone())
-                .map_err(|e| Error::DogwoodFrontend(format!("组装剩余策略集失败: {e}")))?;
-        }
-    }
-    Ok(out)
-}
-
 fn is_exemption_declared(
     exemptions: &[StaticExemptionDecl],
     guarded_id: &str,
@@ -2044,25 +3190,219 @@ fn is_exemption_declared(
 }
 
 fn is_global_proof(scope: &ProofScope) -> bool {
-    !matches!(scope.tier_used, TierLevel::Tier3BoundedK(_))
-        && scope
-            .bound_certificate
-            .as_ref()
-            .is_none_or(|c| c.is_unbounded_complete())
+    scope.is_unbounded_global_proof()
 }
 
 // ---------------------------------------------------------------------------
 // 四维周界 Term 构造与参数路径解析
 // ---------------------------------------------------------------------------
 
+struct ParsedActionSpec<'a> {
+    ns: Option<&'a str>,
+    base: &'a str,
+    suffix: Option<&'a str>,
+}
+
+fn parse_action_spec(raw: &str) -> ParsedActionSpec<'_> {
+    let s = raw.trim();
+    let (core, outer_suffix) = if let Some(prefix) = s.strip_suffix("::request")
+        && prefix.ends_with('"')
+    {
+        (prefix, Some("request"))
+    } else if let Some(prefix) = s.strip_suffix("::response")
+        && prefix.ends_with('"')
+    {
+        (prefix, Some("response"))
+    } else {
+        (s, None)
+    };
+
+    let (ns, inner) = if let Some((prefix, rest)) = core.split_once("::\"")
+        && let Some(unquoted) = rest.strip_suffix('"')
+    {
+        let ns = if prefix == "Action" {
+            None
+        } else if let Some(stripped) = prefix.strip_suffix("::Action") {
+            (!stripped.is_empty()).then_some(stripped)
+        } else {
+            (!prefix.is_empty()).then_some(prefix)
+        };
+        (ns, unquoted)
+    } else {
+        let unquoted = core
+            .strip_prefix('"')
+            .and_then(|t| t.strip_suffix('"'))
+            .unwrap_or(core);
+        (None, unquoted)
+    };
+
+    let (base, suffix) = if outer_suffix.is_some() {
+        (inner, outer_suffix)
+    } else if let Some(b) = inner.strip_suffix("::request") {
+        (b, Some("request"))
+    } else if let Some(b) = inner.strip_suffix("::response") {
+        (b, Some("response"))
+    } else {
+        (inner, None)
+    };
+
+    ParsedActionSpec { ns, base, suffix }
+}
+
 fn action_spec_matches(env_action: &str, spec: &str) -> bool {
-    if env_action == spec {
+    let spec_trimmed = spec.trim();
+    if spec_trimmed.is_empty() {
+        return false;
+    }
+    if env_action == spec_trimmed {
         return true;
     }
-    if let Some(bare) = env_action.rsplit("::").next().map(|s| s.trim_matches('"')) {
-        return bare == spec || format!("\"{bare}\"") == spec;
+    let env = parse_action_spec(env_action);
+    let sp = parse_action_spec(spec_trimmed);
+    if sp.base.is_empty() || env.base != sp.base {
+        return false;
     }
-    false
+    let ns_ok = match (env.ns, sp.ns) {
+        (_, None) => true,
+        (Some(ens), Some(sns)) => ens == sns,
+        (None, Some(_)) => false,
+    };
+    if !ns_ok {
+        return false;
+    }
+    match (env.suffix, sp.suffix) {
+        (_, None) => true,
+        (Some(es), Some(ss)) => es == ss,
+        (None, Some(_)) => false,
+    }
+}
+
+fn event_sig_matches_spec(sig: &EventSignature, spec: &str) -> bool {
+    let spec_trimmed = spec.trim();
+    if spec_trimmed.is_empty() {
+        return false;
+    }
+    let full_action = if sig.namespace().is_empty() {
+        format!("\"{}\"", sig.action())
+    } else {
+        format!("{}::\"{}\"", sig.namespace().join("::"), sig.action())
+    };
+    let full_with_kind = format!("{full_action}::{}", sig.kind());
+    if spec_trimmed == full_action || spec_trimmed == full_with_kind || spec_trimmed == sig.action()
+    {
+        return true;
+    }
+    if let Some(before_kind) = spec_trimmed
+        .strip_suffix(sig.kind())
+        .and_then(|s| s.strip_suffix("::"))
+        && before_kind.ends_with('"')
+    {
+        return action_spec_matches(&full_action, before_kind);
+    }
+    action_spec_matches(&full_action, spec_trimmed)
+        || action_spec_matches(&full_with_kind, spec_trimmed)
+}
+
+fn validate_quota_rule_actions(
+    bundle: &CompiledDogwoodBundle,
+    quota_rules: &[QuotaRuleConfig],
+) -> Result<()> {
+    let decision_actions: Vec<&str> = bundle
+        .envs()
+        .iter()
+        .filter(|e| bundle.env_has_decision_sig(e))
+        .map(|e| e.env_summary().action.as_str())
+        .collect();
+    for rule in quota_rules {
+        if !decision_actions
+            .iter()
+            .any(|act| action_spec_matches(act, &rule.request_action))
+        {
+            return Err(Error::InvalidArgs(format!(
+                "QuotaRuleConfig.request_action `{}` 未匹配策略 Schema 中的任何 RequestEnv",
+                rule.request_action
+            )));
+        }
+        if !bundle
+            .lowered()
+            .event_signatures()
+            .any(|sig| event_sig_matches_spec(&sig, &rule.completion_action))
+        {
+            return Err(Error::InvalidArgs(format!(
+                "QuotaRuleConfig.completion_action `{}` 未匹配策略 Schema 中的任何事件签名",
+                rule.completion_action
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_perimeter_action_specs(
+    bundle: &CompiledDogwoodBundle,
+    perimeter: &PerimeterConfig,
+) -> Result<()> {
+    let decision_actions: Vec<&str> = bundle
+        .envs()
+        .iter()
+        .filter(|e| bundle.env_has_decision_sig(e))
+        .map(|e| e.env_summary().action.as_str())
+        .collect();
+    let matches_env = |spec: &str| {
+        decision_actions
+            .iter()
+            .any(|act| action_spec_matches(act, spec))
+    };
+    let matches_sig = |spec: &str| {
+        bundle
+            .lowered()
+            .event_signatures()
+            .any(|sig| event_sig_matches_spec(&sig, spec))
+    };
+
+    for act in &perimeter.identity.delegation_actions {
+        if !matches_env(act) && !matches_sig(act) {
+            return Err(Error::InvalidArgs(format!(
+                "IdentityPerimeter.delegation_actions 中的动作 `{act}` 未匹配策略 Schema 中的任何 RequestEnv 或事件签名"
+            )));
+        }
+    }
+    for (act, _) in &perimeter.resource.readonly_public_exemptions {
+        if !matches_env(act) {
+            return Err(Error::InvalidArgs(format!(
+                "ResourcePerimeter.readonly_public_exemptions 中的动作 `{act}` 未匹配策略 Schema 中的任何 RequestEnv"
+            )));
+        }
+    }
+    for sink in &perimeter.flow.sensitive_sinks {
+        if !matches_env(sink) {
+            return Err(Error::InvalidArgs(format!(
+                "FlowPerimeter.sensitive_sinks 中的动作 `{sink}` 未匹配策略 Schema 中的任何 RequestEnv"
+            )));
+        }
+    }
+    for sink_key in perimeter.flow.critical_params.keys() {
+        if !matches_env(sink_key) {
+            return Err(Error::InvalidArgs(format!(
+                "FlowPerimeter.critical_params 中的动作 `{sink_key}` 未匹配策略 Schema 中的任何 RequestEnv"
+            )));
+        }
+    }
+    for src in &perimeter.flow.untrusted_sources {
+        if !matches_env(src) && !matches_sig(src) {
+            return Err(Error::InvalidArgs(format!(
+                "FlowPerimeter.untrusted_sources 中的动作 `{src}` 未匹配策略 Schema 中的任何 RequestEnv 或事件签名"
+            )));
+        }
+    }
+    for app in &perimeter.flow.trusted_approvals {
+        if !matches_env(app) && !matches_sig(app) {
+            return Err(Error::InvalidArgs(format!(
+                "FlowPerimeter.trusted_approvals 中的动作 `{app}` 未匹配策略 Schema 中的任何 RequestEnv 或事件签名"
+            )));
+        }
+    }
+    validate_quota_rule_actions(bundle, &perimeter.quota_rules)?;
+    Ok(())
 }
 
 fn env_has_provider_field(env_bundle: &CompiledEnvBundle, field_id: &str) -> bool {
@@ -2174,12 +3514,21 @@ fn match_attr_against_label(
     }
 }
 
+fn strip_leading_principal_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix("principal.").unwrap_or(trimmed)
+}
+
 fn build_trusted_identity_term(id_cfg: &IdentityPerimeter, symenv: &SymEnv) -> Term {
     let p_var = &symenv.request.principal;
-    let custom_attr: Option<Vec<String>> = id_cfg
-        .trusted_org_attr
-        .as_ref()
-        .map(|s| s.split('.').map(str::to_string).collect());
+    let custom_attr: Option<Vec<String>> = id_cfg.trusted_org_attr.as_deref().and_then(|s| {
+        let segs: Vec<String> = strip_leading_principal_prefix(s)
+            .split('.')
+            .filter(|seg| !seg.is_empty())
+            .map(str::to_string)
+            .collect();
+        (!segs.is_empty()).then_some(segs)
+    });
     let mut acc = Term::from(false);
     for org in &id_cfg.trusted_orgs {
         if let Ok(uid) = EntityUid::from_str(org) {
@@ -2294,9 +3643,10 @@ fn parse_trusted_network_attr(raw: &str, field_name: &str) -> Result<Vec<String>
             "NetworkPerimeter.{field_name} `{raw}` 为空或无效"
         )));
     }
-    if segs[0] == "input" {
+    if segs[0] == "input" || segs[0] == "output" {
         return Err(Error::ConfigParse(format!(
-            "NetworkPerimeter.{field_name} `{raw}` 违背规则 T1：禁止将不可信模型载荷 context.input 作为受信网络字段"
+            "NetworkPerimeter.{field_name} `{raw}` 违背规则 T1：禁止将不可信载荷 context.{} 作为受信网络字段",
+            segs[0]
         )));
     }
     Ok(segs)
@@ -2465,9 +3815,12 @@ fn collect_ip_context_paths(ty: &TermType, prefix: &mut Vec<String>, out: &mut V
         } if !prefix.is_empty() => out.push(prefix.clone()),
         TermType::Record { rty } => {
             for (k, v) in rty.iter() {
-                // 落实规则 T1：剔除不可信模型入参 context.input.*、providers 与内部时序叶。
+                // 落实规则 T1：剔除不可信入参/响应载荷 context.input.*、context.output.*、providers 与内部时序叶。
                 if prefix.is_empty()
-                    && (k == "input" || k == "providers" || k.starts_with("__temporal_"))
+                    && (k == "input"
+                        || k == "output"
+                        || k == "providers"
+                        || k.starts_with("__temporal_"))
                 {
                     continue;
                 }
@@ -3817,14 +5170,29 @@ when temporal {
             .expect("记录 flow 证明作用域");
         assert_eq!(exact_scope.history_bound, None, "F_mem0 应签发无界证明");
 
-        // 3b. 回退 Tier-3 有界模式无越界时，须诚实记录 Tier3BoundedK 作用域与有界证明告警。
+        // 3b. 回退 Tier-3 有界模式无越界时，须产出 Inconclusive 违规、置 clean = false 并记录有界证明告警（P0-8）。
         let mut cfg_bounded = cfg.clone();
         cfg_bounded.tier2.mem0_complete_k_cap = 0;
         cfg_bounded.tier2.enable_clock_monitor = false;
         let tier3_rep = check_data_perimeter(&tier3_b, &perim, &cfg_bounded)
             .await
             .expect("Tier-3 Flow 检查成功");
-        assert!(tier3_rep.clean, "tier3_rep = {tier3_rep:?}");
+        assert!(
+            !tier3_rep.clean,
+            "Tier-3 有界证明不得静默标记为 clean = true: {tier3_rep:?}"
+        );
+        assert!(
+            tier3_rep.all_proved_allowing_bounded(),
+            "无域窄化有界证明在允许有界 BMC 时应通过: {tier3_rep:?}"
+        );
+        assert!(
+            tier3_rep.violations.iter().any(|v| {
+                v.dimension == PerimeterDimension::Flow
+                    && v.message.contains("Inconclusive")
+                    && matches!(&v.outcome, CheckOutcome::Proved { scope } if !is_global_proof(scope))
+            }),
+            "Tier-3 有界 Flow 须产出 Inconclusive 违规: {tier3_rep:?}"
+        );
         let fscope = tier3_rep
             .dimension_scopes
             .get("flow")
@@ -4795,5 +6163,445 @@ when temporal {
             findings.is_empty() && warnings.is_empty(),
             "findings={findings:?} warnings={warnings:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn p1_2_complementary_dual_temporal_permits_have_no_false_defect4() {
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace P12Dual {
+                entity Agent;
+                entity Account;
+                action "Approve" appliesTo { principal: [Agent], resource: [Account] };
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { amount: Long } }
+                };
+            }
+        "#;
+        let events_src = r#"
+            decision event <A>::request {
+                ...inputs(A),
+                pin callerPrincipal: principalType(A) = principal,
+                callerResource: resourceType(A),
+            }
+            event <A>::notice {
+                ...inputs(A),
+                pin callerPrincipal: principalType(A) = principal,
+            }
+        "#;
+        let ps = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let ss = ServiceSchema::builder()
+            .event_schema_str(events_src)
+            .build()
+            .expect("events");
+
+        // 两条互补时序 permit 覆盖 amount > 100，加上一条互不相交的静态 permit（amount <= 100）。
+        // 对比集剥离全部时序 permit 后不得误报缺陷 #4。
+        let src = r#"
+            permit(principal, action == P12Dual::Action::"Transfer", resource)
+            when { context.input.amount > 100 }
+            when temporal { formerly within 10m P12Dual::Action::"Approve"::notice{} };
+
+            permit(principal, action == P12Dual::Action::"Transfer", resource)
+            when { context.input.amount > 100 }
+            when temporal { !(formerly within 10m P12Dual::Action::"Approve"::notice{}) };
+
+            permit(principal, action == P12Dual::Action::"Transfer", resource)
+            when { context.input.amount <= 100 };
+        "#;
+        let bundle = CompiledDogwoodBundle::from_source(src, &ss, &ps, &cfg).expect("bundle");
+        let findings = check_unconditional_permit_bypass(&bundle, &[], &cfg)
+            .await
+            .expect("defect 4 check");
+        assert!(
+            findings.is_empty(),
+            "互补双时序 permit + 无关静态 permit 不得误报缺陷 #4: {findings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_2_linear_projection_handles_10_plus_leaves_and_bipolar_witness() {
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace P12Lin {
+                entity Agent;
+                entity Doc;
+                action "Approve" appliesTo { principal: [Agent], resource: [Doc] };
+                action "Call" appliesTo {
+                    principal: [Agent],
+                    resource: [Doc],
+                    context: { input: { highRisk: Bool, flag: Bool } }
+                };
+            }
+        "#;
+        let events_src = r#"
+            decision event <A>::request {
+                ...inputs(A),
+                pin callerPrincipal: principalType(A) = principal,
+                callerResource: resourceType(A),
+            }
+            event <A>::notice {
+                ...inputs(A),
+                pin callerPrincipal: principalType(A) = principal,
+            }
+        "#;
+        let ps = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let ss = ServiceSchema::builder()
+            .event_schema_str(events_src)
+            .build()
+            .expect("events");
+
+        // 1. 12 叶矛盾时序规则（> 旧 8 叶阈值）：线性投影不触发 OverApproxTier1 误跳过，检出 High 级 UnsatisfiableTemporalGuard。
+        let mut twelve_clauses = String::new();
+        for mins in 2..=11 {
+            twelve_clauses.push_str(&format!(
+                "when temporal {{ formerly within {mins}m P12Lin::Action::\"Approve\"::notice{{}} }}\n"
+            ));
+        }
+        let unsat12_src = format!(
+            r#"
+            permit(principal, action == P12Lin::Action::"Call", resource)
+            when {{ context.input.highRisk }}
+            {twelve_clauses}
+            when temporal {{ formerly within 5s P12Lin::Action::"Approve"::notice{{}} }}
+            unless temporal {{ formerly within 1h P12Lin::Action::"Approve"::notice{{}} }};
+            "#
+        );
+        let unsat12_bundle =
+            CompiledDogwoodBundle::from_source(&unsat12_src, &ss, &ps, &cfg).expect("unsat12");
+        assert_eq!(unsat12_bundle.executable_leaves().len(), 12);
+        let deg = check_temporal_guard_degeneracy(&unsat12_bundle, &cfg)
+            .await
+            .expect("12-leaf degeneracy");
+        assert!(
+            deg.iter().any(|f| {
+                f.kind == DefectKind::UnsatisfiableTemporalGuard && f.severity == Severity::High
+            }),
+            "12 叶跨块矛盾必须检出 High 级 UnsatisfiableTemporalGuard: {deg:?}"
+        );
+
+        // 2. 10 双极性叶（> 旧 6 叶阈值）：线性自由布尔 Term::Var 投影保留 highRisk 静态条件，零误报缺陷 #4。
+        let mut bipolar_conj = String::from("context.input.highRisk");
+        for mins in 1..=10 {
+            bipolar_conj.push_str(&format!(
+                " && (context.input.flag == temporal {{ formerly within {mins}m P12Lin::Action::\"Approve\"::notice{{}} }})"
+            ));
+        }
+        let bipolar10_src = format!(
+            r#"
+            permit(principal, action == P12Lin::Action::"Call", resource)
+            when {{ {bipolar_conj} }};
+            permit(principal, action == P12Lin::Action::"Call", resource)
+            when {{ !context.input.highRisk }};
+            "#
+        );
+        let bipolar10_bundle =
+            CompiledDogwoodBundle::from_source(&bipolar10_src, &ss, &ps, &cfg).expect("bipolar10");
+        assert_eq!(bipolar10_bundle.executable_leaves().len(), 10);
+        let call_env = bipolar10_bundle
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Call"))
+            .expect("Call env");
+        let leaf_ids: Vec<String> = bipolar10_bundle
+            .executable_leaves()
+            .iter()
+            .map(|l| l.id.clone())
+            .collect();
+        let leaf_id_refs: BTreeSet<&str> = leaf_ids.iter().map(String::as_str).collect();
+        let guarded_pid = bipolar10_bundle
+            .lowered()
+            .as_cedar()
+            .policies()
+            .find(|p| collect_referenced_leaves(p, &leaf_id_refs).len() == 10)
+            .map(|p| p.id().to_string())
+            .expect("10-leaf guarded policy");
+        let m_g = call_env
+            .rule_match_term(&guarded_pid)
+            .expect("guarded rule match term");
+        let proj = project_leaves_linear(
+            &m_g,
+            &call_env.symenv().request.context,
+            &leaf_ids,
+            "__dw_test_b_",
+        );
+        assert_eq!(
+            proj.free_vars.len(),
+            10,
+            "10 个双极性叶应映射为 10 个自由 Term::Var"
+        );
+        assert_ne!(proj.term, Term::from(true), "不得退化为常量 true");
+        let bypass10 = check_unconditional_permit_bypass(&bipolar10_bundle, &[], &cfg)
+            .await
+            .expect("10-leaf bipolar bypass check");
+        assert!(
+            bypass10.is_empty(),
+            "互斥 !highRisk 静态 permit 不得在 10 叶规则上误报缺陷 #4: {bypass10:?}"
+        );
+
+        // 3. 真实双极性局部旁路：线性自归约须产出 VerifiedReplay 见证且无 ReplayMismatch。
+        let bipolar_real_src = r#"
+            permit(principal, action == P12Lin::Action::"Call", resource)
+            when {
+                context.input.highRisk
+                && (context.input.flag == temporal { formerly within 10m P12Lin::Action::"Approve"::notice{} })
+            };
+            permit(principal == P12Lin::Agent::"admin", action == P12Lin::Action::"Call", resource)
+            when { context.input.highRisk };
+        "#;
+        let bipolar_real = CompiledDogwoodBundle::from_source(bipolar_real_src, &ss, &ps, &cfg)
+            .expect("bipolar_real");
+        let real_bypass = check_unconditional_permit_bypass(&bipolar_real, &[], &cfg)
+            .await
+            .expect("real bipolar bypass check");
+        assert_eq!(real_bypass.len(), 1, "real_bypass={real_bypass:?}");
+        assert_eq!(real_bypass[0].severity, Severity::Medium);
+        assert!(
+            real_bypass[0]
+                .witnesses
+                .iter()
+                .any(|w| w.status == WitnessStatus::VerifiedReplay)
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_2_full_shadow_applies_static_exemptions() {
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace P12Ex {
+                entity Agent;
+                entity Doc;
+                action "Approve" appliesTo { principal: [Agent], resource: [Doc] };
+                action "Write" appliesTo { principal: [Agent], resource: [Doc] };
+            }
+        "#;
+        let ps = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let ss = ServiceSchema::defaults();
+
+        // 1. 全量遮蔽且完整声明豁免 -> 降级为 Info，ValidateReport::clean == true。
+        let full_src = r#"
+            @id("guarded")
+            permit(principal, action == P12Ex::Action::"Write", resource)
+            when temporal { formerly within 10m P12Ex::Action::"Approve"::request{} };
+
+            @id("emergency")
+            permit(principal, action == P12Ex::Action::"Write", resource);
+        "#;
+        let full_bundle = CompiledDogwoodBundle::from_source(full_src, &ss, &ps, &cfg).expect("b");
+        let raw_findings = check_unconditional_permit_bypass(&full_bundle, &[], &cfg)
+            .await
+            .expect("raw bypass");
+        assert!(
+            raw_findings.iter().any(|f| f.severity == Severity::High),
+            "未豁免全覆盖遮蔽应为 High: {raw_findings:?}"
+        );
+        let exemptions = vec![StaticExemptionDecl {
+            guarded_policy_id: "guarded".into(),
+            exempt_policy_ids: vec!["emergency".into()],
+        }];
+        let exempt_findings = check_unconditional_permit_bypass(&full_bundle, &exemptions, &cfg)
+            .await
+            .expect("exempt bypass");
+        assert!(
+            exempt_findings.iter().all(|f| f.severity == Severity::Info),
+            "完整豁免的全覆盖遮蔽不得报 High/Medium: {exempt_findings:?}"
+        );
+        assert!(ValidateReport::from_findings(exempt_findings, Vec::new()).clean);
+
+        // 2. 全量遮蔽但仅豁免 admin，非 admin 仍被未豁免规则遮蔽 -> 必须保持 High。
+        let split_src = r#"
+            @id("guarded")
+            permit(principal, action == P12Ex::Action::"Write", resource)
+            when temporal { formerly within 10m P12Ex::Action::"Approve"::request{} };
+
+            @id("emergency")
+            permit(principal == P12Ex::Agent::"admin", action == P12Ex::Action::"Write", resource);
+
+            @id("leak")
+            permit(principal, action == P12Ex::Action::"Write", resource)
+            when { principal != P12Ex::Agent::"admin" };
+        "#;
+        let split_bundle =
+            CompiledDogwoodBundle::from_source(split_src, &ss, &ps, &cfg).expect("split");
+        let split_findings = check_unconditional_permit_bypass(&split_bundle, &exemptions, &cfg)
+            .await
+            .expect("split bypass");
+        assert!(
+            split_findings.iter().any(|f| f.severity == Severity::High),
+            "扣除豁免后仍存在未豁免全遮蔽请求，必须保持 High: {split_findings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_2_action_spec_suffixes_typo_rejection_output_ip_and_principal_prefix() {
+        // 1. action_spec_matches 兼容 Dogwood ::request / ::response 后缀与精确后缀匹配。
+        assert!(action_spec_matches(r#"Owl::Action::"Foo::request""#, "Foo"));
+        assert!(action_spec_matches(
+            r#"Owl::Action::"Foo::response""#,
+            "Foo"
+        ));
+        assert!(action_spec_matches(
+            r#"Owl::Action::"Foo::request""#,
+            r#"Action::"Foo""#
+        ));
+        assert!(action_spec_matches(
+            r#"Owl::Action::"Foo::response""#,
+            r#"Action::"Foo""#
+        ));
+        assert!(action_spec_matches(
+            r#"Owl::Action::"Foo::request""#,
+            r#"Owl::Action::"Foo""#
+        ));
+        assert!(!action_spec_matches(
+            r#"Other::Action::"Foo::request""#,
+            r#"Owl::Action::"Foo""#
+        ));
+        assert!(action_spec_matches(
+            r#"Owl::Action::"Foo::request""#,
+            "Foo::request"
+        ));
+        assert!(!action_spec_matches(
+            r#"Owl::Action::"Foo::response""#,
+            "Foo::request"
+        ));
+        assert!(!action_spec_matches(
+            r#"Owl::Action::"Foo""#,
+            "Foo::request"
+        ));
+        assert!(action_spec_matches(
+            r#"Owl::Action::"Foo::request""#,
+            r#"Owl::Action::"Foo"::request"#
+        ));
+        assert!(!action_spec_matches(
+            r#"Owl::Action::"Foo::response""#,
+            r#"Owl::Action::"Foo"::request"#
+        ));
+
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace Hyg {
+                entity Agent = { org: String };
+                entity Doc;
+                action "Call" appliesTo {
+                    principal: [Agent],
+                    resource: [Doc],
+                    context: {
+                        sourceIp: ipaddr,
+                        output?: { ip: ipaddr }
+                    }
+                };
+            }
+        "#;
+        let ps = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let ss = ServiceSchema::defaults();
+        let src = r#"
+            permit(principal, action == Hyg::Action::"Call", resource)
+            when {
+                principal.org == "acme"
+                && context.sourceIp.isInRange(ip("10.0.0.0/8"))
+            };
+        "#;
+        let bundle = CompiledDogwoodBundle::from_source(src, &ss, &ps, &cfg).expect("bundle");
+
+        // 2. 拼写错误的动作名必须返回 Err(Error::InvalidArgs)，严禁静默 0 查询返回 clean = true。
+        let typo_perim = PerimeterConfig {
+            flow: FlowPerimeter {
+                sensitive_sinks: vec![r#"Hyg::Action::"TypoSink""#.into()],
+                trusted_approvals: vec![r#"Hyg::Action::"Call""#.into()],
+                ..FlowPerimeter::default()
+            },
+            ..PerimeterConfig::default()
+        };
+        assert!(matches!(
+            check_data_perimeter(&bundle, &typo_perim, &cfg).await,
+            Err(Error::InvalidArgs(_))
+        ));
+
+        let typo_quota = vec![QuotaRuleConfig {
+            request_action: "NoSuchAction".into(),
+            completion_action: r#"Hyg::Action::"Call""#.into(),
+            intended_limit: 1,
+            window_secs: 60,
+            weight_field: None,
+        }];
+        assert!(matches!(
+            check_response_based_rate_limit_race(&bundle, &typo_quota, &cfg).await,
+            Err(Error::InvalidArgs(_))
+        ));
+
+        // 3. 网络自动发现排除 context.output.ip；trusted_org_attr 剥离 "principal." 前缀。
+        let ok_perim = PerimeterConfig {
+            identity: IdentityPerimeter {
+                trusted_orgs: vec!["acme".into()],
+                trusted_org_attr: Some("principal.org".into()),
+                delegation_actions: Vec::new(),
+            },
+            network: NetworkPerimeter {
+                expected_cidrs: vec!["10.0.0.0/8".into()],
+                ..NetworkPerimeter::default()
+            },
+            ..PerimeterConfig::default()
+        };
+        let ok_rep = check_data_perimeter(&bundle, &ok_perim, &cfg)
+            .await
+            .expect("ok perimeter");
+        assert!(
+            ok_rep.clean,
+            "context.output.ip 必须被排除且 principal.org 须剥离前缀后通过: {ok_rep}"
+        );
+
+        let bad_output_attr = PerimeterConfig {
+            network: NetworkPerimeter {
+                expected_cidrs: vec!["10.0.0.0/8".into()],
+                source_ip_attr: Some("context.output.ip".into()),
+                ..NetworkPerimeter::default()
+            },
+            ..PerimeterConfig::default()
+        };
+        assert!(matches!(
+            check_data_perimeter(&bundle, &bad_output_attr, &cfg).await,
+            Err(Error::ConfigParse(_))
+        ));
+
+        // 4. P0-12：RequestDomain 域收窄与 ContractOverApprox 均不得视为全局证明。
+        let narrowed_cfg = AnalysisConfig {
+            domain: dogwood_symcc::QueryDomain::RequestDomain,
+            ..AnalysisConfig::default()
+        };
+        let narrowed_scope = ProofScope::from_config(
+            &narrowed_cfg,
+            ProviderModelTier::None,
+            TierLevel::Tier2ExactDecidable,
+        );
+        assert!(!is_global_proof(&narrowed_scope));
+        let contract_scope = ProofScope::from_config(
+            &cfg,
+            ProviderModelTier::ContractOverApprox,
+            TierLevel::Tier2ExactDecidable,
+        );
+        assert!(!is_global_proof(&contract_scope));
+
+        let narrowed_bundle =
+            CompiledDogwoodBundle::from_source(src, &ss, &ps, &narrowed_cfg).expect("narrowed");
+        let narrowed_rep = check_data_perimeter(&narrowed_bundle, &ok_perim, &narrowed_cfg)
+            .await
+            .expect("narrowed perimeter");
+        assert!(
+            !narrowed_rep.clean,
+            "RequestDomain 域窄化周界结果不得静默 clean = true: {narrowed_rep:?}"
+        );
+        assert!(
+            !narrowed_rep.all_proved_allowing_bounded(),
+            "域窄化不得被 --allow-bounded-bmc 放行"
+        );
+        assert!(
+            narrowed_rep
+                .violations
+                .iter()
+                .all(|v| v.message.contains("Inconclusive"))
+        );
+        assert!(!narrowed_rep.warnings.is_empty());
     }
 }

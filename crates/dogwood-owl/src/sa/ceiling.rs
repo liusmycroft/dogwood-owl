@@ -14,47 +14,84 @@ use cedar_policy_core::validator::ValidatorSchema;
 use cedar_policy_core::validator::types::{EntityKind, EntityLUB, Type};
 use dogwood_symcc::{DecisionMode, Error, RequestEnvSummary, Result};
 
-use super::types::{AccessSummaryResult, TOP_LABEL};
+use super::types::{AccessSummaryResult, SigmaKind, TOP_LABEL};
 
 const MAX_GUARD_NODES: usize = 4096;
 
-/// 将无时序条件的访问摘要（`Sigma_zero`、`Sigma_may` 或纯 Cedar `Sigma_cond`）导出为标准 Cedar `permit` 红线策略文档。
-///
-/// 若任意立方体包含非空 `temporal_predicates`，返回 [`Error::InvalidArgs`]；
-/// 若任意非 `"action"`、非 `TOP` 静态谓词键缺少有效的 `static_cedar_exprs` 映射，同样返回 [`Error::InvalidArgs`] 以防止静默丢弃约束。
-/// 在 [`DecisionMode::HostStrict`]（或 `proof_scope` 为 `None` 的保守默认口径）下，未提供 schema 时不为任何 `GetAttr` 路径假设必选性，
-/// 而是按 Cedar 短路语义为未受守卫的属性读取合成 `(base has attr)` 存在性守卫；无法通过 `has` 消除运行时错误的谓词合取项会被安全放宽（省略）并附带注释，
-/// 保持 `Orig(r) == Allow => Ceiling(r) == Allow`。
-/// 返回前通过 `PolicySet` 解析自校验，失败映射为 [`Error::DogwoodFrontend`]。
-pub fn export_ceiling(results: &[AccessSummaryResult]) -> Result<String> {
-    export_ceiling_impl(results, false, None)
+/// 控制 Cedar `permit` 红线策略导出行为的显式选项。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CeilingExportOptions {
+    /// 是否丢弃立方体中的 `temporal_predicates` 以导出静态过近似红线（默认 `false`）。
+    pub project_temporal: bool,
+    /// 是否允许导出依赖非空 `single_parent_axioms` 的摘要，并在文档头部追加显式 `// ASSUMPTION` 注释（默认 `false`）。
+    pub allow_single_parent_axioms: bool,
 }
 
-/// 使用给定 Cedar [`Schema`] 导出无时序访问摘要的 `permit` 红线策略文档。
+/// 使用显式 [`CeilingExportOptions`] 与可选 [`Schema`] 将全历史访问摘要导出为标准 Cedar `permit` 红线策略文档。
+///
+/// 强制校验全历史过近似前置条件（`Allow(P) => Allow(ceiling)`）：
+/// - 拒绝 `SigmaKind::Zero`（仅覆盖零长空历史）；
+/// - 拒绝 `proof_scope` 为 `Some(scope)` 且 `!scope.is_unbounded_global_proof()` 的有界、缩域或契约过近似摘要；
+/// - 拒绝包含非空 `single_parent_axioms` 的摘要，除非 `options.allow_single_parent_axioms == true`
+///   （启用后在文档头部显式写入 `// ASSUMPTION (single-parent): ...` 注释）；
+/// - 当 `options.project_temporal == false` 且任意立方体包含非空 `temporal_predicates` 时返回 [`Error::InvalidArgs`]；
+/// - 若任意非 `"action"`、非 `TOP` 静态谓词键缺少有效的 `static_cedar_exprs` 映射，返回 [`Error::InvalidArgs`]。
+///
+/// 在 [`DecisionMode::HostStrict`]（或 `proof_scope` 为 `None` 的保守默认口径）下，按语法树布尔极性递归合成
+/// `has` 存在性守卫：正极性原子生成 `(base has attr) && atom`，负极性原子将 `has` 置于否定内侧生成
+/// `!((base has attr) && atom)`，使缺失实体或缺失可选属性在否定作用域下保守放宽为 `true` 且零运行时报错。
+/// 返回前通过 [`PolicySet::from_str`] 自校验，失败映射为 [`Error::DogwoodFrontend`]。
+pub fn export_ceiling_with_options(
+    results: &[AccessSummaryResult],
+    schema: Option<&Schema>,
+    options: CeilingExportOptions,
+) -> Result<String> {
+    export_ceiling_impl(results, schema.map(|s| s.as_ref()), options)
+}
+
+/// 将无时序条件的全历史访问摘要（`Sigma_may` 或纯 Cedar `Sigma_cond`）导出为标准 Cedar `permit` 红线策略文档。
+///
+/// 拒绝 `SigmaKind::Zero`、非无界全域 `proof_scope`、非空 `single_parent_axioms` 以及含非空 `temporal_predicates` 的立方体；
+/// 若需显式放宽时序条件或携带单亲前提导出，请改用 [`export_static_projection_ceiling`] 或 [`export_ceiling_with_options`]。
+/// 返回前通过 `PolicySet` 解析自校验，失败映射为 [`Error::DogwoodFrontend`]。
+pub fn export_ceiling(results: &[AccessSummaryResult]) -> Result<String> {
+    export_ceiling_with_options(results, None, CeilingExportOptions::default())
+}
+
+/// 使用给定 Cedar [`Schema`] 导出无时序全历史访问摘要（`Sigma_may` 或纯 Cedar `Sigma_cond`）的 `permit` 红线策略文档。
 ///
 /// 在 [`DecisionMode::HostStrict`] 下，依据 `schema` 的精确 `is_required` 元数据省略可证明必选属性的冗余 `has` 守卫：
 /// - 对于 `Record`（含 `context` 及嵌套记录），`is_required == true` 的字段省略 `has` 守卫；
-/// - 对于 `Entity`，首次属性读取仍保留 `has` 守卫以防实体缺席 `Entities` 触发 `EntityDoesNotExist` 级联拒绝，
-///   同一实体经 `has` / `hasTag` 证明存在后的其余必选属性省略 `has` 守卫；
+/// - 对于 `Entity`，首次属性读取仍保留极性敏感 `has` 守卫以防实体缺席 `Entities` 触发 `EntityDoesNotExist` 级联拒绝，
+///   同一实体经正极性 `has` / `hasTag` 证明存在后的其余必选属性省略 `has` 守卫；
 /// - 所有可选属性始终保留显式短路 `has` 守卫。
 pub fn export_ceiling_with_schema(
     results: &[AccessSummaryResult],
     schema: &Schema,
 ) -> Result<String> {
-    export_ceiling_impl(results, false, Some(schema.as_ref()))
+    export_ceiling_with_options(results, Some(schema), CeilingExportOptions::default())
 }
 
-/// 将访问摘要导出为安全的静态过近似 Cedar `permit` 红线策略文档。
+/// 将全历史访问摘要（`Sigma_may` 或 `Sigma_cond`）导出为安全的静态过近似 Cedar `permit` 红线策略文档。
 ///
+/// 拒绝 `SigmaKind::Zero`、非无界全域 `proof_scope` 与未显式授权的 `single_parent_axioms`。
 /// 对于携带 `temporal_predicates` 的立方体，丢弃时序合取项仅放宽 `permit` 覆盖面
 /// （恒保持 `Allow(P) => Allow(ceiling)`），并在对应 `permit` 上方附带
 /// `// temporal guard over-approximated: ...` 注释。返回前通过 [`PolicySet::from_str`] 自校验。
 pub fn export_static_projection_ceiling(results: &[AccessSummaryResult]) -> Result<String> {
-    export_ceiling_impl(results, true, None)
+    export_ceiling_with_options(
+        results,
+        None,
+        CeilingExportOptions {
+            project_temporal: true,
+            allow_single_parent_axioms: false,
+        },
+    )
 }
 
-/// 使用给定 Cedar [`Schema`] 将访问摘要导出为安全的静态过近似 `permit` 红线策略文档。
+/// 使用给定 Cedar [`Schema`] 将全历史访问摘要（`Sigma_may` 或 `Sigma_cond`）导出为安全的静态过近似 `permit` 红线策略文档。
 ///
+/// 拒绝 `SigmaKind::Zero`、非无界全域 `proof_scope` 与未显式授权的 `single_parent_axioms`。
 /// 对于携带 `temporal_predicates` 的立方体，丢弃时序合取项仅放宽 `permit` 覆盖面
 /// （恒保持 `Allow(P) => Allow(ceiling)`），并在对应 `permit` 上方附带
 /// `// temporal guard over-approximated: ...` 注释；同时依据 `schema` 的精确 `is_required`
@@ -63,7 +100,14 @@ pub fn export_static_projection_ceiling_with_schema(
     results: &[AccessSummaryResult],
     schema: &Schema,
 ) -> Result<String> {
-    export_ceiling_impl(results, true, Some(schema.as_ref()))
+    export_ceiling_with_options(
+        results,
+        Some(schema),
+        CeilingExportOptions {
+            project_temporal: true,
+            allow_single_parent_axioms: false,
+        },
+    )
 }
 
 #[derive(Debug, Clone, Default)]
@@ -428,15 +472,6 @@ fn expr_may_error_under_host_strict(
     }
 }
 
-fn has_short_circuit_op(expr: &Expr) -> bool {
-    expr.subexpressions().any(|sub| {
-        matches!(
-            sub.expr_kind(),
-            ExprKind::And { .. } | ExprKind::Or { .. } | ExprKind::If { .. }
-        )
-    })
-}
-
 fn consume_budget(budget: &mut usize) -> Option<()> {
     *budget = budget.checked_sub(1)?;
     Some(())
@@ -446,6 +481,12 @@ fn conjoin_exprs(exprs: Vec<Expr>) -> Option<Expr> {
     let mut iter = exprs.into_iter().rev();
     let last = iter.next()?;
     Some(iter.fold(last, |acc, expr| Expr::and(expr, acc)))
+}
+
+fn disjoin_exprs(exprs: Vec<Expr>) -> Option<Expr> {
+    let mut iter = exprs.into_iter().rev();
+    let last = iter.next()?;
+    Some(iter.fold(last, |acc, expr| Expr::or(expr, acc)))
 }
 
 fn conjoin_or_true(exprs: Vec<Expr>) -> Expr {
@@ -633,43 +674,22 @@ fn collect_eval_guards(
     }
 }
 
-fn guard_or_chain(
-    parts: &[&Expr],
-    guards: &GuardState,
-    schema_env: Option<&SchemaEnv<'_>>,
-    budget: &mut usize,
-) -> Option<Expr> {
-    let (&first, rest) = parts.split_first()?;
-    if rest.is_empty() {
-        return guard_bool(first, false, guards, schema_env, budget);
-    }
-    let (first_prefix, after_first_guards) =
-        guard_defined_prefix(first, guards, schema_env, budget)?;
-    let first_g = guard_bool(first, false, &after_first_guards, schema_env, budget)?;
-    let rest_g = guard_or_chain(rest, &after_first_guards, schema_env, budget)?;
-    Some(prepend_guards(first_prefix, Expr::or(first_g, rest_g)))
-}
-
-fn guard_negated_and_chain(
-    parts: &[&Expr],
-    guards: &GuardState,
-    schema_env: Option<&SchemaEnv<'_>>,
-    budget: &mut usize,
-) -> Option<Expr> {
-    let (&first, rest) = parts.split_first()?;
-    if rest.is_empty() {
-        return guard_bool(first, true, guards, schema_env, budget);
-    }
-    let (first_prefix, after_first_guards) =
-        guard_defined_prefix(first, guards, schema_env, budget)?;
-    let first_g = guard_bool(first, false, &after_first_guards, schema_env, budget)?;
-    let mut then_guards = after_first_guards;
-    collect_positive_guards(&first_g, &mut then_guards);
-    let rest_neg = guard_negated_and_chain(rest, &then_guards, schema_env, budget)?;
-    Some(prepend_guards(
-        first_prefix,
-        Expr::ite(first_g, rest_neg, Expr::val(true)),
-    ))
+/// `cedar-policy-core` parses `a >= b` as `!(a < b)` and `a > b` as `!(a <= b)`.
+/// Distinguish those positive syntactic comparisons from explicit `!expr` negations
+/// via the original source snippet so `context.opt >= 20` keeps positive polarity
+/// (`(context has opt) && (context.opt >= 20)`) while `!(principal.level > 5)`
+/// keeps negative polarity (`!((principal has level) && (principal.level > 5))`).
+fn is_syntactic_desugared_order_relop(not_expr: &Expr, arg: &Expr) -> bool {
+    matches!(
+        arg.expr_kind(),
+        ExprKind::BinaryApp {
+            op: BinaryOp::Less | BinaryOp::LessEq,
+            ..
+        }
+    ) && not_expr
+        .source_loc()
+        .and_then(|loc| loc.snippet())
+        .is_some_and(|snippet| !snippet.trim_start().starts_with('!'))
 }
 
 fn guard_bool(
@@ -691,28 +711,31 @@ fn guard_bool(
         ExprKind::UnaryApp {
             op: UnaryOp::Not,
             arg,
-        } => guard_bool(arg, !negated, guards, schema_env, budget),
+        } if !is_syntactic_desugared_order_relop(expr, arg) => {
+            guard_bool(arg, !negated, guards, schema_env, budget)
+        }
         ExprKind::And { .. } => {
             let mut parts = Vec::new();
             flatten_and(expr, &mut parts);
-            if !negated {
-                let mut cur_guards = guards.clone();
-                let mut guarded_parts = Vec::with_capacity(parts.len());
-                for part in parts {
-                    let part_g = guard_bool(part, false, &cur_guards, schema_env, budget)?;
-                    collect_positive_guards(&part_g, &mut cur_guards);
-                    guarded_parts.push(part_g);
-                }
-                conjoin_exprs(guarded_parts)
-            } else {
-                guard_negated_and_chain(&parts, guards, schema_env, budget)
+            let mut cur_guards = guards.clone();
+            let mut guarded_parts = Vec::with_capacity(parts.len());
+            for part in parts {
+                let part_g = guard_bool(part, false, &cur_guards, schema_env, budget)?;
+                collect_positive_guards(&part_g, &mut cur_guards);
+                guarded_parts.push(part_g);
             }
+            let conj = conjoin_exprs(guarded_parts)?;
+            Some(if negated { Expr::not(conj) } else { conj })
         }
         ExprKind::Or { .. } => {
             let mut parts = Vec::new();
             flatten_or(expr, &mut parts);
             if !negated {
-                guard_or_chain(&parts, guards, schema_env, budget)
+                let mut guarded_parts = Vec::with_capacity(parts.len());
+                for part in parts {
+                    guarded_parts.push(guard_bool(part, false, guards, schema_env, budget)?);
+                }
+                disjoin_exprs(guarded_parts)
             } else {
                 let mut cur_guards = guards.clone();
                 let mut guarded_parts = Vec::with_capacity(parts.len());
@@ -736,31 +759,75 @@ fn guard_bool(
             collect_positive_guards(&test_g, &mut then_guards);
             let then_g = guard_bool(then_expr, negated, &then_guards, schema_env, budget)?;
             let else_g = guard_bool(else_expr, negated, &after_test_guards, schema_env, budget)?;
-            Some(prepend_guards(
-                test_prefix,
-                Expr::ite(test_g, then_g, else_g),
-            ))
+            let ite = Expr::ite(test_g, then_g, else_g);
+            Some(if negated {
+                match conjoin_exprs(test_prefix) {
+                    Some(test_defined) => Expr::ite(test_defined, ite, Expr::val(true)),
+                    None => ite,
+                }
+            } else {
+                prepend_guards(test_prefix, ite)
+            })
         }
         _ => {
             let (prefix, _) = guard_defined_prefix(expr, guards, schema_env, budget)?;
-            let body = if negated {
-                Expr::not(expr.clone())
-            } else {
-                expr.clone()
-            };
-            Some(prepend_guards(prefix, body))
+            let guarded = prepend_guards(prefix, expr.clone());
+            Some(if negated { Expr::not(guarded) } else { guarded })
         }
     }
 }
 
 fn export_ceiling_impl(
     results: &[AccessSummaryResult],
-    allow_temporal_projection: bool,
     schema: Option<&ValidatorSchema>,
+    options: CeilingExportOptions,
 ) -> Result<String> {
+    let allow_temporal_projection = options.project_temporal;
+    let mut header_comments = Vec::new();
     let mut policies = Vec::new();
 
     for summary in results {
+        if summary.sigma_kind == SigmaKind::Zero {
+            return Err(Error::InvalidArgs(format!(
+                "环境 {} 的摘要口径为 Sigma_zero（仅覆盖零长空历史），违反全历史过近似契约 Allow(P) => Allow(ceiling)，拒绝导出 Cedar 红线；请改用 Sigma_may 或 Sigma_cond 摘要",
+                summary.env,
+            )));
+        }
+        if let Some(scope) = &summary.proof_scope
+            && !scope.is_unbounded_global_proof()
+        {
+            return Err(Error::InvalidArgs(format!(
+                "环境 {} 的 proof_scope 非无界全域证明（tier={:?}, requested_domain={:?}, provider_tier={:?}, bound_certificate={:?}），违反全历史过近似契约 Allow(P) => Allow(ceiling)，拒绝导出 Cedar 红线",
+                summary.env,
+                scope.tier_used,
+                scope.requested_domain,
+                scope.provider_tier,
+                scope.bound_certificate,
+            )));
+        }
+        if !summary.single_parent_axioms.is_empty() {
+            if !options.allow_single_parent_axioms {
+                return Err(Error::InvalidArgs(format!(
+                    "环境 {} 依赖 {} 条单亲层级互斥公理（single_parent_axioms），在未声明单亲前提的实体存储上不保证全历史过近似；请使用 export_ceiling_with_options 并显式设置 allow_single_parent_axioms = true",
+                    summary.env,
+                    summary.single_parent_axioms.len(),
+                )));
+            }
+            let env_label = sanitize_comment(&summary.env.to_string());
+            for axiom in &summary.single_parent_axioms {
+                header_comments.push(format!(
+                    "// ASSUMPTION (single-parent) [{env_label}]: {}",
+                    sanitize_comment(axiom),
+                ));
+            }
+        }
+        if summary.truncated {
+            header_comments.push(format!(
+                "// NOTE (truncated): summary for {} reached budget or dimension cap; residual cubes retained as sound over-approximation.",
+                sanitize_comment(&summary.env.to_string()),
+            ));
+        }
+
         let p_ty = &summary.env.principal;
         let a_uid = &summary.env.action;
         let r_ty = &summary.env.resource;
@@ -776,7 +843,7 @@ fn export_ceiling_impl(
         for (cube_idx, cube) in summary.cubes.iter().enumerate() {
             if !cube.temporal_predicates.is_empty() && !allow_temporal_projection {
                 return Err(Error::InvalidArgs(format!(
-                    "环境 {} 第 {} 条立方体包含 {} 项时序条件，无法直接导出为纯 Cedar 红线；请改用 export_static_projection_ceiling 或改用 Sigma_may / Sigma_zero 摘要",
+                    "环境 {} 第 {} 条立方体包含 {} 项时序条件，无法直接导出为纯 Cedar 红线；请改用 export_static_projection_ceiling 或改用 Sigma_may 摘要",
                     summary.env,
                     cube_idx + 1,
                     cube.temporal_predicates.len(),
@@ -866,33 +933,6 @@ fn export_ceiling_impl(
                             collect_positive_guards(expr, &mut cube_guards);
                             conds.push(format!("({})", item.expr_str));
                         }
-                        Some(expr) if !has_short_circuit_op(expr) => {
-                            let mut next_guards = cube_guards.clone();
-                            let mut prefix = Vec::new();
-                            let mut budget = MAX_GUARD_NODES;
-                            if collect_eval_guards(
-                                expr,
-                                &mut next_guards,
-                                schema_env.as_ref(),
-                                &mut prefix,
-                                &mut budget,
-                            )
-                            .is_some()
-                            {
-                                for guard in prefix {
-                                    conds.push(format!("({guard})"));
-                                }
-                                cube_guards = next_guards;
-                                collect_positive_guards(expr, &mut cube_guards);
-                                conds.push(format!("({})", item.expr_str));
-                            } else {
-                                widened_host_strict.push(format!(
-                                    "{} = {}",
-                                    sanitize_comment(item.key),
-                                    sanitize_comment(item.expr_str),
-                                ));
-                            }
-                        }
                         Some(expr) => {
                             let mut budget = MAX_GUARD_NODES;
                             if let Some(rewritten) = guard_bool(
@@ -903,7 +943,19 @@ fn export_ceiling_impl(
                                 &mut budget,
                             ) {
                                 collect_positive_guards(&rewritten, &mut cube_guards);
-                                conds.push(format!("({rewritten})"));
+                                let mut parts = Vec::new();
+                                flatten_and(&rewritten, &mut parts);
+                                if let Some((&last, guards_prefix)) = parts.split_last()
+                                    && !guards_prefix.is_empty()
+                                    && last == expr
+                                {
+                                    for guard in guards_prefix {
+                                        conds.push(format!("({guard})"));
+                                    }
+                                    conds.push(format!("({})", item.expr_str));
+                                } else {
+                                    conds.push(format!("({rewritten})"));
+                                }
                             } else {
                                 widened_host_strict.push(format!(
                                     "{} = {}",
@@ -959,10 +1011,15 @@ fn export_ceiling_impl(
         }
     }
 
-    let output = if policies.is_empty() {
+    let body = if policies.is_empty() {
         "// No permitted access found (default deny).\n".to_string()
     } else {
         format!("{}\n", policies.join("\n\n"))
+    };
+    let output = if header_comments.is_empty() {
+        body
+    } else {
+        format!("{}\n\n{body}", header_comments.join("\n"))
     };
 
     PolicySet::from_str(&output).map_err(|e| {
@@ -979,9 +1036,14 @@ mod tests {
     use cedar_policy::{
         Authorizer, Context, Decision, Entities, EntityUid, Request, ValidationMode, Validator,
     };
-    use dogwood_symcc::{AnalysisConfig, ProofScope, ProviderModelTier, TierLevel};
+    use dogwood_language::{PolicySchema, ServiceSchema};
+    use dogwood_symcc::{
+        AnalysisConfig, BoundCertificate, CompiledDogwoodBundle, ProofScope, ProviderModelTier,
+        QueryDomain, TierLevel,
+    };
 
-    use super::super::types::{CubeStatus, SigmaKind, SummaryCube};
+    use super::super::engine::summarize_access;
+    use super::super::types::{AccessSummaryBudget, CubeStatus, SigmaKind, SummaryCube};
     use super::*;
 
     fn sample_summary(
@@ -1098,7 +1160,8 @@ mod tests {
         let strict_out = export_ceiling(&[sample_summary(None, cubes.clone())])
             .expect("HostStrict ceiling export succeeds");
         assert!(strict_out.contains("HostStrict error-safety over-approximated:"));
-        assert!(strict_out.contains("(!(context.z_flag))"));
+        assert!(strict_out.contains("!((context has z_flag) && context.z_flag)"));
+        assert!(!strict_out.contains("(context has z_flag) && (!(context.z_flag))"));
         assert!(!strict_out.contains("when { (context.a_x + 1 == 10) }"));
         assert!(strict_out.contains(r#"(principal == Demo::User::"alice")"#));
         assert!(!strict_out.contains(r#"when { (principal.getTag("role")"#));
@@ -1290,7 +1353,8 @@ mod tests {
         assert_eq!(errs_or_bob, Vec::<String>::new());
         assert_eq!(d_or_bob, Decision::Deny);
 
-        // Negation: `!(context.opt == 1)` on (alice, {}) -> Deny without throwing.
+        // Negation: `!(context.opt == 1)` guards inside `!` so missing `opt` safely
+        // over-approximates to Allow with zero runtime errors (P0-3).
         let not_summary = sample_summary(
             Some(DecisionMode::HostStrict),
             vec![cube_from(
@@ -1300,6 +1364,12 @@ mod tests {
         );
         let not_out = export_ceiling(&[not_summary]).expect("export succeeds");
         let not_pset = PolicySet::from_str(&not_out).expect("parse not ceiling");
+        assert!(
+            Validator::new(schema.clone())
+                .validate(&not_pset, ValidationMode::Strict)
+                .validation_passed(),
+            "negated optional atom ceiling must pass strict validation:\n{not_out}"
+        );
         let (d_not_empty, errs_not_empty) = eval_host_strict(
             &schema,
             &not_pset,
@@ -1308,7 +1378,17 @@ mod tests {
             &entities,
         );
         assert_eq!(errs_not_empty, Vec::<String>::new());
-        assert_eq!(d_not_empty, Decision::Deny);
+        assert_eq!(d_not_empty, Decision::Allow);
+
+        let (d_not_one, errs_not_one) = eval_host_strict(
+            &schema,
+            &not_pset,
+            r#"Demo::User::"alice""#,
+            serde_json::json!({ "opt": 1 }),
+            &entities,
+        );
+        assert_eq!(errs_not_one, Vec::<String>::new());
+        assert_eq!(d_not_one, Decision::Deny);
 
         let (d_not_two, errs_not_two) = eval_host_strict(
             &schema,
@@ -1520,5 +1600,330 @@ mod tests {
                 .validation_passed(),
             "schema-aware static projection ceiling must pass strict validation:\n{out}"
         );
+    }
+
+    #[test]
+    fn p0_2_rejects_sigma_zero_non_global_scopes_and_unopted_single_parent_axioms() {
+        let mut zero = sample_summary(Some(DecisionMode::HostStrict), Vec::new());
+        zero.sigma_kind = SigmaKind::Zero;
+        assert!(matches!(
+            export_ceiling(std::slice::from_ref(&zero)),
+            Err(Error::InvalidArgs(_))
+        ));
+        assert!(matches!(
+            export_static_projection_ceiling(std::slice::from_ref(&zero)),
+            Err(Error::InvalidArgs(_))
+        ));
+        assert!(matches!(
+            export_ceiling_with_options(
+                &[zero],
+                None,
+                CeilingExportOptions {
+                    project_temporal: true,
+                    allow_single_parent_axioms: true,
+                },
+            ),
+            Err(Error::InvalidArgs(_))
+        ));
+
+        let cfg = AnalysisConfig::default();
+
+        let mut bounded = sample_summary(None, Vec::new());
+        bounded.proof_scope = Some(ProofScope::from_config(
+            &cfg,
+            ProviderModelTier::None,
+            TierLevel::Tier3BoundedK(8),
+        ));
+        assert!(matches!(
+            export_ceiling(&[bounded]),
+            Err(Error::InvalidArgs(_))
+        ));
+
+        let mut fallback = sample_summary(None, Vec::new());
+        fallback.proof_scope = Some(
+            ProofScope::from_config(
+                &cfg,
+                ProviderModelTier::None,
+                TierLevel::Tier2ExactDecidable,
+            )
+            .with_bound_certificate(Some(BoundCertificate::BoundedFallback { max_history_k: 4 })),
+        );
+        assert!(matches!(
+            export_ceiling(&[fallback]),
+            Err(Error::InvalidArgs(_))
+        ));
+
+        let narrowed_cfg = AnalysisConfig {
+            domain: QueryDomain::RequestDomain,
+            ..AnalysisConfig::default()
+        };
+        let mut narrowed = sample_summary(None, Vec::new());
+        narrowed.proof_scope = Some(ProofScope::from_config(
+            &narrowed_cfg,
+            ProviderModelTier::None,
+            TierLevel::Tier2ExactDecidable,
+        ));
+        assert!(matches!(
+            export_ceiling(&[narrowed]),
+            Err(Error::InvalidArgs(_))
+        ));
+
+        let mut contract = sample_summary(None, Vec::new());
+        contract.proof_scope = Some(ProofScope::from_config(
+            &cfg,
+            ProviderModelTier::ContractOverApprox,
+            TierLevel::Tier2ExactDecidable,
+        ));
+        assert!(matches!(
+            export_ceiling(&[contract]),
+            Err(Error::InvalidArgs(_))
+        ));
+
+        let mut sp = sample_summary(
+            Some(DecisionMode::HostStrict),
+            vec![cube_from(
+                &[("principal", "alice")],
+                &[("principal", r#"principal == Demo::User::"alice""#)],
+            )],
+        );
+        sp.single_parent_axioms =
+            vec![r#"!((principal in Demo::Org::"o-1") && (principal in Demo::Org::"o-2"))"#.into()];
+        assert!(matches!(
+            export_ceiling(std::slice::from_ref(&sp)),
+            Err(Error::InvalidArgs(_))
+        ));
+        assert!(matches!(
+            export_static_projection_ceiling(std::slice::from_ref(&sp)),
+            Err(Error::InvalidArgs(_))
+        ));
+        let sp_out = export_ceiling_with_options(
+            &[sp],
+            None,
+            CeilingExportOptions {
+                project_temporal: false,
+                allow_single_parent_axioms: true,
+            },
+        )
+        .expect("explicit allow_single_parent_axioms succeeds");
+        assert!(sp_out.contains("// ASSUMPTION (single-parent)"));
+        assert!(sp_out.contains(r#"Demo::Org::"o-1""#));
+        assert!(PolicySet::from_str(&sp_out).is_ok());
+
+        let mut truncated =
+            sample_summary(Some(DecisionMode::HostStrict), vec![cube_from(&[], &[])]);
+        truncated.truncated = true;
+        let trunc_out = export_ceiling(&[truncated]).expect("truncated summary remains exportable");
+        assert!(trunc_out.contains("// NOTE (truncated):"));
+    }
+
+    #[tokio::test]
+    async fn p0_3_missing_entity_differential_over_approx_on_negated_required_attrs() {
+        let schema_src = r#"
+            namespace Demo {
+                entity User = {
+                    is_banned: Bool,
+                    level: Long,
+                    role: String,
+                };
+                entity Doc;
+                action "Read" appliesTo {
+                    principal: [User],
+                    resource: [Doc],
+                };
+            }
+        "#;
+        let pol_src = r#"
+            permit(principal, action == Demo::Action::"Read", resource);
+            forbid(principal, action == Demo::Action::"Read", resource)
+            when { principal has is_banned && principal.is_banned };
+        "#;
+        let cfg = AnalysisConfig::default();
+        let ps = PolicySchema::from_cedarschema_str(schema_src).expect("policy schema");
+        let ss = ServiceSchema::defaults();
+        let bundle = CompiledDogwoodBundle::from_source(pol_src, &ss, &ps, &cfg).expect("bundle");
+        let results = summarize_access(
+            &bundle,
+            SigmaKind::Cond,
+            &AccessSummaryBudget::default(),
+            &cfg,
+        )
+        .await
+        .expect("summarize_access succeeds");
+
+        let (schema, _) = Schema::from_cedarschema_str(schema_src).expect("cedar schema");
+        let orig_pset = PolicySet::from_str(pol_src).expect("orig policy set");
+        let schemaless_src = export_ceiling(&results).expect("schemaless ceiling");
+        let schema_src_out = export_ceiling_with_schema(&results, &schema).expect("schema ceiling");
+        let schemaless_pset = PolicySet::from_str(&schemaless_src).expect("parse schemaless");
+        let schema_pset = PolicySet::from_str(&schema_src_out).expect("parse schema");
+
+        for (label, src, pset) in [
+            ("schemaless", &schemaless_src, &schemaless_pset),
+            ("schema", &schema_src_out, &schema_pset),
+        ] {
+            assert!(
+                Validator::new(schema.clone())
+                    .validate(pset, ValidationMode::Strict)
+                    .validation_passed(),
+                "{label} ceiling must pass strict validation:\n{src}"
+            );
+            assert!(
+                !src.contains("(principal has is_banned) && (!(principal.is_banned))"),
+                "{label} ceiling must place has guard inside negation:\n{src}"
+            );
+        }
+
+        let eval_read = |pset: &PolicySet, principal: &str, entities: &Entities| {
+            let p_uid: EntityUid = principal.parse().expect("principal");
+            let a_uid: EntityUid = r#"Demo::Action::"Read""#.parse().expect("action");
+            let r_uid: EntityUid = r#"Demo::Doc::"d1""#.parse().expect("resource");
+            let ctx = Context::from_json_value(serde_json::json!({}), Some((&schema, &a_uid)))
+                .expect("ctx");
+            let req = Request::new(p_uid, a_uid, r_uid, ctx, Some(&schema)).expect("req");
+            let resp = Authorizer::new().is_authorized(&req, pset, entities);
+            let errors: Vec<String> = resp
+                .diagnostics()
+                .errors()
+                .map(ToString::to_string)
+                .collect();
+            let decision = if errors.is_empty() {
+                resp.decision()
+            } else {
+                Decision::Deny
+            };
+            (decision, errors)
+        };
+
+        let empty = Entities::empty();
+        assert_eq!(
+            eval_read(&orig_pset, r#"Demo::User::"ghost""#, &empty),
+            (Decision::Allow, Vec::new())
+        );
+        assert_eq!(
+            eval_read(&schemaless_pset, r#"Demo::User::"ghost""#, &empty),
+            (Decision::Allow, Vec::new())
+        );
+        assert_eq!(
+            eval_read(&schema_pset, r#"Demo::User::"ghost""#, &empty),
+            (Decision::Allow, Vec::new())
+        );
+
+        let present = Entities::from_json_value(
+            serde_json::json!([
+                {
+                    "uid": { "type": "Demo::User", "id": "banned" },
+                    "attrs": { "is_banned": true, "level": 10, "role": "banned" },
+                    "parents": []
+                },
+                {
+                    "uid": { "type": "Demo::User", "id": "clean" },
+                    "attrs": { "is_banned": false, "level": 3, "role": "member" },
+                    "parents": []
+                },
+                {
+                    "uid": { "type": "Demo::Doc", "id": "d1" },
+                    "attrs": {},
+                    "parents": []
+                },
+            ]),
+            Some(&schema),
+        )
+        .expect("present entities");
+        for pset in [&orig_pset, &schemaless_pset, &schema_pset] {
+            assert_eq!(
+                eval_read(pset, r#"Demo::User::"banned""#, &present),
+                (Decision::Deny, Vec::new())
+            );
+            assert_eq!(
+                eval_read(pset, r#"Demo::User::"clean""#, &present),
+                (Decision::Allow, Vec::new())
+            );
+        }
+
+        // Negated comparison, inequality, double negation, De Morgan And/Or, and negated If.
+        let cases = [
+            (
+                "neg_cmp",
+                "!(principal.level > 5)",
+                Decision::Allow,
+                Decision::Deny,
+                Decision::Allow,
+            ),
+            (
+                "neq",
+                r#"principal.role != "banned""#,
+                Decision::Allow,
+                Decision::Deny,
+                Decision::Allow,
+            ),
+            (
+                "double_neg",
+                "!!(principal.is_banned)",
+                Decision::Deny,
+                Decision::Allow,
+                Decision::Deny,
+            ),
+            (
+                "neg_and",
+                "!(principal.is_banned && principal.level > 5)",
+                Decision::Allow,
+                Decision::Deny,
+                Decision::Allow,
+            ),
+            (
+                "neg_or",
+                "!(principal.is_banned || principal.level > 5)",
+                Decision::Allow,
+                Decision::Deny,
+                Decision::Allow,
+            ),
+            (
+                "neg_if",
+                "!(if principal.is_banned then principal.level > 5 else false)",
+                Decision::Allow,
+                Decision::Deny,
+                Decision::Allow,
+            ),
+        ];
+        for (name, expr_str, want_ghost, want_banned, want_clean) in cases {
+            let mut summary = sample_summary(
+                Some(DecisionMode::HostStrict),
+                vec![cube_from(&[(name, "cond")], &[(name, expr_str)])],
+            );
+            summary.env.action = r#"Demo::Action::"Read""#.to_string();
+            for (mode_label, out) in [
+                (
+                    "schemaless",
+                    export_ceiling(std::slice::from_ref(&summary)).expect("schemaless"),
+                ),
+                (
+                    "schema",
+                    export_ceiling_with_schema(&[summary], &schema).expect("schema"),
+                ),
+            ] {
+                let pset = PolicySet::from_str(&out).expect("parse case ceiling");
+                assert!(
+                    Validator::new(schema.clone())
+                        .validate(&pset, ValidationMode::Strict)
+                        .validation_passed(),
+                    "case `{name}` ({mode_label}) must pass strict validation:\n{out}"
+                );
+                assert_eq!(
+                    eval_read(&pset, r#"Demo::User::"ghost""#, &empty),
+                    (want_ghost, Vec::new()),
+                    "case `{name}` ({mode_label}) ghost:\n{out}"
+                );
+                assert_eq!(
+                    eval_read(&pset, r#"Demo::User::"banned""#, &present),
+                    (want_banned, Vec::new()),
+                    "case `{name}` ({mode_label}) banned:\n{out}"
+                );
+                assert_eq!(
+                    eval_read(&pset, r#"Demo::User::"clean""#, &present),
+                    (want_clean, Vec::new()),
+                    "case `{name}` ({mode_label}) clean:\n{out}"
+                );
+            }
+        }
     }
 }

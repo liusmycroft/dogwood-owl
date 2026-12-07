@@ -458,6 +458,41 @@ impl ReplayVerifier {
                     detail: "待重放事件序列为空".into(),
                 });
             }
+            match self.config.clock {
+                ClockDiscipline::Nondecreasing => {
+                    for step in 1..events.len() {
+                        let prev_ts = events[step - 1].timestamp();
+                        let cur_ts = events[step].timestamp();
+                        if cur_ts < prev_ts {
+                            return Err(Error::ReplayMismatch {
+                                step,
+                                detail: format!(
+                                    "事件时间戳违反 Nondecreasing 时钟纪律：step {} ({prev_ts}) > step {} ({cur_ts})",
+                                    step - 1,
+                                    step
+                                ),
+                            });
+                        }
+                    }
+                }
+                ClockDiscipline::StrictTicks => {
+                    for step in 1..events.len() {
+                        let prev_ts = events[step - 1].timestamp();
+                        let cur_ts = events[step].timestamp();
+                        if cur_ts <= prev_ts {
+                            return Err(Error::ReplayMismatch {
+                                step,
+                                detail: format!(
+                                    "事件时间戳违反 StrictTicks 时钟纪律：step {} ({prev_ts}) >= step {} ({cur_ts})",
+                                    step - 1,
+                                    step
+                                ),
+                            });
+                        }
+                    }
+                }
+                ClockDiscipline::Arrival => {}
+            }
             let mirror_rule = self.config.mirror.as_mirror_rule();
             let mut verdicts = Vec::with_capacity(sides.len());
             let mut last_leaf_bindings = Vec::with_capacity(sides.len());
@@ -502,7 +537,7 @@ impl ReplayVerifier {
                 let switch_point = match schedule {
                     DeploymentSchedule::ColdStart => None,
                     DeploymentSchedule::LiveUpdate { switch_at } if is_live_new => {
-                        Some(switch_at.min(events.len() - 1))
+                        (switch_at < events.len()).then_some(switch_at)
                     }
                     DeploymentSchedule::LiveUpdate { .. } => None,
                 };
@@ -578,11 +613,14 @@ impl ReplayVerifier {
 
                 let (actual_decision, errors) =
                     apply_decision_mode(&resp, self.config.decision_mode);
-                let determining_rules: Vec<String> = resp
+                let mut determining_rules: Vec<String> = resp
                     .diagnostics()
                     .reason()
                     .map(|r| r.cedar_policy_id.clone())
                     .collect();
+                if self.config.decision_mode == DecisionMode::HostStrict && !errors.is_empty() {
+                    determining_rules.clear();
+                }
 
                 if let Some(expected) = spec.expected_decision
                     && actual_decision != expected
@@ -1189,15 +1227,23 @@ pub(crate) fn decode_cedar_state(
     }
 
     // 收集所有已知实体 UID（principal、resource、策略字面实体、context 内实体与模型表中出现的实体）。
-    let mut worklist: Vec<(String, String)> = vec![principal.clone(), resource.clone()];
+    let mut request_roots: Vec<EntityUidKey> = vec![principal.clone(), resource.clone()];
+    for v in request_context.values() {
+        collect_value_entities(v, &mut request_roots);
+    }
+    let mut seed_entities: BTreeSet<EntityUidKey> = request_roots.iter().cloned().collect();
+    for ent in literal_entities {
+        seed_entities.insert(ent.clone());
+    }
+    let mut worklist: Vec<(String, String)> = Vec::new();
+    for def in model_defs.values() {
+        collect_sexpr_entities(&def.body, index, &mut worklist);
+    }
     for ent in literal_entities {
         worklist.push(ent.clone());
     }
-    for v in request_context.values() {
-        collect_value_entities(v, &mut worklist);
-    }
-    for def in model_defs.values() {
-        collect_sexpr_entities(&def.body, index, &mut worklist);
+    for ent in &request_roots {
+        worklist.push(ent.clone());
     }
     let p_smt_var = index.var_smt(&plan.principal_var).map(|(s, _)| s);
     let r_smt_var = index.var_smt(&plan.resource_var).map(|(s, _)| s);
@@ -1214,6 +1260,8 @@ pub(crate) fn decode_cedar_state(
     }
 
     let mut entities: BTreeMap<EntityUidKey, EntityRecordEntry> = BTreeMap::new();
+    let mut evaluated_ancs: BTreeMap<EntityUidKey, BTreeMap<String, BTreeSet<String>>> =
+        BTreeMap::new();
     let mut visited = BTreeSet::new();
 
     while let Some((ety, eid)) = worklist.pop() {
@@ -1267,12 +1315,17 @@ pub(crate) fn decode_cedar_state(
 
         // 提取合法直接父边（过滤非直接 memberOf 类型，避免 Cedar 层级校验报错）。
         let mut parents = Vec::new();
+        let mut node_ancs_by_ty: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let direct_allowed = allowed_parents.get(&ety);
         let anc_prefix = format!("ancs[{ety}, ");
         for (uuf_id, uuf) in &index.uufs_by_id {
-            if !uuf_id.starts_with(&anc_prefix) {
+            let Some(target_ty) = uuf_id
+                .strip_prefix(&anc_prefix)
+                .and_then(|rest| rest.strip_suffix(']'))
+                .map(str::trim)
+            else {
                 continue;
-            }
+            };
             let evaluated = lookup_uuf_app_extracted(
                 &uuf.smt_name,
                 &ety,
@@ -1292,9 +1345,13 @@ pub(crate) fn decode_cedar_state(
             let Some(evaluated) = evaluated else {
                 continue;
             };
+            let ty_set = node_ancs_by_ty.entry(target_ty.to_string()).or_default();
             let mut set_ents = Vec::new();
             collect_sexpr_entities(&evaluated, index, &mut set_ents);
             for (pty, pid) in set_ents {
+                if pty == target_ty {
+                    ty_set.insert(pid.clone());
+                }
                 if pty == ety && pid == eid {
                     continue;
                 }
@@ -1307,8 +1364,51 @@ pub(crate) fn decode_cedar_state(
             }
         }
 
+        if !node_ancs_by_ty.is_empty() {
+            evaluated_ancs.insert((ety.clone(), eid.clone()), node_ancs_by_ty);
+        }
         entities.insert((ety, eid), (attrs, parents));
     }
+
+    // Propagate footprint seeds transitively through entity-valued attributes.
+    let mut seed_queue: Vec<EntityUidKey> = seed_entities.iter().cloned().collect();
+    while let Some(key) = seed_queue.pop() {
+        let Some((attrs, _)) = entities.get(&key) else {
+            continue;
+        };
+        let mut attr_ents = Vec::new();
+        for v in attrs.values() {
+            collect_value_entities(v, &mut attr_ents);
+        }
+        for ent in attr_ents {
+            if seed_entities.insert(ent.clone()) {
+                seed_queue.push(ent);
+            }
+        }
+    }
+
+    // Drop spurious non-footprint parent edges `u -> v` that contradict an evaluated
+    // transitive ancestor set of any footprint seed `s` (`u in ancs(s)` but `v not in ancs(s)`).
+    for (node, (_, parents)) in entities.iter_mut() {
+        if seed_entities.contains(node) || parents.is_empty() {
+            continue;
+        }
+        parents.retain(|(vty, vid)| {
+            !seed_entities.iter().any(|seed| {
+                let Some(seed_ancs) = evaluated_ancs.get(seed) else {
+                    return false;
+                };
+                let reaches_node = seed_ancs
+                    .get(&node.0)
+                    .is_some_and(|ids| ids.contains(&node.1));
+                reaches_node && seed_ancs.get(vty).is_some_and(|v_ids| !v_ids.contains(vid))
+            })
+        });
+    }
+
+    // Break any remaining directed ancestor cycles (mirroring Cedar `Extractor.lean`),
+    // prioritizing edges from request roots and footprint seeds.
+    prune_ancestor_cycles(&mut entities, &request_roots, &seed_entities);
 
     Ok(DecodedCedarState {
         principal,
@@ -1316,6 +1416,106 @@ pub(crate) fn decode_cedar_state(
         request_context,
         entities,
     })
+}
+
+/// Iterative 3-color DFS cycle filter guaranteeing the decoded entity parent graph is a DAG
+/// without dropping acyclic edges reachable from request roots or footprint seeds.
+fn prune_ancestor_cycles(
+    entities: &mut BTreeMap<EntityUidKey, EntityRecordEntry>,
+    request_roots: &[EntityUidKey],
+    seed_entities: &BTreeSet<EntityUidKey>,
+) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Color {
+        Visiting,
+        Done,
+    }
+
+    let mut color: BTreeMap<EntityUidKey, Color> = BTreeMap::new();
+    let mut roots: Vec<EntityUidKey> = Vec::with_capacity(entities.len());
+    let mut queued: BTreeSet<EntityUidKey> = BTreeSet::new();
+    for k in request_roots {
+        if entities.contains_key(k) && queued.insert(k.clone()) {
+            roots.push(k.clone());
+        }
+    }
+    for k in seed_entities {
+        if entities.contains_key(k) && queued.insert(k.clone()) {
+            roots.push(k.clone());
+        }
+    }
+    for k in entities.keys() {
+        if queued.insert(k.clone()) {
+            roots.push(k.clone());
+        }
+    }
+
+    let mut pruned_parents: BTreeMap<EntityUidKey, Vec<EntityUidKey>> = BTreeMap::new();
+    for root in roots {
+        if color.contains_key(&root) {
+            continue;
+        }
+        let mut init_parents = entities
+            .get(&root)
+            .map(|(_, ps)| ps.clone())
+            .unwrap_or_default();
+        init_parents.sort_by_key(|p| !seed_entities.contains(p));
+        color.insert(root.clone(), Color::Visiting);
+        let mut stack: Vec<(EntityUidKey, Vec<EntityUidKey>, usize, Vec<EntityUidKey>)> =
+            vec![(root, init_parents, 0, Vec::new())];
+
+        while !stack.is_empty() {
+            let next_edge = if let Some(top) = stack.last_mut() {
+                if top.2 < top.1.len() {
+                    let parent = top.1[top.2].clone();
+                    top.2 += 1;
+                    let is_self = parent == top.0;
+                    Some((parent, is_self))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            match next_edge {
+                Some((_, true)) => {}
+                Some((parent, false)) => match color.get(&parent).copied() {
+                    Some(Color::Visiting) => {
+                        // Back-edge closes a directed cycle; prune it.
+                    }
+                    Some(Color::Done) => {
+                        let top_idx = stack.len() - 1;
+                        stack[top_idx].3.push(parent);
+                    }
+                    None => {
+                        let top_idx = stack.len() - 1;
+                        stack[top_idx].3.push(parent.clone());
+                        if entities.contains_key(&parent) {
+                            let mut next_parents = entities
+                                .get(&parent)
+                                .map(|(_, ps)| ps.clone())
+                                .unwrap_or_default();
+                            next_parents.sort_by_key(|p| !seed_entities.contains(p));
+                            color.insert(parent.clone(), Color::Visiting);
+                            stack.push((parent, next_parents, 0, Vec::new()));
+                        }
+                    }
+                },
+                None => {
+                    if let Some((node, _, _, kept)) = stack.pop() {
+                        color.insert(node.clone(), Color::Done);
+                        pruned_parents.insert(node, kept);
+                    }
+                }
+            }
+        }
+    }
+
+    for (node, kept) in pruned_parents {
+        if let Some((_, parents)) = entities.get_mut(&node) {
+            *parents = kept;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1707,6 +1907,18 @@ fn subst_and_eval_unary(
     match expr {
         SExpr::Symbol(s) if s == arg_name => arg_lit.cloned().unwrap_or_else(|| expr.clone()),
         SExpr::List(parts) => {
+            if parts.len() == 2
+                && let Some(sel) = parts[0].as_symbol()
+                && let Some(sort) = sel.strip_suffix("_eid")
+                && let Some(UnaryScalarVal::Entity(t, i)) =
+                    eval_unary_scalar_term(&parts[1], arg_name, ety, eid, index)
+                && index
+                    .entity_types_by_sort
+                    .get(sort)
+                    .is_none_or(|info| info.cedar_type == t)
+            {
+                return SExpr::StringLit(i);
+            }
             if parts.len() == 4 && parts[0].as_symbol() == Some("ite") {
                 if let Some(cond_val) = eval_unary_bool(&parts[1], arg_name, ety, eid, index) {
                     let branch = if cond_val { &parts[2] } else { &parts[3] };
@@ -1724,6 +1936,80 @@ fn subst_and_eval_unary(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnaryScalarVal {
+    Entity(String, String),
+    String(String),
+    Bool(bool),
+    Int(i128),
+    BitVec(u32, u128),
+}
+
+fn eval_unary_scalar_term(
+    expr: &SExpr,
+    arg_name: &str,
+    ety: &str,
+    eid: &str,
+    index: &CedarScriptIndex,
+) -> Option<UnaryScalarVal> {
+    match expr {
+        SExpr::Symbol(s) if s == arg_name => {
+            Some(UnaryScalarVal::Entity(ety.to_string(), eid.to_string()))
+        }
+        SExpr::Symbol(s) if s == "true" => Some(UnaryScalarVal::Bool(true)),
+        SExpr::Symbol(s) if s == "false" => Some(UnaryScalarVal::Bool(false)),
+        SExpr::StringLit(s) => Some(UnaryScalarVal::String(s.clone())),
+        SExpr::List(parts)
+            if parts.len() == 2
+                && parts[0]
+                    .as_symbol()
+                    .is_some_and(|sel| sel.ends_with("_eid")) =>
+        {
+            let sort = parts[0].as_symbol()?.strip_suffix("_eid")?;
+            let UnaryScalarVal::Entity(t, i) =
+                eval_unary_scalar_term(&parts[1], arg_name, ety, eid, index)?
+            else {
+                return None;
+            };
+            if index
+                .entity_types_by_sort
+                .get(sort)
+                .is_some_and(|info| info.cedar_type != t)
+            {
+                return None;
+            }
+            Some(UnaryScalarVal::String(i))
+        }
+        SExpr::List(parts) if parts.len() == 4 && parts[0].as_symbol() == Some("ite") => {
+            let cond_val = eval_unary_bool(&parts[1], arg_name, ety, eid, index)?;
+            let branch = if cond_val { &parts[2] } else { &parts[3] };
+            eval_unary_scalar_term(branch, arg_name, ety, eid, index)
+        }
+        _ => {
+            if let Some((t, i)) = decode_entity_sexpr(expr, index) {
+                Some(UnaryScalarVal::Entity(t, i))
+            } else if let Some(n) = decode_sexpr_int(expr) {
+                Some(UnaryScalarVal::Int(n))
+            } else if let Some((w, v)) = decode_bv_u128(expr) {
+                Some(UnaryScalarVal::BitVec(w, v))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn eval_unary_comparable(
+    expr: &SExpr,
+    arg_name: &str,
+    ety: &str,
+    eid: &str,
+    index: &CedarScriptIndex,
+) -> Option<UnaryScalarVal> {
+    eval_unary_scalar_term(expr, arg_name, ety, eid, index)
+        .or_else(|| eval_unary_bool(expr, arg_name, ety, eid, index).map(UnaryScalarVal::Bool))
+}
+
 fn eval_unary_bool(
     cond: &SExpr,
     arg_name: &str,
@@ -1739,33 +2025,104 @@ fn eval_unary_bool(
         };
     }
     let parts = cond.as_list()?;
+    if parts.len() == 2
+        && let Some(head_parts) = parts[0].as_list()
+        && head_parts.len() == 3
+        && head_parts[0].as_symbol() == Some("_")
+        && head_parts[1].as_symbol() == Some("is")
+        && let Some(ctor) = head_parts[2].as_symbol()
+    {
+        let UnaryScalarVal::Entity(t, i) =
+            eval_unary_scalar_term(&parts[1], arg_name, ety, eid, index)?
+        else {
+            return None;
+        };
+        if let Some((ct, ci)) = decode_entity_sexpr(&SExpr::Symbol(ctor.to_string()), index) {
+            return Some(t == ct && i == ci);
+        }
+        if let Some(info) = index.entity_types_by_sort.get(ctor)
+            && info.enum_members.is_none()
+        {
+            return Some(info.cedar_type == t);
+        }
+        return None;
+    }
     match parts.first().and_then(SExpr::as_symbol)? {
-        "=" if parts.len() == 3 => {
-            let lit = if parts[1].as_symbol() == Some(arg_name) {
-                &parts[2]
-            } else if parts[2].as_symbol() == Some(arg_name) {
-                &parts[1]
-            } else {
+        "=" if parts.len() >= 3 => {
+            let mut vals = Vec::with_capacity(parts.len() - 1);
+            for p in &parts[1..] {
+                vals.push(eval_unary_comparable(p, arg_name, ety, eid, index)?);
+            }
+            let first = &vals[0];
+            let disc = std::mem::discriminant(first);
+            if vals.iter().any(|v| std::mem::discriminant(v) != disc) {
                 return None;
-            };
-            decode_entity_sexpr(lit, index).map(|(t, i)| t == ety && i == eid)
+            }
+            Some(vals.iter().all(|v| v == first))
+        }
+        "distinct" if parts.len() >= 2 => {
+            let mut vals = Vec::with_capacity(parts.len() - 1);
+            for p in &parts[1..] {
+                vals.push(eval_unary_comparable(p, arg_name, ety, eid, index)?);
+            }
+            let disc = std::mem::discriminant(&vals[0]);
+            if vals.iter().any(|v| std::mem::discriminant(v) != disc) {
+                return None;
+            }
+            for i in 0..vals.len() {
+                for j in (i + 1)..vals.len() {
+                    if vals[i] == vals[j] {
+                        return Some(false);
+                    }
+                }
+            }
+            Some(true)
         }
         "not" if parts.len() == 2 => {
             eval_unary_bool(&parts[1], arg_name, ety, eid, index).map(|b| !b)
         }
         "and" => {
-            let mut acc = true;
+            let mut saw_unknown = false;
             for p in &parts[1..] {
-                acc &= eval_unary_bool(p, arg_name, ety, eid, index)?;
+                match eval_unary_bool(p, arg_name, ety, eid, index) {
+                    Some(false) => return Some(false),
+                    Some(true) => {}
+                    None => saw_unknown = true,
+                }
+            }
+            if saw_unknown { None } else { Some(true) }
+        }
+        "or" => {
+            let mut saw_unknown = false;
+            for p in &parts[1..] {
+                match eval_unary_bool(p, arg_name, ety, eid, index) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => saw_unknown = true,
+                }
+            }
+            if saw_unknown { None } else { Some(false) }
+        }
+        "=>" if parts.len() == 3 => {
+            let a = eval_unary_bool(&parts[1], arg_name, ety, eid, index);
+            let b = eval_unary_bool(&parts[2], arg_name, ety, eid, index);
+            match (a, b) {
+                (Some(false), _) | (_, Some(true)) => Some(true),
+                (Some(true), Some(false)) => Some(false),
+                _ => None,
+            }
+        }
+        "xor" if parts.len() >= 3 => {
+            let mut acc = false;
+            for p in &parts[1..] {
+                acc ^= eval_unary_bool(p, arg_name, ety, eid, index)?;
             }
             Some(acc)
         }
-        "or" => {
-            let mut acc = false;
-            for p in &parts[1..] {
-                acc |= eval_unary_bool(p, arg_name, ety, eid, index)?;
-            }
-            Some(acc)
+        "ite" if parts.len() == 4 => {
+            let c = eval_unary_bool(&parts[1], arg_name, ety, eid, index)?;
+            let branch = if c { &parts[2] } else { &parts[3] };
+            eval_unary_bool(branch, arg_name, ety, eid, index)
         }
         _ => None,
     }
@@ -7275,5 +7632,357 @@ mod tests {
             dur_ty,
             vs
         ));
+    }
+
+    #[test]
+    fn p0_9_decode_cedar_state_prunes_cyclic_non_footprint_group_ancestors() {
+        let ps = dogwood_language::PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Org {
+                entity Group in [Group];
+                entity User in [Group];
+                entity Doc;
+                action "Read" appliesTo {
+                    principal: [User],
+                    resource: [Doc],
+                };
+            }
+            "#,
+        )
+        .expect("schema");
+        let ss = dogwood_language::ServiceSchema::builder()
+            .event_schema_str("decision event <A>::request {}")
+            .build()
+            .expect("service schema");
+        let cfg = AnalysisConfig::default();
+        let pol = r#"
+            permit(principal is Org::User, action == Org::Action::"Read", resource is Org::Doc)
+            when { principal in Org::Group::"g1" };
+        "#;
+        let bundle = CompiledDogwoodBundle::from_source(pol, &ss, &ps, &cfg).expect("bundle");
+        let env_b = &bundle.envs()[0];
+        let plan = crate::encoder::build_cedar_anchor_plan(
+            &bundle,
+            env_b,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            false,
+        );
+        let raw_smt = format!(
+            "; Org::Group\n\
+             (declare-datatype E0 ((E0 (E0_eid String))))\n\
+             ; Org::User\n\
+             (declare-datatype E1 ((E1 (E1_eid String))))\n\
+             ; Org::Doc\n\
+             (declare-datatype E2 ((E2 (E2_eid String))))\n\
+             ; {}\n\
+             (declare-const t0 E1)\n\
+             ; {}\n\
+             (declare-const t1 E2)\n\
+             ; ancs[Org::User, Org::Group]\n\
+             (declare-fun f0 (E1) (Set E0))\n\
+             ; ancs[Org::Group, Org::Group]\n\
+             (declare-fun f1 (E0) (Set E0))\n",
+            plan.principal_var, plan.resource_var
+        );
+        let items = crate::sexpr::parse_smt_items(&raw_smt).expect("parse smt");
+        let index = crate::sexpr::index_cedar_items(&items);
+        let raw_model = r#"(
+            (define-fun t0 () E1 (E1 "u1"))
+            (define-fun t1 () E2 (E2 "d1"))
+            (define-fun f0 ((_arg_1 E1)) (Set E0)
+              (ite (= _arg_1 (E1 "u1"))
+                (set.union (set.singleton (E0 "g1")) (set.singleton (E0 "g2")))
+                (as set.empty (Set E0))))
+            (define-fun f1 ((_arg_1 E0)) (Set E0)
+              (ite (= (E0_eid _arg_1) "g1")
+                (set.singleton (E0 "g2"))
+                (ite (= (E0_eid _arg_1) "g2")
+                  (set.singleton (E0 "g1"))
+                  (ite (= (E0_eid _arg_1) "g3")
+                    (set.singleton (E0 "g4"))
+                    (ite (= (E0_eid _arg_1) "g4")
+                      (set.singleton (E0 "g3"))
+                      (as set.empty (Set E0)))))))
+        )"#;
+        let literals = BTreeSet::from([("Org::Group".to_string(), "g1".to_string())]);
+        let decoded = decode_cedar_state(
+            raw_model,
+            &BTreeMap::new(),
+            &plan,
+            &index,
+            &literals,
+            &bundle,
+            env_b,
+        )
+        .expect("decode_cedar_state must succeed on cyclic non-footprint ancestors");
+
+        // Verify the parent graph is a strict DAG (zero directed cycles).
+        for start in decoded.entities.keys() {
+            let mut stack: Vec<EntityUidKey> = decoded
+                .entities
+                .get(start)
+                .map(|(_, ps)| ps.clone())
+                .unwrap_or_default();
+            let mut seen = BTreeSet::new();
+            while let Some(cur) = stack.pop() {
+                assert_ne!(&cur, start, "cycle detected starting at {start:?}");
+                if seen.insert(cur.clone())
+                    && let Some((_, ps)) = decoded.entities.get(&cur)
+                {
+                    stack.extend(ps.iter().cloned());
+                }
+            }
+        }
+
+        // Native replay constructs cedar_policy::Entities without cycle error and evaluates Allow.
+        let universe = EventUniverse::build(&[&bundle], env_b.env());
+        let events = materialize_pure_cedar_event(
+            &decoded,
+            &universe,
+            bundle.augmented_schema().as_ref(),
+            cfg.mirror,
+        )
+        .expect("materialize event");
+        let empty = BTreeMap::new();
+        let spec = ReplaySideSpec {
+            label: "policy",
+            lowered: bundle.lowered(),
+            engine_mode: bundle.engine_mode(),
+            expected_decision: Some(DecisionKind::Allow),
+            expect_error: false,
+            expected_leaves: &empty,
+        };
+        let run = ReplayVerifier::new(cfg)
+            .verify_sides(&[spec], DeploymentSchedule::ColdStart, &events)
+            .expect("native replay must accept pruned acyclic entities");
+        assert_eq!(run.witness.status, WitnessStatus::VerifiedReplay);
+    }
+
+    #[test]
+    fn p0_9_eval_unary_bool_handles_eid_selector_and_distinct() {
+        let raw_smt = "; Demo::Owner\n(declare-datatype E0 ((E0 (E0_eid String))))\n";
+        let items = crate::sexpr::parse_smt_items(raw_smt).expect("parse smt");
+        let idx = crate::sexpr::index_cedar_items(&items);
+
+        let sel_eq = parse_single_sexpr(r#"(= (E0_eid _arg_1) "mgr")"#).expect("parse");
+        let sel_eq_sym = parse_single_sexpr(r#"(= "mgr" (E0_eid _arg_1))"#).expect("parse");
+        assert_eq!(
+            eval_unary_bool(&sel_eq, "_arg_1", "Demo::Owner", "mgr", &idx),
+            Some(true)
+        );
+        assert_eq!(
+            eval_unary_bool(&sel_eq, "_arg_1", "Demo::Owner", "dev", &idx),
+            Some(false)
+        );
+        assert_eq!(
+            eval_unary_bool(&sel_eq_sym, "_arg_1", "Demo::Owner", "mgr", &idx),
+            Some(true)
+        );
+
+        let dist_ent = parse_single_sexpr(r#"(distinct _arg_1 (E0 "a") (E0 "b"))"#).expect("parse");
+        assert_eq!(
+            eval_unary_bool(&dist_ent, "_arg_1", "Demo::Owner", "c", &idx),
+            Some(true)
+        );
+        assert_eq!(
+            eval_unary_bool(&dist_ent, "_arg_1", "Demo::Owner", "a", &idx),
+            Some(false)
+        );
+
+        let dist_str =
+            parse_single_sexpr(r#"(distinct (E0_eid _arg_1) "a" "mgr")"#).expect("parse");
+        assert_eq!(
+            eval_unary_bool(&dist_str, "_arg_1", "Demo::Owner", "mgr", &idx),
+            Some(false)
+        );
+        assert_eq!(
+            eval_unary_bool(&dist_str, "_arg_1", "Demo::Owner", "ops", &idx),
+            Some(true)
+        );
+
+        let def = ModelFnDef {
+            arg_name: Some("_arg_1".to_string()),
+            body: parse_single_sexpr(r#"(ite (= (E0_eid _arg_1) "mgr") "eng" "ops")"#)
+                .expect("parse ite"),
+        };
+        assert_eq!(
+            eval_unary_model_fn(&def, "Demo::Owner", "mgr", &idx),
+            Some(SExpr::StringLit("eng".to_string()))
+        );
+        assert_eq!(
+            eval_unary_model_fn(&def, "Demo::Owner", "other", &idx),
+            Some(SExpr::StringLit("ops".to_string()))
+        );
+    }
+
+    #[test]
+    fn p0_10_replay_verifier_enforces_clock_discipline_and_host_strict_rules() {
+        let ps = dogwood_language::PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Clk {
+                entity User;
+                entity Res;
+                action "Go" appliesTo {
+                    principal: [User],
+                    resource: [Res],
+                    context: { input: { x: Long } },
+                };
+            }
+            "#,
+        )
+        .expect("schema");
+        let ss = dogwood_language::ServiceSchema::builder()
+            .event_schema_str("decision event <A>::request {}")
+            .build()
+            .expect("service schema");
+        let base_cfg = AnalysisConfig::default();
+        let allow_b = CompiledDogwoodBundle::from_source(
+            r#"permit(principal is Clk::User, action == Clk::Action::"Go", resource is Clk::Res);"#,
+            &ss,
+            &ps,
+            &base_cfg,
+        )
+        .expect("allow bundle");
+        let deny_b = CompiledDogwoodBundle::from_source(
+            r#"forbid(principal is Clk::User, action == Clk::Action::"Go", resource is Clk::Res);"#,
+            &ss,
+            &ps,
+            &base_cfg,
+        )
+        .expect("deny bundle");
+
+        let mk_ev = |ts: i64, x: i64| {
+            Event::builder_for(&["Clk", "Action"], "Go", "request")
+                .timestamp(ts)
+                .principal_for("Clk::User", "u")
+                .resource_for("Clk::Res", "r")
+                .request_context_field(
+                    "input",
+                    Value::Object(BTreeMap::from([("x".to_string(), Value::Int(x))])),
+                )
+                .build()
+        };
+        let empty = BTreeMap::new();
+        let mk_spec = || ReplaySideSpec {
+            label: "policy",
+            lowered: allow_b.lowered(),
+            engine_mode: allow_b.engine_mode(),
+            expected_decision: Some(DecisionKind::Allow),
+            expect_error: false,
+            expected_leaves: &empty,
+        };
+
+        // Out-of-order timestamps rejected under Nondecreasing.
+        let err_nd = ReplayVerifier::new(AnalysisConfig {
+            clock: ClockDiscipline::Nondecreasing,
+            ..AnalysisConfig::default()
+        })
+        .verify_sides(
+            &[mk_spec()],
+            DeploymentSchedule::ColdStart,
+            &[mk_ev(10, 0), mk_ev(5, 0)],
+        )
+        .expect_err("Nondecreasing must reject decreasing timestamps");
+        assert!(matches!(err_nd, Error::ReplayMismatch { step: 1, .. }));
+
+        // Equal timestamps accepted under Nondecreasing, rejected under StrictTicks.
+        ReplayVerifier::new(AnalysisConfig {
+            clock: ClockDiscipline::Nondecreasing,
+            ..AnalysisConfig::default()
+        })
+        .verify_sides(
+            &[mk_spec()],
+            DeploymentSchedule::ColdStart,
+            &[mk_ev(10, 0), mk_ev(10, 0)],
+        )
+        .expect("Nondecreasing accepts equal timestamps");
+
+        let err_st = ReplayVerifier::new(AnalysisConfig {
+            clock: ClockDiscipline::StrictTicks,
+            ..AnalysisConfig::default()
+        })
+        .verify_sides(
+            &[mk_spec()],
+            DeploymentSchedule::ColdStart,
+            &[mk_ev(10, 0), mk_ev(10, 0)],
+        )
+        .expect_err("StrictTicks must reject equal timestamps");
+        assert!(matches!(err_st, Error::ReplayMismatch { step: 1, .. }));
+
+        // Decreasing timestamps allowed under Arrival.
+        ReplayVerifier::new(AnalysisConfig {
+            clock: ClockDiscipline::Arrival,
+            ..AnalysisConfig::default()
+        })
+        .verify_sides(
+            &[mk_spec()],
+            DeploymentSchedule::ColdStart,
+            &[mk_ev(10, 0), mk_ev(5, 0)],
+        )
+        .expect("Arrival permits out-of-order timestamps");
+
+        // P0-4: LiveUpdate { switch_at: 1 } must NOT prematurely switch on a 1-step trace.
+        let dual_specs = [
+            ReplaySideSpec {
+                label: "lhs",
+                lowered: allow_b.lowered(),
+                engine_mode: allow_b.engine_mode(),
+                expected_decision: Some(DecisionKind::Deny),
+                expect_error: false,
+                expected_leaves: &empty,
+            },
+            ReplaySideSpec {
+                label: "rhs",
+                lowered: deny_b.lowered(),
+                engine_mode: deny_b.engine_mode(),
+                expected_decision: Some(DecisionKind::Deny),
+                expect_error: false,
+                expected_leaves: &empty,
+            },
+        ];
+        ReplayVerifier::new(AnalysisConfig::default())
+            .verify_sides(
+                &dual_specs,
+                DeploymentSchedule::LiveUpdate { switch_at: 1 },
+                &[mk_ev(0, 0)],
+            )
+            .expect("1-step trace under switch_at=1 must stay on rhs (Deny) for both sides");
+
+        // P4-4: Under HostStrict, runtime error forcing Deny clears determining_rules.
+        let err_b = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Clk::User, action == Clk::Action::"Go", resource is Clk::Res);
+            permit(principal is Clk::User, action == Clk::Action::"Go", resource is Clk::Res)
+            when { context.input.x + 1 > 0 };
+            "#,
+            &ss,
+            &ps,
+            &base_cfg,
+        )
+        .expect("err bundle");
+        let err_spec = ReplaySideSpec {
+            label: "policy",
+            lowered: err_b.lowered(),
+            engine_mode: err_b.engine_mode(),
+            expected_decision: Some(DecisionKind::Deny),
+            expect_error: true,
+            expected_leaves: &empty,
+        };
+        let strict_run = ReplayVerifier::new(AnalysisConfig {
+            decision_mode: DecisionMode::HostStrict,
+            ..AnalysisConfig::default()
+        })
+        .verify_sides(
+            &[err_spec],
+            DeploymentSchedule::ColdStart,
+            &[mk_ev(0, i64::MAX)],
+        )
+        .expect("HostStrict fail-closed replay");
+        assert!(
+            strict_run.witness.verdicts[0].determining_rules.is_empty(),
+            "HostStrict fail-closed Deny must clear determining_rules, got {:?}",
+            strict_run.witness.verdicts[0].determining_rules
+        );
     }
 }

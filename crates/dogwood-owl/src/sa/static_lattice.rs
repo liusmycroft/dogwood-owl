@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-use cedar_policy::{PolicySet, RequestEnv, ValidationMode, Validator};
+use cedar_policy::{Policy, PolicyId, PolicySet, RequestEnv, ValidationMode, Validator};
 use cedar_policy_core::ast::{
     ActionConstraint, BinaryOp, Effect as CoreEffect, EntityReference, EntityType, EntityUID, Expr,
     ExprKind, Literal, Policy as CorePolicy, PrincipalOrResourceConstraint, UnaryOp, Var,
@@ -523,6 +523,56 @@ pub(crate) fn resolve_expr_and_guards(
         }
         ExprKind::Slot(_) | ExprKind::Unknown(_) => None,
     }
+}
+
+/// 批量严格校验 `(RequestEnv, pred_expr)` 列表：将全部可解析候选合并进单个 [`PolicySet`]，
+/// 仅调用一次 [`Validator::validate`]（`ValidationMode::Strict`）即可按 `PolicyId` 筛出全部合法项。
+pub(crate) fn filter_strict_valid_env_predicates(
+    validator: &Validator,
+    candidates: &[(&RequestEnv, &str)],
+) -> Vec<bool> {
+    let mut valid = vec![false; candidates.len()];
+    if candidates.is_empty() {
+        return valid;
+    }
+    let mut batch = PolicySet::new();
+    let mut parsed_ids: Vec<Option<PolicyId>> = Vec::with_capacity(candidates.len());
+    for (idx, (env, pred_expr)) in candidates.iter().enumerate() {
+        let p_ty = env.principal();
+        let a_uid = env.action();
+        let r_ty = env.resource();
+        let src = format!(
+            "permit(principal is {p_ty}, action == {a_uid}, resource is {r_ty}) when {{\n{pred_expr}\n}};"
+        );
+        let pid = PolicyId::new(format!("__dw_sa_pred_{idx}"));
+        if let Ok(policy) = Policy::parse(Some(pid.clone()), &src)
+            && batch.add(policy).is_ok()
+        {
+            parsed_ids.push(Some(pid));
+        } else {
+            parsed_ids.push(None);
+        }
+    }
+    if batch.is_empty() {
+        return valid;
+    }
+    let result = validator.validate(&batch, ValidationMode::Strict);
+    if result.validation_passed() {
+        for (slot, pid) in valid.iter_mut().zip(parsed_ids.iter()) {
+            *slot = pid.is_some();
+        }
+        return valid;
+    }
+    let failed: HashSet<&PolicyId> = result
+        .validation_errors()
+        .map(|err| err.policy_id())
+        .collect();
+    for (slot, pid) in valid.iter_mut().zip(parsed_ids.iter()) {
+        if let Some(id) = pid {
+            *slot = !failed.contains(&id);
+        }
+    }
+    valid
 }
 
 /// 严格校验安全网：确保进入格节点或公理列表的每条 Cedar 谓词均通过 `ValidationMode::Strict`。
@@ -1814,20 +1864,8 @@ impl<'a> LatticeBuilder<'a> {
     }
 }
 
-/// 构造指定 `RequestEnv` 的全部静态抽象维与预编译单亲互斥公理（不做 `focus_dims` / `max_dims` 截断）。
-///
-/// 返回 `(static_dims, axiom_strings, axiom_terms, axiom_enforce_terms)`。
-pub(crate) fn build_static_env_lattices(
-    bundle: &CompiledDogwoodBundle,
-    env_bundle: &CompiledEnvBundle,
-    single_parent_types: &[String],
-) -> (Vec<TemporalLattice>, Vec<String>, Vec<Term>, Vec<Term>) {
-    let schema = bundle.augmented_schema();
-    let vschema: &ValidatorSchema = schema.as_ref();
-    let validator = Validator::new(schema.clone());
-    let env = env_bundle.env();
-    let pset = bundle.lowered().as_cedar();
-
+/// 收集策略包中全部已提升时序叶字段名（供静态格构造与单亲公理收集复用）。
+pub(crate) fn collect_bundle_leaf_ids(bundle: &CompiledDogwoodBundle) -> BTreeSet<&str> {
     let mut leaf_ids: BTreeSet<&str> = bundle
         .executable_leaves()
         .iter()
@@ -1840,8 +1878,45 @@ pub(crate) fn build_static_env_lattices(
             .nonrelativized_temporal_fields()
             .map(|f| f.id.as_str()),
     );
+    leaf_ids
+}
 
-    let mut builder = LatticeBuilder::new(vschema, env, single_parent_types, &leaf_ids);
+/// 构造指定 `RequestEnv` 的全部静态抽象维与预编译单亲互斥公理（不做 `focus_dims` / `max_dims` 截断）。
+///
+/// 返回 `(static_dims, axiom_strings, axiom_terms, axiom_enforce_terms)`。
+#[cfg(test)]
+pub(crate) fn build_static_env_lattices(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    single_parent_types: &[String],
+) -> (Vec<TemporalLattice>, Vec<String>, Vec<Term>, Vec<Term>) {
+    let validator = Validator::new(bundle.augmented_schema().clone());
+    let leaf_ids = collect_bundle_leaf_ids(bundle);
+    build_static_env_lattices_with_validator(
+        bundle,
+        env_bundle,
+        &validator,
+        &leaf_ids,
+        single_parent_types,
+        None,
+    )
+}
+
+/// 复用全包共享的 [`Validator`]、时序叶集合与可选预校验单亲公理列表构造单环境静态格。
+pub(crate) fn build_static_env_lattices_with_validator(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    validator: &Validator,
+    leaf_ids: &BTreeSet<&str>,
+    single_parent_types: &[String],
+    precomputed_raw_axioms: Option<Vec<String>>,
+) -> (Vec<TemporalLattice>, Vec<String>, Vec<Term>, Vec<Term>) {
+    let schema = bundle.augmented_schema();
+    let vschema: &ValidatorSchema = schema.as_ref();
+    let env = env_bundle.env();
+    let pset = bundle.lowered().as_cedar();
+
+    let mut builder = LatticeBuilder::new(vschema, env, single_parent_types, leaf_ids);
     for policy in pset.policies() {
         let core_policy: &CorePolicy = policy.as_ref();
         if policy_matches_env(vschema, env, core_policy) {
@@ -1849,16 +1924,18 @@ pub(crate) fn build_static_env_lattices(
         }
     }
 
-    let static_dims = builder.finish(&validator, bundle, env_bundle);
+    let static_dims = builder.finish(validator, bundle, env_bundle);
 
-    let raw_axioms = collect_single_parent_axioms(
-        vschema,
-        &validator,
-        env,
-        &[pset],
-        single_parent_types,
-        &leaf_ids,
-    );
+    let raw_axioms = precomputed_raw_axioms.unwrap_or_else(|| {
+        collect_single_parent_axioms(
+            vschema,
+            validator,
+            env,
+            &[pset],
+            single_parent_types,
+            leaf_ids,
+        )
+    });
     let mut axiom_strings = Vec::with_capacity(raw_axioms.len());
     let mut axiom_terms = Vec::with_capacity(raw_axioms.len());
     let mut axiom_enforce_terms = Vec::new();

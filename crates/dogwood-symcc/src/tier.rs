@@ -23,9 +23,9 @@ use crate::config::{
     AnalysisConfig, ClockDiscipline, DecisionMode, EngineMode, MirrorMode, QueryDomain,
     RequestEnvSummary, Result,
 };
-use crate::encoder::bapa_distinct::analyze_bapa_distinct_leaves;
+use crate::encoder::EventUniverse;
+use crate::encoder::bapa_distinct::{BapaDistinctPlan, analyze_bapa_distinct_leaves_with_mirror};
 use crate::encoder::clock_monitor::compile_conditions_to_monitor_with_partition_keys;
-use crate::encoder::{EventUniverse, SymVal};
 use crate::witness::{DecisionKind, DeploymentSchedule, ProviderModelTier, TraceWitness};
 
 /// 统一四级可判定性层级（对应数学规范 §2.1）。
@@ -285,6 +285,25 @@ impl ProofScope {
         self
     }
 
+    pub fn is_domain_narrowed(&self) -> bool {
+        self.requested_domain.is_some()
+    }
+
+    pub fn is_unbounded_global_proof(&self) -> bool {
+        !matches!(self.tier_used, TierLevel::Tier3BoundedK(_))
+            && self
+                .bound_certificate
+                .as_ref()
+                .is_none_or(|c| c.is_unbounded_complete())
+            && !self.is_domain_narrowed()
+            && !matches!(self.provider_tier, ProviderModelTier::ContractOverApprox)
+    }
+
+    pub fn is_bounded_or_unbounded_proof_without_narrowing(&self) -> bool {
+        !self.is_domain_narrowed()
+            && !matches!(self.provider_tier, ProviderModelTier::ContractOverApprox)
+    }
+
     /// 满足交换律与结合律地合并两条 `ProofScope`（严格保留任意 `BoundedFallback`、
     /// 取更弱层级、更紧物理/有限历史界、对称规范化作用域字段并取平台契约并集）。
     pub fn merged(self, other: Self) -> Self {
@@ -317,8 +336,8 @@ impl ProofScope {
                 ProviderModelTier::None => 0,
                 ProviderModelTier::ExactKnown => 1,
                 ProviderModelTier::PointRefined => 2,
-                ProviderModelTier::ContractOverApprox => 3,
-                ProviderModelTier::UninterpretedCongruence => 4,
+                ProviderModelTier::UninterpretedCongruence => 3,
+                ProviderModelTier::ContractOverApprox => 4,
             }
         }
         fn domain_rank(d: QueryDomain) -> u8 {
@@ -617,6 +636,8 @@ pub struct EnvComparisonOutcome {
 pub struct ComparisonReport {
     pub kind: ComparisonKind,
     pub passed: bool,
+    #[serde(default)]
+    pub inconclusive: bool,
     pub env_outcomes: Vec<EnvComparisonOutcome>,
 }
 
@@ -626,26 +647,50 @@ impl ComparisonReport {
         kind: ComparisonKind,
         env_outcomes: Vec<EnvComparisonOutcome>,
     ) -> Self {
+        let has_violation = env_outcomes.iter().any(|e| {
+            matches!(
+                e.outcome,
+                CheckOutcome::Counterexample { .. } | CheckOutcome::SymbolicSat { .. }
+            )
+        });
         let passed = !env_outcomes.is_empty()
-            && env_outcomes
-                .iter()
-                .all(|entry| matches!(entry.outcome, CheckOutcome::Proved { .. }));
+            && env_outcomes.iter().all(|e| {
+                matches!(
+                    &e.outcome,
+                    CheckOutcome::Proved { scope } if scope.is_unbounded_global_proof()
+                )
+            });
+        let inconclusive = !passed && !has_violation;
         Self {
             kind,
             passed,
+            inconclusive,
             env_outcomes,
         }
+    }
+
+    pub fn all_proved_allowing_bounded(&self) -> bool {
+        !self.env_outcomes.is_empty()
+            && self.env_outcomes.iter().all(|e| {
+                matches!(
+                    &e.outcome,
+                    CheckOutcome::Proved { scope }
+                        if scope.is_bounded_or_unbounded_proof_without_narrowing()
+                )
+            })
     }
 }
 
 impl fmt::Display for ComparisonReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "{}: {}",
-            self.kind,
-            if self.passed { "PASS" } else { "FAIL" }
-        )?;
+        let status = if self.passed {
+            "PASS"
+        } else if self.inconclusive {
+            "INCONCLUSIVE"
+        } else {
+            "FAIL"
+        };
+        writeln!(f, "{}: {status}", self.kind)?;
         for entry in &self.env_outcomes {
             writeln!(f, "- {}: {:?}", entry.env, entry.outcome)?;
         }
@@ -718,12 +763,51 @@ pub(crate) fn localized_monitor_leaves(
 }
 
 /// 构造与具体 `RequestEnv` 解耦的 Schema 级 `EventUniverse`（用于无外部 `universe` 时的
-/// `FlatMultiplicity` / `ConvexBox` 签名与必填字段完备分类；清空 `current_decision_sigs`）。
+/// `FlatMultiplicity` / `ConvexBox` / `BapaDistinct` / `PropositionalClockMonitor` 完备分类；
+/// 清空 `current_decision_sigs`）。
 fn build_schema_universe(bundles: &[&CompiledDogwoodBundle]) -> Option<EventUniverse> {
     let req_env = bundles.iter().find_map(|b| b.envs().first())?.env();
     let mut univ = EventUniverse::build(bundles, req_env);
     univ.current_decision_sigs.clear();
     Some(univ)
+}
+
+fn build_bapa_distinct_certificate(
+    plan: &BapaDistinctPlan,
+    max_horizon: u128,
+    clock: ClockDiscipline,
+    dual: bool,
+) -> TierCertificate {
+    let basic_classes = plan.basic_classes.len();
+    let keyed_classes = plan
+        .basic_classes
+        .iter()
+        .filter(|c| c.has_key_field)
+        .count();
+    let profile_count = u32::try_from(keyed_classes)
+        .ok()
+        .and_then(|s| 1usize.checked_shl(s))
+        .map_or(usize::MAX, |n| n.saturating_sub(1));
+    let named_keys = plan.named_keys.len();
+    let prefix = if dual { "双侧" } else { "" };
+    TierCertificate {
+        tier: TierLevel::Tier2ExactDecidable,
+        fragment: Some(DecidableFragment::BapaDistinct {
+            basic_classes,
+            profile_count,
+        }),
+        horizon_secs: Some(max_horizon),
+        density_cap: (clock == ClockDiscipline::StrictTicks).then_some(1),
+        slot_schedule: None,
+        bound_certificate: Some(BoundCertificate::BapaDistinct {
+            basic_classes,
+            profile_count,
+            named_keys,
+        }),
+        notes: vec![format!(
+            "{prefix}扁平 count_distinct_within 命中事件可具体化 BAPA 值池（基本类={basic_classes}，Venn 剖面={profile_count}，具名键={named_keys}）"
+        )],
+    }
 }
 
 /// 依据完整查询联合贡献描述计算健全的 Tier-2 扁平重数槽计划与证书（供 `queries.rs` 扩展查询复用）。
@@ -787,7 +871,8 @@ pub fn classify_bundle(
     config: &AnalysisConfig,
 ) -> Result<TierCertificate> {
     let bipolar = all_leaves_bipolar(bundle.executable_leaves());
-    classify_bundle_for_query(bundle, None, &bipolar, config)
+    let universe = build_schema_universe(&[bundle]);
+    classify_bundle_for_query(bundle, universe.as_ref(), &bipolar, config)
 }
 
 /// 带环境事件宇宙与精确查询极性的单策略四级可判定分类（按 4 级路由完整分类）。
@@ -835,9 +920,9 @@ pub fn classify_bundle_for_query(
     } else {
         None
     };
-    let flat_universe = universe.or(fallback_universe.as_ref());
+    let effective_universe = universe.or(fallback_universe.as_ref());
     if let Some((schedule, cert, mut notes)) =
-        compute_extended_flat_schedule(leaves, flat_universe, 1, &[], 0, config)
+        compute_extended_flat_schedule(leaves, effective_universe, 1, &[], 0, config)
     {
         notes.insert(
             0,
@@ -862,37 +947,16 @@ pub fn classify_bundle_for_query(
 
     // 路由 B：扁平大阈值 `count_distinct_within`（事件可具体化 BAPA 匿名值池）。
     if config.tier2.enable_bapa_distinct
-        && let Some(u) = universe
-        && let Some(plan) = analyze_bapa_distinct_leaves(leaves, u, config.clock)
+        && let Some(u) = effective_universe
+        && let Some(plan) =
+            analyze_bapa_distinct_leaves_with_mirror(leaves, u, config.clock, config.mirror)
     {
-        let basic_classes = plan.basic_classes.len();
-        let keyed_classes = plan
-            .basic_classes
-            .iter()
-            .filter(|c| c.has_key_field)
-            .count();
-        let profile_count = 1usize
-            .checked_shl(keyed_classes as u32)
-            .map_or(usize::MAX, |n| n.saturating_sub(1));
-        let named_keys = plan.named_keys.len();
-        return Ok(TierCertificate {
-            tier: TierLevel::Tier2ExactDecidable,
-            fragment: Some(DecidableFragment::BapaDistinct {
-                basic_classes,
-                profile_count,
-            }),
-            horizon_secs: Some(max_horizon),
-            density_cap: (config.clock == ClockDiscipline::StrictTicks).then_some(1),
-            slot_schedule: None,
-            bound_certificate: Some(BoundCertificate::BapaDistinct {
-                basic_classes,
-                profile_count,
-                named_keys,
-            }),
-            notes: vec![format!(
-                "扁平 count_distinct_within 命中事件可具体化 BAPA 值池（基本类={basic_classes}，Venn 剖面={profile_count}，具名键={named_keys}）"
-            )],
-        });
+        return Ok(build_bapa_distinct_certificate(
+            &plan,
+            max_horizon,
+            config.clock,
+            false,
+        ));
     }
 
     // 路由 C：无记忆左部片段 F_mem0 紧界短迹快路径（K_history <= m，按展开 AST 出现次数计界）。
@@ -900,7 +964,8 @@ pub fn classify_bundle_for_query(
         && (bundle.engine_mode() == EngineMode::Partitioned
             || (config.mirror == MirrorMode::Strict && config.clock != ClockDiscipline::Arrival));
     let has_pks = localized_pks
-        || universe.is_some_and(|u| u.side_partition_keys.first().is_some_and(|p| !p.is_empty()));
+        || effective_universe
+            .is_some_and(|u| u.side_partition_keys.first().is_some_and(|p| !p.is_empty()));
     let mut notes_accum = Vec::new();
     match classify_mem0_single(
         bundle,
@@ -938,7 +1003,7 @@ pub fn classify_bundle_for_query(
 
     // 路由 D：单调时钟过去时序 MTL[0, W] 单锚确定性时钟监视器（含小常数阈值 b-近因与 b-LRU）。
     if config.tier2.enable_clock_monitor
-        && let Some(u) = universe
+        && let Some(u) = effective_universe
     {
         let mon_leaves = localized_monitor_leaves(bundle, config);
         match compile_conditions_to_monitor_with_partition_keys(
@@ -1072,7 +1137,9 @@ pub fn classify_bundles_pair_for_query(
         });
     }
 
-    if leaves.is_empty() {
+    let force_step_indexed =
+        matches!(schedule, DeploymentSchedule::LiveUpdate { switch_at } if switch_at > 0);
+    if leaves.is_empty() && !force_step_indexed {
         return Ok(TierCertificate {
             tier: TierLevel::Tier0ZeroHistory,
             fragment: None,
@@ -1101,8 +1168,6 @@ pub fn classify_bundles_pair_for_query(
         });
     }
 
-    let force_step_indexed =
-        matches!(schedule, DeploymentSchedule::LiveUpdate { switch_at } if switch_at > 0);
     let fallback_universe = if !force_step_indexed && universe.is_none() {
         build_schema_universe(&[lhs, rhs])
     } else {
@@ -1134,16 +1199,33 @@ pub fn classify_bundles_pair_for_query(
         });
     }
 
+    // 双侧路由 B：扁平大阈值 `count_distinct_within`（事件可具体化 BAPA 匿名值池）。
+    if !force_step_indexed
+        && config.tier2.enable_bapa_distinct
+        && let Some(u) = flat_universe
+        && let Some(plan) =
+            analyze_bapa_distinct_leaves_with_mirror(&leaves, u, config.clock, config.mirror)
+    {
+        return Ok(build_bapa_distinct_certificate(
+            &plan,
+            max_h,
+            config.clock,
+            true,
+        ));
+    }
+
     // 双侧 F_mem0：按实际坏状态极性分别计界并取和，LiveUpdate 追加 switch_at 偏移。
     let (lhs_pols, rhs_pols) = scan_comparison_leaf_polarities(lhs, rhs, kind);
     let can_localize_global =
         config.mirror == MirrorMode::Strict && config.clock != ClockDiscipline::Arrival;
     let lhs_has_pks = (!lhs.lowered().partition_keys().is_empty()
         && (lhs.engine_mode() == EngineMode::Partitioned || can_localize_global))
-        || universe.is_some_and(|u| u.side_partition_keys.first().is_some_and(|p| !p.is_empty()));
+        || flat_universe
+            .is_some_and(|u| u.side_partition_keys.first().is_some_and(|p| !p.is_empty()));
     let rhs_has_pks = (!rhs.lowered().partition_keys().is_empty()
         && (rhs.engine_mode() == EngineMode::Partitioned || can_localize_global))
-        || universe.is_some_and(|u| u.side_partition_keys.get(1).is_some_and(|p| !p.is_empty()));
+        || flat_universe
+            .is_some_and(|u| u.side_partition_keys.get(1).is_some_and(|p| !p.is_empty()));
     let mut notes_accum = Vec::new();
     match classify_mem0_pair(
         lhs,
@@ -1186,7 +1268,7 @@ pub fn classify_bundles_pair_for_query(
     // 双侧 ColdStart 单调时钟监视器路由。
     if !force_step_indexed
         && config.tier2.enable_clock_monitor
-        && let Some(u) = universe
+        && let Some(u) = flat_universe
     {
         let lhs_mon = localized_monitor_leaves(lhs, config);
         let rhs_mon = localized_monitor_leaves(rhs, config);
@@ -1268,30 +1350,22 @@ pub fn classify_bundles_pair_for_query(
 
 /// 判定条件是否属于扁平重数片段，并收集窗口与特征计数。
 pub(crate) fn analyze_flat_condition(cond: &Condition, stats: &mut FlatFragmentStats) -> bool {
-    let mut next_let_id = 0usize;
-    analyze_flat_condition_inner(
-        cond,
-        &BTreeSet::new(),
-        &BTreeMap::new(),
-        &mut next_let_id,
-        stats,
-    )
+    analyze_flat_condition_inner(cond, &BTreeSet::new(), &BTreeMap::new(), stats)
 }
 
 fn analyze_flat_condition_inner(
     cond: &Condition,
     bound_vars: &BTreeSet<String>,
-    bound_keys: &BTreeMap<String, SymVal>,
-    next_let_id: &mut usize,
+    bound_keys: &BTreeMap<String, String>,
     stats: &mut FlatFragmentStats,
 ) -> bool {
     match &cond.kind {
         ConditionKind::And { left, right } | ConditionKind::Or { left, right } => {
-            analyze_flat_condition_inner(left, bound_vars, bound_keys, next_let_id, stats)
-                && analyze_flat_condition_inner(right, bound_vars, bound_keys, next_let_id, stats)
+            analyze_flat_condition_inner(left, bound_vars, bound_keys, stats)
+                && analyze_flat_condition_inner(right, bound_vars, bound_keys, stats)
         }
         ConditionKind::Not { inner } => {
-            analyze_flat_condition_inner(inner, bound_vars, bound_keys, next_let_id, stats)
+            analyze_flat_condition_inner(inner, bound_vars, bound_keys, stats)
         }
         ConditionKind::Formerly { within, body } => {
             let Some(w) = concrete_window_u64(within) else {
@@ -1304,7 +1378,11 @@ fn analyze_flat_condition_inner(
             stats.windows.insert(w);
             let fkey = format!(
                 "F|{w}|{}",
-                crate::encoder::tier01::canonical_cond_key(body, bound_keys, &BTreeSet::new())
+                crate::encoder::tier01::canonical_cond_key_with_let_exprs(
+                    body,
+                    bound_keys,
+                    &BTreeSet::new(),
+                )
             );
             stats.exists_count_keys.insert(fkey);
             true
@@ -1330,18 +1408,17 @@ fn analyze_flat_condition_inner(
                 if !analyze_flat_term(bound_expr, bound_vars, bound_keys, stats) {
                     return false;
                 }
-                let let_id = *next_let_id;
-                *next_let_id += 1;
+                let bound_key = crate::encoder::tier01::canonical_term_key_with_let_exprs(
+                    bound_expr,
+                    bound_keys,
+                    &BTreeSet::new(),
+                );
                 let mut next_vars = bound_vars.clone();
                 next_vars.insert(vname.to_string());
                 let mut next_keys = bound_keys.clone();
-                next_keys.insert(
-                    vname.to_string(),
-                    SymVal::present_string(format!("let#{let_id}")),
-                );
-                rest.iter().all(|c| {
-                    analyze_flat_condition_inner(c, &next_vars, &next_keys, next_let_id, stats)
-                })
+                next_keys.insert(vname.to_string(), bound_key);
+                rest.iter()
+                    .all(|c| analyze_flat_condition_inner(c, &next_vars, &next_keys, stats))
             } else {
                 false
             }
@@ -1503,7 +1580,7 @@ pub(crate) fn match_let_bind<'a>(
 fn analyze_flat_term(
     term: &TemporalTerm,
     bound_vars: &BTreeSet<String>,
-    bound_keys: &BTreeMap<String, SymVal>,
+    bound_keys: &BTreeMap<String, String>,
     stats: &mut FlatFragmentStats,
 ) -> bool {
     match term {
@@ -1526,7 +1603,7 @@ fn analyze_flat_term(
 fn analyze_flat_agg(
     agg: &AggExpr,
     bound_vars: &BTreeSet<String>,
-    bound_keys: &BTreeMap<String, SymVal>,
+    bound_keys: &BTreeMap<String, String>,
     stats: &mut FlatFragmentStats,
 ) -> bool {
     match &agg.kind {
@@ -1550,7 +1627,9 @@ fn analyze_flat_agg(
             let shadowed = BTreeSet::from([tp_name.to_string()]);
             let fkey = format!(
                 "C|{w}|{}",
-                crate::encoder::tier01::canonical_cond_key(&inner, bound_keys, &shadowed)
+                crate::encoder::tier01::canonical_cond_key_with_let_exprs(
+                    &inner, bound_keys, &shadowed,
+                )
             );
             stats.exists_count_keys.insert(fkey);
             true
@@ -1594,11 +1673,8 @@ fn analyze_flat_agg(
             }
             collect_cond_int_literals(&inner, stats);
             stats.windows.insert(w);
-            let shadowed = BTreeSet::from([tp_name.to_string(), bound_name.to_string()]);
-            let fkey = format!(
-                "S|{w}|{}:{bound_name}|{}",
-                bound_name.len(),
-                crate::encoder::tier01::canonical_cond_key(&inner, bound_keys, &shadowed)
+            let fkey = crate::encoder::tier01::canonical_sum_feature_key(
+                w, bound_name, tp_name, &inner, bound_keys,
             );
             stats.sum_keys.insert(fkey);
             true
@@ -2497,6 +2573,496 @@ mod tests {
             &free_pred,
             &mut FlatFragmentStats::default()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn p0_1_five_leaf_exists_does_not_collapse_and_avoids_string_literal_collision()
+    -> std::result::Result<(), String> {
+        use dogwood_language::{PolicySchema, ServiceSchema};
+
+        let mut stats = FlatFragmentStats::default();
+        for k in 1..=5 {
+            let src = format!(
+                r#"exists (x: Long). (x == {k} && formerly within 1h Owl::Action::"Notice"::request{{ input.a: x }})"#
+            );
+            let cond =
+                dogwood_language::temporal_ast::parse_condition(&src).map_err(|e| e.to_string())?;
+            assert!(analyze_flat_condition(&cond, &mut stats));
+        }
+        assert_eq!(stats.exists_count_features(), 5);
+
+        let svc = ServiceSchema::builder()
+            .event_schema_str("decision event <A>::request { ...inputs(A), }")
+            .build()
+            .map_err(|e| e.to_string())?;
+        let ps = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Owl {
+                entity Agent;
+                entity Gateway;
+                action "Notice" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: { a: Long } },
+                };
+                action "Check" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: {} },
+                };
+            }
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        let clauses: Vec<String> = (1..=5)
+            .map(|k| {
+                format!(
+                    r#"when temporal {{ exists (x: Long). (x == {k} && formerly within 1h Owl::Action::"Notice"::request{{ input.a: x }}) }}"#
+                )
+            })
+            .collect();
+        let pol = format!(
+            r#"permit(principal is Owl::Agent, action == Owl::Action::"Check", resource is Owl::Gateway) {};"#,
+            clauses.join("\n")
+        );
+        let cfg = AnalysisConfig::default();
+        let bundle =
+            CompiledDogwoodBundle::from_source(&pol, &svc, &ps, &cfg).map_err(|e| e.to_string())?;
+        assert_eq!(bundle.executable_leaves().len(), 5);
+        let cert = classify_bundle(&bundle, &cfg).map_err(|e| e.to_string())?;
+        assert_eq!(cert.tier, TierLevel::Tier2ExactDecidable);
+        assert_eq!(cert.fragment, Some(DecidableFragment::FlatMultiplicity));
+        let sched = cert.slot_schedule.as_ref().ok_or("missing slot schedule")?;
+        assert!(
+            sched.full_slots_j >= 5,
+            "expected full_slots_j >= 5, got {}",
+            sched.full_slots_j
+        );
+        assert_eq!(
+            cert.bound_certificate,
+            Some(BoundCertificate::ExistsCountFinite {
+                bucket_count: 2,
+                feature_count: 5,
+                full_slots_j: 64,
+            })
+        );
+
+        // Literal string `"(let-val 1)"` must never collide with `let x = 1`.
+        let lit_cond = dogwood_language::temporal_ast::parse_condition(
+            r#"formerly within 1h Owl::Action::"Notice"::request{ input.a: "(let-val 1)" }"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let let_int = dogwood_language::temporal_ast::parse_condition(
+            r#"exists (x: Long). (x == 1 && formerly within 1h Owl::Action::"Notice"::request{ input.a: x })"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let let_str = dogwood_language::temporal_ast::parse_condition(
+            r#"exists (x: String). (x == "(let-val 1)" && formerly within 1h Owl::Action::"Notice"::request{ input.a: x })"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut col_stats = FlatFragmentStats::default();
+        assert!(analyze_flat_condition(&lit_cond, &mut col_stats));
+        assert!(analyze_flat_condition(&let_int, &mut col_stats));
+        assert!(analyze_flat_condition(&let_str, &mut col_stats));
+        assert_eq!(col_stats.exists_count_features(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn p0_1_thirty_three_leaf_let_bound_sum_preserves_features_and_bound()
+    -> std::result::Result<(), String> {
+        let mut leaves = Vec::with_capacity(33);
+        let mut stats = FlatFragmentStats::default();
+        for i in 1..=33 {
+            let src = format!(
+                r#"exists (k: Long). (k == {i} && (sum v for (t: Timepoint), (v: Long). where (formerly within 1h (Owl::Action::"Notice"::request{{ input.tag: k, input.amt: v }} && v >= 0 && v <= 1 && tp(t)))) >= 1)"#
+            );
+            let cond =
+                dogwood_language::temporal_ast::parse_condition(&src).map_err(|e| e.to_string())?;
+            assert!(analyze_flat_condition(&cond, &mut stats));
+            leaves.push(ExecutableTemporalLeaf {
+                id: format!("leaf_{i}"),
+                content_hash: String::new(),
+                relativized: false,
+                body_span: 0..0,
+                principal: LeafScopeConstraint::Any,
+                resource: LeafScopeConstraint::Any,
+                target_actions: Vec::new(),
+                condition: cond,
+                horizon_secs: 3600,
+            });
+        }
+        assert_eq!(stats.sum_features(), 33);
+
+        let box_analysis = derive_proven_sum_field_bounds(&leaves);
+        assert_eq!(box_analysis.sum_feature_count, 33);
+        assert_eq!(box_analysis.proven_sum_bounds.len(), 33);
+        assert!(
+            box_analysis.box_eligible,
+            "unexpected ConvexBox rejection: {:?}",
+            box_analysis.ineligible_reason
+        );
+
+        let cfg = AnalysisConfig::default();
+        let (sched, _, _) = compute_extended_flat_schedule(&leaves, None, 1, &[], 0, &cfg)
+            .ok_or("expected flat schedule")?;
+        assert_eq!(sched.delta_bound, 1);
+        assert!(
+            sched.full_slots_j >= 33,
+            "expected full_slots_j >= 33, got {}",
+            sched.full_slots_j
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn p1_2_classify_bundle_without_universe_routes_bapa_and_clock_monitor()
+    -> std::result::Result<(), String> {
+        use dogwood_language::{PolicySchema, ServiceSchema};
+
+        let svc = ServiceSchema::builder()
+            .event_schema_str("decision event <A>::request { ...inputs(A), }")
+            .build()
+            .map_err(|e| e.to_string())?;
+        let cfg = AnalysisConfig::default();
+
+        let distinct_ps = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Owl {
+                entity Gateway;
+                entity Agent;
+                action "Login" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: { user: String } },
+                };
+                action "Alert" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: {} },
+                };
+            }
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        let bapa_bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Owl::Agent, action == Owl::Action::"Alert", resource is Owl::Gateway)
+            when temporal {
+                exists (d: Long). (
+                    (count_distinct_within(u, 1h, Owl::Action::"Login"::request{ input.user: u })) == d
+                    && d >= 5
+                )
+            };
+            "#,
+            &svc,
+            &distinct_ps,
+            &cfg,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let bapa_cert = classify_bundle(&bapa_bundle, &cfg).map_err(|e| e.to_string())?;
+        assert_eq!(bapa_cert.tier, TierLevel::Tier2ExactDecidable);
+        assert!(matches!(
+            bapa_cert.fragment,
+            Some(DecidableFragment::BapaDistinct { .. })
+        ));
+        assert!(matches!(
+            bapa_cert.bound_certificate,
+            Some(BoundCertificate::BapaDistinct { .. })
+        ));
+
+        let dual_bapa_cert = classify_bundles_pair(
+            &bapa_bundle,
+            &bapa_bundle,
+            DeploymentSchedule::ColdStart,
+            &cfg,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(dual_bapa_cert.tier, TierLevel::Tier2ExactDecidable);
+        assert!(matches!(
+            dual_bapa_cert.fragment,
+            Some(DecidableFragment::BapaDistinct { .. })
+        ));
+
+        let live_bapa_cert = classify_bundles_pair(
+            &bapa_bundle,
+            &bapa_bundle,
+            DeploymentSchedule::LiveUpdate { switch_at: 1 },
+            &cfg,
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(!matches!(
+            live_bapa_cert.fragment,
+            Some(DecidableFragment::BapaDistinct { .. })
+        ));
+
+        let mtl_ps = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Owl {
+                entity Gateway;
+                entity Agent;
+                action "Approve" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: {} },
+                };
+                action "Tick" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: {} },
+                };
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: {} },
+                };
+            }
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        let since_bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Owl::Agent, action == Owl::Action::"Transfer", resource is Owl::Gateway)
+            when temporal {
+                (previous within 1s (!(!(Owl::Action::"Tick"::request{}) && !(Owl::Action::"Approve"::request{}))))
+                since within 24h
+                Owl::Action::"Approve"::request{}
+            };
+            "#,
+            &svc,
+            &mtl_ps,
+            &cfg,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let since_cert = classify_bundle(&since_bundle, &cfg).map_err(|e| e.to_string())?;
+        assert_eq!(since_cert.tier, TierLevel::Tier2ExactDecidable);
+        assert!(matches!(
+            since_cert.fragment,
+            Some(DecidableFragment::PropositionalClockMonitor { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn p0_8_and_p0_12_comparison_report_marks_bounded_narrowed_and_contract_overapprox_inconclusive()
+     {
+        let cfg = AnalysisConfig::default();
+        let env = RequestEnvSummary {
+            principal: "Owl::Agent".into(),
+            action: r#"Owl::Action::"Transfer""#.into(),
+            resource: "Owl::Gateway".into(),
+        };
+
+        let bounded_scope =
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier3BoundedK(8))
+                .with_bound_certificate(Some(BoundCertificate::BoundedFallback {
+                    max_history_k: 8,
+                }));
+        assert!(!bounded_scope.is_unbounded_global_proof());
+        assert!(bounded_scope.is_bounded_or_unbounded_proof_without_narrowing());
+        let bounded_rep = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Implies,
+            vec![EnvComparisonOutcome {
+                env: env.clone(),
+                outcome: CheckOutcome::Proved {
+                    scope: bounded_scope,
+                },
+            }],
+        );
+        assert!(!bounded_rep.passed);
+        assert!(bounded_rep.inconclusive);
+        assert!(bounded_rep.all_proved_allowing_bounded());
+        assert!(bounded_rep.to_string().contains(": INCONCLUSIVE"));
+
+        let narrowed_cfg = AnalysisConfig {
+            domain: QueryDomain::RequestDomain,
+            ..AnalysisConfig::default()
+        };
+        let narrowed_scope = ProofScope::from_config(
+            &narrowed_cfg,
+            ProviderModelTier::None,
+            TierLevel::Tier2ExactDecidable,
+        );
+        assert!(narrowed_scope.is_domain_narrowed());
+        assert!(!narrowed_scope.is_unbounded_global_proof());
+        assert!(!narrowed_scope.is_bounded_or_unbounded_proof_without_narrowing());
+        let narrowed_rep = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Equivalent,
+            vec![EnvComparisonOutcome {
+                env: env.clone(),
+                outcome: CheckOutcome::Proved {
+                    scope: narrowed_scope,
+                },
+            }],
+        );
+        assert!(!narrowed_rep.passed);
+        assert!(narrowed_rep.inconclusive);
+        assert!(!narrowed_rep.all_proved_allowing_bounded());
+        assert!(narrowed_rep.to_string().contains(": INCONCLUSIVE"));
+
+        let contract_scope = ProofScope::from_config(
+            &cfg,
+            ProviderModelTier::ContractOverApprox,
+            TierLevel::Tier2ExactDecidable,
+        );
+        assert!(!contract_scope.is_unbounded_global_proof());
+        assert!(!contract_scope.is_bounded_or_unbounded_proof_without_narrowing());
+        let contract_rep = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Disjoint,
+            vec![EnvComparisonOutcome {
+                env: env.clone(),
+                outcome: CheckOutcome::Proved {
+                    scope: contract_scope,
+                },
+            }],
+        );
+        assert!(!contract_rep.passed);
+        assert!(contract_rep.inconclusive);
+        assert!(!contract_rep.all_proved_allowing_bounded());
+        assert!(contract_rep.to_string().contains(": INCONCLUSIVE"));
+
+        let global_scope = ProofScope::from_config(
+            &cfg,
+            ProviderModelTier::ExactKnown,
+            TierLevel::Tier2ExactDecidable,
+        );
+        assert!(global_scope.is_unbounded_global_proof());
+        let pass_rep = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Implies,
+            vec![EnvComparisonOutcome {
+                env: env.clone(),
+                outcome: CheckOutcome::Proved {
+                    scope: global_scope,
+                },
+            }],
+        );
+        assert!(pass_rep.passed);
+        assert!(!pass_rep.inconclusive);
+        assert!(pass_rep.to_string().contains(": PASS"));
+
+        let sym_scope = ProofScope::from_config(
+            &cfg,
+            ProviderModelTier::None,
+            TierLevel::Tier2ExactDecidable,
+        );
+        let fail_rep = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Implies,
+            vec![EnvComparisonOutcome {
+                env,
+                outcome: CheckOutcome::SymbolicSat {
+                    scope: sym_scope,
+                    required_len: 100,
+                    reason: "over budget".into(),
+                    witness: None,
+                },
+            }],
+        );
+        assert!(!fail_rep.passed);
+        assert!(!fail_rep.inconclusive);
+        assert!(fail_rep.to_string().contains(": FAIL"));
+    }
+
+    #[test]
+    fn p0_4_dual_live_update_switch_at_ge_1_disables_tier0_zero_history()
+    -> std::result::Result<(), String> {
+        use dogwood_language::{PolicySchema, ServiceSchema, UNPINNED_EVENT_SCHEMA};
+
+        let svc = ServiceSchema::builder()
+            .event_schema_str(UNPINNED_EVENT_SCHEMA)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let ps = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Owl {
+                entity Agent;
+                entity Gateway;
+                action "Go" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: {} },
+                };
+            }
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        let cfg = AnalysisConfig::default();
+        let lhs = CompiledDogwoodBundle::from_source(
+            r#"permit(principal is Owl::Agent, action == Owl::Action::"Go", resource is Owl::Gateway);"#,
+            &svc,
+            &ps,
+            &cfg,
+        )
+        .map_err(|e| e.to_string())?;
+        let rhs = CompiledDogwoodBundle::from_source(
+            r#"forbid(principal is Owl::Agent, action == Owl::Action::"Go", resource is Owl::Gateway);"#,
+            &svc,
+            &ps,
+            &cfg,
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(lhs.executable_leaves().is_empty());
+        assert!(rhs.executable_leaves().is_empty());
+
+        let cold = classify_bundles_pair_for_query(
+            &lhs,
+            &rhs,
+            None,
+            ComparisonKind::Implies,
+            DeploymentSchedule::ColdStart,
+            &cfg,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(cold.tier, TierLevel::Tier0ZeroHistory);
+
+        let live_0 = classify_bundles_pair_for_query(
+            &lhs,
+            &rhs,
+            None,
+            ComparisonKind::Implies,
+            DeploymentSchedule::LiveUpdate { switch_at: 0 },
+            &cfg,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(live_0.tier, TierLevel::Tier0ZeroHistory);
+
+        let live_1 = classify_bundles_pair_for_query(
+            &lhs,
+            &rhs,
+            None,
+            ComparisonKind::Implies,
+            DeploymentSchedule::LiveUpdate { switch_at: 1 },
+            &cfg,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_ne!(live_1.tier, TierLevel::Tier0ZeroHistory);
+        assert_eq!(live_1.tier, TierLevel::Tier2ExactDecidable);
+        assert_eq!(
+            live_1.fragment,
+            Some(DecidableFragment::SmallTraceMem0 {
+                expanded_occurrences_m: 0,
+                switch_offset_s: 1,
+                complete_k: 1,
+            })
+        );
+
+        let mut cfg_no_mem0 = cfg;
+        cfg_no_mem0.tier2.mem0_complete_k_cap = 0;
+        let live_1_bounded = classify_bundles_pair_for_query(
+            &lhs,
+            &rhs,
+            None,
+            ComparisonKind::Implies,
+            DeploymentSchedule::LiveUpdate { switch_at: 1 },
+            &cfg_no_mem0,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            live_1_bounded.tier,
+            TierLevel::Tier3BoundedK(cfg_no_mem0.max_history_k)
+        );
         Ok(())
     }
 }

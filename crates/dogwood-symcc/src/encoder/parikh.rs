@@ -9,12 +9,21 @@
 //! - `buckets[0]` is the **newest** age bucket (smallest `min_age`, closest to `s_n`).
 //! - `buckets[r - 1]` is the **oldest** age bucket (largest `min_age`, farthest from `s_n`).
 //!
-//! Under monotone clocks (`ClockDiscipline::Nondecreasing` and
-//! `ClockDiscipline::StrictTicks`), event timestamps are non-decreasing along a
+//! Under monotone clocks ([`ClockDiscipline::Nondecreasing`] and
+//! [`ClockDiscipline::StrictTicks`]), event timestamps are non-decreasing along a
 //! chronological trace (`t_1 <= t_2 <= ... <= t_k`), so ages (`s_n - t_i`) are
 //! non-increasing and traces visit buckets in **non-increasing bucket index order**:
 //! `b_1 >= b_2 >= ... >= b_k`. Use [`stratify_by_buckets`] to construct the exact
 //! `(state, current_bucket)` product automaton enforcing this invariant.
+//!
+//! ### Unsupported Clock Disciplines
+//! [`ClockDiscipline::Arrival`] is explicitly rejected (`Err` in
+//! [`validate_parikh_automaton`] / [`try_encode_parikh_image`], `note_unsupported` in
+//! [`encode_parikh_image`], and [`ParikhTrailResult::InvalidFlow`] in
+//! [`reconstruct_eulerian_trail_with_options`]) because [`BucketAgeRange`] stores
+//! unsigned `u64` ages and cannot encode future arrival timestamps (`t_i > s_n`).
+//!
+//! Note: this library remains intentionally unrouted from automatic AST classification.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
@@ -88,18 +97,115 @@ pub enum ParikhTrailResult {
     InvalidFlow(String),
 }
 
-/// Emit the exact connected Parikh image in `QF_LIA` (`Verma–Seidl–Schwentick` flow
-/// conservation + spanning-tree reachability distances + monotone age-bucket witness
-/// timestamps + signed weighted sums with terminal `clamp_i64`).
+/// Validate a [`ParikhAutomaton`] and [`ClockDiscipline`] before SMT encoding or trail
+/// reconstruction.
+///
+/// Rejects:
+/// - [`ClockDiscipline::Arrival`] (`BucketAgeRange` uses unsigned `u64` ages and cannot
+///   represent future timestamps `t_i > s_n`);
+/// - inverted buckets (`min_age > max_age`);
+/// - overlapping or misordered buckets (requires strictly monotonic disjoint newest-to-oldest
+///   ordering `buckets[bi].max_age < buckets[bi + 1].min_age`).
+pub fn validate_parikh_automaton(
+    auto: &ParikhAutomaton,
+    clock: ClockDiscipline,
+) -> std::result::Result<(), String> {
+    if clock == ClockDiscipline::Arrival {
+        return Err(
+            "ClockDiscipline::Arrival is unsupported by ParikhAutomaton: unsigned u64 BucketAgeRange cannot represent future timestamps (t_i > s_n)".to_string(),
+        );
+    }
+    for (bi, range) in auto.buckets.iter().enumerate() {
+        if range.min_age > range.max_age {
+            return Err(format!(
+                "parikh bucket[{bi}] has inverted age range {}..={}",
+                range.min_age, range.max_age
+            ));
+        }
+        if let Some(next) = auto.buckets.get(bi + 1)
+            && range.max_age >= next.min_age
+        {
+            return Err(format!(
+                "parikh buckets must be strictly monotonic and disjoint newest-to-oldest: bucket[{bi}]={}..={} overlaps or follows bucket[{}]={}..={}",
+                range.min_age,
+                range.max_age,
+                bi + 1,
+                next.min_age,
+                next.max_age
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Fallible version of [`encode_parikh_image`] that validates `clock` (rejecting
+/// [`ClockDiscipline::Arrival`]) and strictly monotonic disjoint newest-to-oldest bucket
+/// ordering (`buckets[bi].max_age < buckets[bi + 1].min_age`).
 ///
 /// Under `Nondecreasing` / `StrictTicks`, enforces exact per-bucket hand-off flow
 /// conservation and per-bucket spanning-tree connectivity (from oldest bucket `r - 1`
 /// down to newest bucket `0`), so backwards-in-time trails are impossible even on
 /// unstratified automata. When a bucket carries custom step delays, its entry edge
 /// `entry_v` is constrained to leave the bucket's hand-off state with a connected
-/// residual sub-flow from `entry_v.to`, and every active edge satisfies
-/// `eff_min(e) <= max_step_delay(e)`.
+/// residual sub-flow from `entry_v.to`. An edge whose `eff_min(e) > max_step_delay(e)`
+/// may still fire at most once as the very first historical event of the entire trace
+/// (which has no predecessor step delay).
+pub fn try_encode_parikh_image(
+    auto: &ParikhAutomaton,
+    clock: ClockDiscipline,
+    max_total_events: u64,
+    em: &mut SmtEmitter,
+    tag: &str,
+) -> std::result::Result<ParikhEncodedMeta, String> {
+    validate_parikh_automaton(auto, clock)?;
+    Ok(encode_parikh_image_validated(
+        auto,
+        clock,
+        max_total_events,
+        em,
+        tag,
+    ))
+}
+
+/// Emit the exact connected Parikh image in `QF_LIA` (`Verma–Seidl–Schwentick` flow
+/// conservation + spanning-tree reachability distances + monotone age-bucket witness
+/// timestamps + signed weighted sums with terminal `clamp_i64`).
+///
+/// If [`validate_parikh_automaton`] rejects `auto` or `clock` (for example
+/// [`ClockDiscipline::Arrival`] or misordered/overlapping buckets), records the error via
+/// `em.note_unsupported(...)`, asserts `false`, and returns empty metadata. Prefer
+/// [`try_encode_parikh_image`] when calling directly as a library.
 pub fn encode_parikh_image(
+    auto: &ParikhAutomaton,
+    clock: ClockDiscipline,
+    max_total_events: u64,
+    em: &mut SmtEmitter,
+    tag: &str,
+) -> ParikhEncodedMeta {
+    match try_encode_parikh_image(auto, clock, max_total_events, em, tag) {
+        Ok(meta) => meta,
+        Err(reason) => {
+            em.note_unsupported(reason);
+            let current_ts_var = em.declare_const(&format!("{tag}_sn"), "Int");
+            let final_state_var = em.declare_const(&format!("{tag}_qfin"), "Int");
+            let total_events_var = em.declare_const(&format!("{tag}_tot"), "Int");
+            em.assert("false");
+            ParikhEncodedMeta {
+                current_ts_var,
+                final_state_var,
+                edge_flow_vars: Vec::new(),
+                bucket_first_ts: Vec::new(),
+                bucket_last_ts: Vec::new(),
+                bucket_entry_vars: vec![None; auto.buckets.len()],
+                raw_sum_vars: Vec::new(),
+                clamped_sum_vars: Vec::new(),
+                total_events_var,
+            }
+        }
+    }
+}
+
+fn encode_parikh_image_validated(
     auto: &ParikhAutomaton,
     clock: ClockDiscipline,
     max_total_events: u64,
@@ -140,8 +246,6 @@ pub fn encode_parikh_image(
 
     // 3. Edge flow variables f_e >= 0.
     let mut edge_flow_vars = Vec::with_capacity(auto.edges.len());
-    let mut in_edges: Vec<Vec<usize>> = vec![Vec::new(); auto.num_states];
-    let mut out_edges: Vec<Vec<usize>> = vec![Vec::new(); auto.num_states];
     let mut bucket_edges: Vec<Vec<usize>> = vec![Vec::new(); auto.buckets.len()];
 
     for (ei, edge) in auto.edges.iter().enumerate() {
@@ -154,8 +258,6 @@ pub fn encode_parikh_image(
             && edge.to < auto.num_states
             && edge.bucket < auto.buckets.len();
         if valid_edge {
-            out_edges[edge.from].push(ei);
-            in_edges[edge.to].push(ei);
             bucket_edges[edge.bucket].push(ei);
         } else {
             em.assert(format!("(= {fv} 0)"));
@@ -181,100 +283,16 @@ pub fn encode_parikh_image(
         bucket_totals.push(mb);
     }
 
-    // Per-edge step-delay feasibility under monotone clocks: `f_e > 0 => eff_min(e) <= max_step_delay(e)`.
-    if well_formed && clock != ClockDiscipline::Arrival {
-        for (ei, edge) in auto.edges.iter().enumerate() {
-            if edge.from < auto.num_states
-                && edge.to < auto.num_states
-                && edge.bucket < num_buckets
-                && let Some(u) = edge.max_step_delay
-                && eff_min(ei) > u
-            {
-                em.assert(format!("(= {} 0)", edge_flow_vars[ei]));
-            }
-        }
-    }
-
     // 4. Flow conservation and spanning-tree connectivity (eliminates phantom cycles).
-    //    For monotone clocks, decompose strictly bucket-by-bucket from oldest (`r - 1`)
-    //    to newest (`0`) through intermediate hand-off states so backwards-in-time trails
-    //    are impossible even on unstratified graphs (including at `initial_state` and in
-    //    the presence of zero-flow dead edges).
+    //    Decompose strictly bucket-by-bucket from oldest (`r - 1`) to newest (`0`) through
+    //    intermediate hand-off states so backwards-in-time trails are impossible even on
+    //    unstratified graphs (including at `initial_state` and in the presence of zero-flow
+    //    dead edges). `ClockDiscipline::Arrival` has already been rejected above.
     let mut bucket_entry_var: Vec<Option<String>> = vec![None; num_buckets];
     let mut bucket_entry_candidates: Vec<Vec<usize>> = vec![Vec::new(); num_buckets];
     let mut bucket_entry_min: Vec<Option<String>> = vec![None; num_buckets];
 
-    if well_formed && clock == ClockDiscipline::Arrival {
-        let mut dist_vars = Vec::with_capacity(auto.num_states);
-        for s in 0..auto.num_states {
-            let dv = em.declare_const(&format!("{tag}_d{s}"), "Int");
-            if s == auto.initial_state {
-                em.assert(format!("(= {dv} 0)"));
-            } else {
-                em.assert(format!("(>= {dv} (- 1))"));
-                em.assert(format!("(< {dv} {})", auto.num_states));
-            }
-            dist_vars.push(dv);
-        }
-
-        for s in 0..auto.num_states {
-            let in_terms: Vec<String> = in_edges[s]
-                .iter()
-                .map(|&ei| edge_flow_vars[ei].clone())
-                .collect();
-            let out_terms: Vec<String> = out_edges[s]
-                .iter()
-                .map(|&ei| edge_flow_vars[ei].clone())
-                .collect();
-            let in_sum = smt_sum(&in_terms);
-            let out_sum = smt_sum(&out_terms);
-
-            // out(s) - in(s) = [s == q_init] - [s == q_final]
-            let is_init = if s == auto.initial_state { "1" } else { "0" };
-            let is_fin = if valid_accepting.binary_search(&s).is_ok() {
-                format!("(ite (= {final_state_var} {s}) 1 0)")
-            } else {
-                "0".to_string()
-            };
-            let lhs = if out_sum == "0" && in_sum == "0" {
-                "0".to_string()
-            } else {
-                format!("(- {out_sum} {in_sum})")
-            };
-            let rhs = format!("(- {is_init} {is_fin})");
-            em.assert(format!("(= {lhs} {rhs})"));
-
-            // Spanning-tree parent constraint for every active non-initial state.
-            if s != auto.initial_state {
-                let active = match (in_sum.as_str(), out_sum.as_str()) {
-                    ("0", "0") => "false".to_string(),
-                    ("0", o) => format!("(> {o} 0)"),
-                    (i, "0") => format!("(> {i} 0)"),
-                    (i, o) => format!("(or (> {i} 0) (> {o} 0))"),
-                };
-                if active == "false" {
-                    em.assert(format!("(= {} (- 1))", dist_vars[s]));
-                } else {
-                    em.assert(format!("(=> (not {active}) (= {} (- 1)))", dist_vars[s]));
-                    em.assert(format!("(=> {active} (>= {} 1))", dist_vars[s]));
-                    let mut parent_opts = Vec::new();
-                    for &ei in &in_edges[s] {
-                        let u = auto.edges[ei].from;
-                        if u == s {
-                            continue;
-                        }
-                        parent_opts.push(format!(
-                            "(and (> {} 0) (>= {} 0) (= {} (+ {} 1)))",
-                            edge_flow_vars[ei], dist_vars[u], dist_vars[s], dist_vars[u]
-                        ));
-                    }
-                    let refs: Vec<&str> = parent_opts.iter().map(String::as_str).collect();
-                    let has_parent = smt_or_many(&refs);
-                    em.assert(format!("(=> {active} {has_parent})"));
-                }
-            }
-        }
-    } else if well_formed {
+    if well_formed {
         if num_buckets == 0 {
             em.assert(format!("(= {final_state_var} {})", auto.initial_state));
         } else {
@@ -383,9 +401,6 @@ pub fn encode_parikh_image(
                     let mut entry_opts = Vec::new();
                     for &ei in eids {
                         let edge = &auto.edges[ei];
-                        if edge.max_step_delay.is_some_and(|u| eff_min(ei) > u) {
-                            continue;
-                        }
                         let from_ok = start_q.eq_state(edge.from);
                         if from_ok == "false" {
                             continue;
@@ -403,6 +418,33 @@ pub fn encode_parikh_image(
                     em.assert(format!("(=> {non_empty} {})", smt_or_many(&opt_refs)));
 
                     let cand_set: BTreeSet<usize> = entry_candidates.iter().copied().collect();
+                    // PARIKH-1: An edge with `eff_min(e) > max_step_delay(e)` (e.g. `StrictTicks`
+                    // with `max_step_delay == Some(0)`) cannot follow a predecessor event, yet CAN
+                    // fire once as the very first historical event of the entire trace (when all
+                    // strictly older buckets are empty and `entry_v == ei`).
+                    let older_empty_terms: Vec<String> = ((bi + 1)..num_buckets)
+                        .filter(|&b_old| !bucket_edges[b_old].is_empty())
+                        .map(|b_old| format!("(= {} 0)", bucket_totals[b_old]))
+                        .collect();
+                    let older_refs: Vec<&str> =
+                        older_empty_terms.iter().map(String::as_str).collect();
+                    let all_older_empty = smt_and_many(&older_refs);
+                    for &ei in eids {
+                        if let Some(u) = auto.edges[ei].max_step_delay
+                            && eff_min(ei) > u
+                        {
+                            if cand_set.contains(&ei) {
+                                let eq_entry = format!("(= {entry_v} {ei})");
+                                let is_global_first = smt_and_many(&[&all_older_empty, &eq_entry]);
+                                em.assert(format!(
+                                    "(<= {} (ite {is_global_first} 1 0))",
+                                    edge_flow_vars[ei]
+                                ));
+                            } else {
+                                em.assert(format!("(= {} 0)", edge_flow_vars[ei]));
+                            }
+                        }
+                    }
                     let entry_root = StateRef::Var(entry_to);
                     emit_bucket_spanning_tree(
                         em,
@@ -476,10 +518,6 @@ pub fn encode_parikh_image(
             em.assert(format!("(=> {non_empty} (< {tl} {current_ts_var}))"));
         }
 
-        if clock == ClockDiscipline::Arrival {
-            continue;
-        }
-
         if let Some(entry_v) = bucket_entry_var[bi].as_ref() {
             let entry_cands = &bucket_entry_candidates[bi];
             if entry_cands.is_empty() {
@@ -545,7 +583,7 @@ pub fn encode_parikh_image(
 
     // Cross-bucket chronological ordering under monotone clocks: older bucket `b_old > b_new`
     // must end no later than `b_new` starts (`<` under `StrictTicks`).
-    if clock != ClockDiscipline::Arrival {
+    {
         let cmp_op = if clock == ClockDiscipline::StrictTicks {
             "<"
         } else {
@@ -761,11 +799,11 @@ pub fn reconstruct_eulerian_trail(
 ///     then decrements its flow by `1`, runs Hierholzer on the residual flow from
 ///     `auto.edges[entry_ei].to` to `end_s`, and prepends `entry_ei`.
 /// - Under [`ClockDiscipline::Arrival`]:
-///   - Runs a single global Eulerian balance/connectivity check and Hierholzer pass
-///     without enforcing non-increasing bucket indices.
+///   - Rejected with [`ParikhTrailResult::InvalidFlow`], since unsigned `u64`
+///     [`BucketAgeRange`] cannot represent future arrival timestamps (`t_i > s_n`).
 ///
-/// Flow conservation, hand-off chaining, entry-edge validity, acceptance, and
-/// reachability are verified before checking `max_events`, so invalid or
+/// Clock/bucket validation, flow conservation, hand-off chaining, entry-edge validity,
+/// acceptance, and reachability are verified before checking `max_events`, so invalid or
 /// disconnected flows always report [`ParikhTrailResult::InvalidFlow`].
 pub fn reconstruct_eulerian_trail_with_options(
     auto: &ParikhAutomaton,
@@ -774,6 +812,9 @@ pub fn reconstruct_eulerian_trail_with_options(
     clock: ClockDiscipline,
     max_events: usize,
 ) -> ParikhTrailResult {
+    if let Err(msg) = validate_parikh_automaton(auto, clock) {
+        return ParikhTrailResult::InvalidFlow(msg);
+    }
     if edge_flows.len() != auto.edges.len() {
         return ParikhTrailResult::InvalidFlow(format!(
             "edge_flows length {} does not match automaton edge count {}",
@@ -796,12 +837,7 @@ pub fn reconstruct_eulerian_trail_with_options(
     }
 
     let mut total_events = 0u128;
-    let mut all_pos_edges: Vec<(usize, u128)> = Vec::new();
-    let mut bucket_pos_edges: Vec<Vec<(usize, u128)>> = if clock == ClockDiscipline::Arrival {
-        Vec::new()
-    } else {
-        vec![Vec::new(); auto.buckets.len()]
-    };
+    let mut bucket_pos_edges: Vec<Vec<(usize, u128)>> = vec![Vec::new(); auto.buckets.len()];
 
     for (ei, (&flow, edge)) in edge_flows.iter().zip(auto.edges.iter()).enumerate() {
         if flow == 0 {
@@ -825,11 +861,7 @@ pub fn reconstruct_eulerian_trail_with_options(
             };
         };
         total_events = new_tot;
-        if clock == ClockDiscipline::Arrival {
-            all_pos_edges.push((ei, flow));
-        } else {
-            bucket_pos_edges[edge.bucket].push((ei, flow));
-        }
+        bucket_pos_edges[edge.bucket].push((ei, flow));
     }
 
     if total_events == 0 {
@@ -841,10 +873,6 @@ pub fn reconstruct_eulerian_trail_with_options(
                 auto.initial_state
             ))
         };
-    }
-
-    if clock == ClockDiscipline::Arrival {
-        return reconstruct_arrival_trail(auto, &all_pos_edges, total_events, max_events);
     }
 
     // Verify per-bucket Eulerian balance, monotone hand-off chaining (oldest bucket
@@ -1042,84 +1070,6 @@ pub fn reconstruct_eulerian_trail_with_options(
     }
 
     verify_and_map_trail(auto, full_edge_indices, target_len, true)
-}
-
-fn reconstruct_arrival_trail(
-    auto: &ParikhAutomaton,
-    pos_edges: &[(usize, u128)],
-    total_events: u128,
-    max_events: usize,
-) -> ParikhTrailResult {
-    let mut g_in = vec![0u128; auto.num_states];
-    let mut g_out = vec![0u128; auto.num_states];
-    let mut g_seen = vec![false; auto.num_states];
-    let mut g_adj: Vec<Vec<usize>> = vec![Vec::new(); auto.num_states];
-    let mut touched: Vec<usize> = Vec::new();
-
-    for &(ei, flow) in pos_edges {
-        let edge = &auto.edges[ei];
-        if !g_seen[edge.from] {
-            g_seen[edge.from] = true;
-            touched.push(edge.from);
-        }
-        if !g_seen[edge.to] {
-            g_seen[edge.to] = true;
-            touched.push(edge.to);
-        }
-        g_out[edge.from] += flow;
-        g_in[edge.to] += flow;
-        g_adj[edge.from].push(edge.to);
-    }
-
-    let end_state = match check_eulerian_balance(&touched, &g_in, &g_out, auto.initial_state, None)
-    {
-        Ok(s) => s,
-        Err(msg) => return ParikhTrailResult::InvalidFlow(msg),
-    };
-
-    let mut visited = vec![false; auto.num_states];
-    let mut queue = VecDeque::new();
-    visited[auto.initial_state] = true;
-    queue.push_back(auto.initial_state);
-    while let Some(u) = queue.pop_front() {
-        for &v in &g_adj[u] {
-            if !visited[v] {
-                visited[v] = true;
-                queue.push_back(v);
-            }
-        }
-    }
-    for &s in &touched {
-        if !visited[s] {
-            return ParikhTrailResult::InvalidFlow(format!(
-                "disconnected positive-flow component containing state {s}"
-            ));
-        }
-    }
-
-    if !auto.accepting_states.contains(&end_state) {
-        return ParikhTrailResult::InvalidFlow(format!(
-            "terminal state {end_state} is not in accepting_states"
-        ));
-    }
-
-    if total_events > max_events as u128 {
-        return ParikhTrailResult::OverBudget { total_events };
-    }
-
-    let target_len = total_events as usize;
-    let mut adj: Vec<Vec<(usize, usize, usize, u128)>> = vec![Vec::new(); auto.num_states];
-    let mut cursor = vec![0usize; auto.num_states];
-    let full_edge_indices = run_hierholzer(
-        &auto.edges,
-        pos_edges,
-        None,
-        auto.initial_state,
-        target_len,
-        &mut adj,
-        &mut cursor,
-    );
-    verify_and_map_trail(auto, full_edge_indices, target_len, false)
 }
 
 fn check_eulerian_balance(
@@ -1639,7 +1589,7 @@ mod tests {
     }
 
     #[test]
-    fn reconstruct_allows_out_of_order_buckets_under_arrival() {
+    fn parikh_rejects_arrival_clock_cleanly() {
         let auto = ParikhAutomaton {
             num_states: 4,
             initial_state: 0,
@@ -1676,47 +1626,40 @@ mod tests {
                     min_step_delay: 0,
                     max_step_delay: None,
                 },
-                ParikhEdge {
-                    id: 2,
-                    from: 3,
-                    to: 3,
-                    bucket: 0,
-                    letter_id: 2,
-                    weights: Vec::new(),
-                    min_step_delay: 0,
-                    max_step_delay: None,
-                },
             ],
         };
+
+        assert!(validate_parikh_automaton(&auto, ClockDiscipline::Arrival).is_err());
+
+        let mut em_try = SmtEmitter::new(1);
+        assert!(
+            try_encode_parikh_image(&auto, ClockDiscipline::Arrival, 16, &mut em_try, "arr")
+                .is_err()
+        );
 
         let mut em = SmtEmitter::new(2);
         let meta = encode_parikh_image(&auto, ClockDiscipline::Arrival, 16, &mut em, "arr");
         assert_eq!(meta.bucket_entry_vars, vec![None, None]);
+        assert!(
+            !em.unsupported_reasons.is_empty(),
+            "encode_parikh_image must record unsupported reason for Arrival"
+        );
+        assert!(em.lines.iter().any(|l| l == "(assert false)"));
 
         assert!(matches!(
             reconstruct_eulerian_trail_with_options(
                 &auto,
-                &[1, 1, 0],
+                &[1, 1],
                 &[],
                 ClockDiscipline::Nondecreasing,
                 16,
             ),
             ParikhTrailResult::InvalidFlow(_)
         ));
-        assert_eq!(
-            reconstruct_eulerian_trail_with_options(
-                &auto,
-                &[1, 1, 0],
-                &[],
-                ClockDiscipline::Arrival,
-                16,
-            ),
-            ParikhTrailResult::Exact(vec![0, 1])
-        );
         assert!(matches!(
             reconstruct_eulerian_trail_with_options(
                 &auto,
-                &[1, 1, 1],
+                &[1, 1],
                 &[],
                 ClockDiscipline::Arrival,
                 16,
@@ -1803,5 +1746,178 @@ mod tests {
         let mut dup_auto = ok_auto;
         dup_auto.edges[1].id = 10;
         assert_eq!(compute_trail_weights(&dup_auto, &[10]), None);
+    }
+
+    #[test]
+    fn parikh_1_first_event_allowed_with_strict_ticks_zero_max_delay() {
+        let single_bucket = ParikhAutomaton {
+            num_states: 2,
+            initial_state: 0,
+            accepting_states: vec![1],
+            buckets: vec![BucketAgeRange {
+                min_age: 0,
+                max_age: 60,
+            }],
+            num_weight_dims: 0,
+            edges: vec![ParikhEdge {
+                id: 0,
+                from: 0,
+                to: 1,
+                bucket: 0,
+                letter_id: 0,
+                weights: Vec::new(),
+                min_step_delay: 0,
+                max_step_delay: Some(0),
+            }],
+        };
+        let mut em = SmtEmitter::new(77);
+        let meta = try_encode_parikh_image(
+            &single_bucket,
+            ClockDiscipline::StrictTicks,
+            8,
+            &mut em,
+            "p1",
+        )
+        .expect("StrictTicks single-bucket encoding must succeed");
+        assert!(em.unsupported_reasons.is_empty());
+        let f0 = &meta.edge_flow_vars[0];
+        let bent0 = meta.bucket_entry_vars[0]
+            .as_ref()
+            .expect("custom-delay bucket must expose entry var");
+        assert!(
+            !em.lines
+                .iter()
+                .any(|l| l == &format!("(assert (= {f0} 0))")),
+            "first historical event must not be unconditionally forced to zero"
+        );
+        assert!(
+            em.lines
+                .iter()
+                .any(|l| l == &format!("(assert (<= {f0} (ite (= {bent0} 0) 1 0)))")),
+            "expected global-first-event bound for f0; lines={:?}",
+            em.lines
+        );
+
+        // With an older bucket present, `e0` in bucket 0 is only allowed when older bucket 1 is empty.
+        let two_bucket = ParikhAutomaton {
+            num_states: 2,
+            initial_state: 0,
+            accepting_states: vec![1],
+            buckets: vec![
+                BucketAgeRange {
+                    min_age: 0,
+                    max_age: 10,
+                },
+                BucketAgeRange {
+                    min_age: 11,
+                    max_age: 60,
+                },
+            ],
+            num_weight_dims: 0,
+            edges: vec![
+                ParikhEdge {
+                    id: 0,
+                    from: 0,
+                    to: 1,
+                    bucket: 0,
+                    letter_id: 0,
+                    weights: Vec::new(),
+                    min_step_delay: 0,
+                    max_step_delay: Some(0),
+                },
+                ParikhEdge {
+                    id: 1,
+                    from: 0,
+                    to: 0,
+                    bucket: 1,
+                    letter_id: 1,
+                    weights: Vec::new(),
+                    min_step_delay: 0,
+                    max_step_delay: None,
+                },
+            ],
+        };
+        let mut em2 = SmtEmitter::new(78);
+        let meta2 = try_encode_parikh_image(
+            &two_bucket,
+            ClockDiscipline::StrictTicks,
+            8,
+            &mut em2,
+            "p1b",
+        )
+        .expect("two-bucket encoding must succeed");
+        let f0_b = &meta2.edge_flow_vars[0];
+        let f1_b = &meta2.edge_flow_vars[1];
+        let bent0_b = meta2.bucket_entry_vars[0]
+            .as_ref()
+            .expect("bucket 0 entry var");
+        assert!(
+            em2.lines.iter().any(|l| {
+                l == &format!("(assert (<= {f0_b} (ite (and (= {f1_b} 0) (= {bent0_b} 0)) 1 0)))")
+            }),
+            "expected two-bucket global-first-event bound for f0_b; lines={:?}",
+            em2.lines
+        );
+    }
+
+    #[test]
+    fn parikh_2_rejects_misordered_overlapping_and_inverted_buckets() {
+        let mk_auto = |buckets: Vec<BucketAgeRange>| ParikhAutomaton {
+            num_states: 1,
+            initial_state: 0,
+            accepting_states: vec![0],
+            buckets,
+            num_weight_dims: 0,
+            edges: Vec::new(),
+        };
+
+        let reversed = mk_auto(vec![
+            BucketAgeRange {
+                min_age: 11,
+                max_age: 60,
+            },
+            BucketAgeRange {
+                min_age: 0,
+                max_age: 10,
+            },
+        ]);
+        let overlapping = mk_auto(vec![
+            BucketAgeRange {
+                min_age: 0,
+                max_age: 10,
+            },
+            BucketAgeRange {
+                min_age: 10,
+                max_age: 60,
+            },
+        ]);
+        let inverted = mk_auto(vec![BucketAgeRange {
+            min_age: 20,
+            max_age: 10,
+        }]);
+
+        for bad in [&reversed, &overlapping, &inverted] {
+            assert!(validate_parikh_automaton(bad, ClockDiscipline::Nondecreasing).is_err());
+            let mut em = SmtEmitter::new(79);
+            assert!(
+                try_encode_parikh_image(bad, ClockDiscipline::Nondecreasing, 8, &mut em, "bad")
+                    .is_err()
+            );
+            assert!(matches!(
+                reconstruct_eulerian_trail(bad, &[], 8),
+                ParikhTrailResult::InvalidFlow(_)
+            ));
+        }
+
+        let mut em_wrap = SmtEmitter::new(80);
+        let _ = encode_parikh_image(
+            &reversed,
+            ClockDiscipline::Nondecreasing,
+            8,
+            &mut em_wrap,
+            "rev",
+        );
+        assert!(!em_wrap.unsupported_reasons.is_empty());
+        assert!(em_wrap.lines.iter().any(|l| l == "(assert false)"));
     }
 }

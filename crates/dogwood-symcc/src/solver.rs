@@ -10,12 +10,12 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::config::{AnalysisConfig, Error, Result};
 use crate::session::{
-    CompiledBaseScript, STRIPPED_BASE_HEADS, UnsatCoreStatus, parse_unsat_assumptions_strict,
-    resolve_anchor_placeholders,
+    CompiledBaseScript, STRIPPED_BASE_HEADS, UnsatCoreStatus, format_unknown_reason,
+    parse_reason_unknown, parse_unsat_assumptions_strict, resolve_anchor_placeholders,
 };
 use crate::sexpr::{
     CedarScriptIndex, TopLevelItem, filter_model_for_symcc, index_cedar_items,
-    parse_get_value_pairs, parse_smt_items,
+    parse_get_value_pairs, parse_smt_items, strip_smt_inline_comments,
 };
 
 const HOMEBREW_CVC5_FALLBACK: &str = "/opt/homebrew/bin/cvc5";
@@ -36,7 +36,8 @@ pub(crate) fn compute_wire_timeout(timeout_ms: u64) -> Option<Duration> {
 }
 
 fn is_smt_error_response(raw: &str) -> bool {
-    let trimmed = raw.trim_start();
+    let clean = strip_smt_inline_comments(raw);
+    let trimmed = clean.trim_start();
     let Some(rest) = trimmed.strip_prefix("(error") else {
         return false;
     };
@@ -163,6 +164,8 @@ pub struct CapturedCedarBlock {
     pub index: CedarScriptIndex,
     /// 若 `symcc` 检测到断言字面假而短路 UNSAT，则为 `true`。
     pub short_circuited_unsat: bool,
+    /// 若 `symcc` 因超范围 Unicode 码点（`> U+2FFFF`）等暂不支持的编码拒绝脚本，记录保守回退原因。
+    pub short_circuited_unsupported: Option<String>,
 }
 
 /// 仅捕获 `CedarSymCompiler` 输出字节流的轻量 `Solver` 实现（零进程开销）。
@@ -204,6 +207,7 @@ pub async fn capture_cedar_block(asserts: Asserts, symenv: &SymEnv) -> Result<Ca
             items: Vec::new(),
             index: CedarScriptIndex::default(),
             short_circuited_unsat: true,
+            short_circuited_unsupported: None,
         }),
         Ok(false) => Err(Error::Serialization(
             "Cedar 断言发生恒真短路，调用方必须注入新鲜布尔锚防止跳过编码".into(),
@@ -218,8 +222,21 @@ pub async fn capture_cedar_block(asserts: Asserts, symenv: &SymEnv) -> Result<Ca
                 items,
                 index,
                 short_circuited_unsat: false,
+                short_circuited_unsupported: None,
             })
         }
+        Err(cedar_policy_symcc::err::Error::EncodeError(
+            enc_err @ (cedar_policy_symcc::err::EncodeError::EncodeStringFailed(_)
+            | cedar_policy_symcc::err::EncodeError::EncodePatternFailed(_)),
+        )) => Ok(CapturedCedarBlock {
+            raw_script: String::new(),
+            items: Vec::new(),
+            index: CedarScriptIndex::default(),
+            short_circuited_unsat: false,
+            short_circuited_unsupported: Some(format!(
+                "保守回退（Cedar 字符串或模式包含超出 SMT-LIB 支持范围的 Unicode 码点 > 0x2FFFF）: {enc_err}"
+            )),
+        }),
         Err(err) => Err(err.into()),
     }
 }
@@ -629,7 +646,8 @@ async fn run_session_protocol(
         .read_balanced_response()
         .await
         .map_err(cedar_policy_symcc::err::Error::from)?;
-    let status = status_raw.trim();
+    let status_clean = strip_smt_inline_comments(&status_raw);
+    let status = status_clean.trim();
 
     let mut captured_raw_model: Option<String> = None;
     let result = match status {
@@ -744,9 +762,20 @@ async fn run_session_protocol(
                 extracted_values,
             }
         }
-        "unknown" => ProxyCheckResult::Unknown {
-            reason: "cvc5 返回 unknown（可能触发 --tlimit-per 超时）".to_string(),
-        },
+        "unknown" => {
+            session
+                .send_all("(get-info :reason-unknown)\n")
+                .await
+                .map_err(cedar_policy_symcc::err::Error::from)?;
+            let info_raw = session
+                .read_balanced_response()
+                .await
+                .map_err(cedar_policy_symcc::err::Error::from)?;
+            let reason_unknown = parse_reason_unknown(&info_raw);
+            ProxyCheckResult::Unknown {
+                reason: format_unknown_reason(reason_unknown.as_deref()),
+            }
+        }
         other => {
             return Err(Error::Symcc(Box::new(
                 cedar_policy_symcc::err::Error::SolverError(SolverError::Solver(other.to_string())),

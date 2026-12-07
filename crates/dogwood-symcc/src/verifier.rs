@@ -28,7 +28,8 @@ use crate::config::{
     Tier2Config,
 };
 use crate::encoder::bapa_distinct::{
-    BapaDistinctPlan, BapaEncodedMeta, analyze_bapa_distinct_leaves, encode_bapa_distinct,
+    BapaDistinctPlan, BapaEncodedMeta, analyze_bapa_distinct_leaves_with_mirror,
+    encode_bapa_distinct,
 };
 use crate::encoder::clock_monitor::{
     CompiledClockMonitor, ExpandedPath, MonitorSearchConfig, MonitorSearchResult, MonitorZoneGraph,
@@ -39,15 +40,17 @@ use crate::encoder::rhai_compiler::{
     PointwiseObservation, PointwiseProviderCache, PointwiseResult,
 };
 use crate::encoder::tier01::encode_tier1_over_approx_with_universe;
-use crate::encoder::tier2::{Tier2EncodedMeta, encode_tier2_flat_multiplicity};
+use crate::encoder::tier2::{
+    Tier2EncodedMeta, Tier2SideCx, Tier2SlotVars, build_age_buckets, encode_tier2_flat_multiplicity,
+};
 use crate::encoder::tier3::{Tier3EncodedMeta, encode_tier3_bounded};
 use crate::encoder::{
     CedarAnchorPlan, CedarBridge, EventSigInfo, EventUniverse, ProviderCallBinding, SmtEmitter,
     SymEventSlot, TemporalSort, assert_provider_bindings_no_error, build_cedar_anchor_plan,
     bundle_env_has_fallible_non_opt_provider, bundle_env_provider_tier, declare_event_slot,
     emit_dual_side_cedar_bridge, emit_provider_constraints, find_action_context_attrs,
-    lookup_action_context_valtype, mirror_eq_expr, side_event_ok, smt_and_many, smt_or_many,
-    smt_str, sym_dom_eq, sym_opt_dom_eq,
+    lookup_action_context_valtype, mirror_eq_expr, parse_decimal_scaled, same_partition_key,
+    side_event_ok, smt_and_many, smt_or_many, smt_str, sym_dom_eq, sym_opt_dom_eq,
 };
 use crate::session::{
     CompiledBaseScript, CoreScopeKey, CoreValidity, EnvIncrementalSession, IncrementalCheckResult,
@@ -97,23 +100,59 @@ const CANDIDATE_REQ_KEY_PATHS: &[&[&str]] = &[
     &["input", "call_id"],
 ];
 
+/// Returns `true` if `bundle` declares any external provider (`implementation: None`),
+/// which `dogwood-language` evaluates unconditionally at every decision event via a host resolver.
+pub(crate) fn bundle_has_external_provider(bundle: &CompiledDogwoodBundle) -> bool {
+    bundle.lowered().provider_fields().any(|pf| {
+        pf.declaration
+            .as_ref()
+            .is_some_and(|d| d.implementation.is_none())
+    })
+}
+
+pub(crate) fn is_clock_discipline_mismatch(detail: &str) -> bool {
+    detail.contains("时钟纪律")
+}
+
+pub(crate) fn external_provider_symbolic_sat(
+    config: &AnalysisConfig,
+    provider_tier: ProviderModelTier,
+    tier_used: TierLevel,
+    schedule: DeploymentSchedule,
+    bound_cert: Option<BoundCertificate>,
+    required_len: u128,
+    detail: &str,
+) -> CheckOutcome {
+    CheckOutcome::SymbolicSat {
+        scope: make_scope(config, provider_tier, tier_used, schedule, bound_cert),
+        required_len,
+        reason: format!(
+            "ProviderModelTier::ContractOverApprox: 策略引用无本地实现的外部 Provider（implementation: None），ReplayVerifier（resolver = None）无法原生重放候选 SAT 模型: {detail}"
+        ),
+        witness: None,
+    }
+}
+
 /// 判定单个环境是否涉及 Provider 提升槽及静态纯 Rhai 编译层级（决定 `ProviderModelTier`）。
 pub(crate) fn env_provider_tier(
     bundle: &CompiledDogwoodBundle,
     env_bundle: &CompiledEnvBundle,
     config: &AnalysisConfig,
 ) -> ProviderModelTier {
+    if bundle_has_external_provider(bundle) {
+        return ProviderModelTier::ContractOverApprox;
+    }
     bundle_env_provider_tier(bundle, env_bundle, config)
 }
 
 fn combine_provider_tiers(a: ProviderModelTier, b: ProviderModelTier) -> ProviderModelTier {
     match (a, b) {
+        (ProviderModelTier::ContractOverApprox, _) | (_, ProviderModelTier::ContractOverApprox) => {
+            ProviderModelTier::ContractOverApprox
+        }
         (ProviderModelTier::UninterpretedCongruence, _)
         | (_, ProviderModelTier::UninterpretedCongruence) => {
             ProviderModelTier::UninterpretedCongruence
-        }
-        (ProviderModelTier::ContractOverApprox, _) | (_, ProviderModelTier::ContractOverApprox) => {
-            ProviderModelTier::ContractOverApprox
         }
         (ProviderModelTier::PointRefined, _) | (_, ProviderModelTier::PointRefined) => {
             ProviderModelTier::PointRefined
@@ -295,7 +334,32 @@ fn apply_single_side_provider_err_guards(
     }
 }
 
+fn provider_impl_same_eval(a: Option<&Implementation>, b: Option<&Implementation>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(ia @ Implementation::Rhai { .. }), Some(ib @ Implementation::Rhai { .. })) => {
+            matches!(
+                (ia.rhai_script(), ib.rhai_script()),
+                (Some(sa), Some(sb)) if sa == sb
+            )
+        }
+        _ => false,
+    }
+}
+
 fn provider_fields_same_eval(a: &ProviderField, b: &ProviderField) -> bool {
+    let decls_match = match (&a.declaration, &b.declaration) {
+        (None, None) => true,
+        (Some(da), Some(db)) => {
+            da.argument_types == db.argument_types
+                && da.output_type == db.output_type
+                && provider_impl_same_eval(da.implementation.as_ref(), db.implementation.as_ref())
+                && a.methods
+                    .iter()
+                    .all(|m| da.methods.get(&m.name) == db.methods.get(&m.name))
+        }
+        _ => false,
+    };
     a.invocation.function == b.invocation.function
         && a.invocation.args == b.invocation.args
         && a.methods.len() == b.methods.len()
@@ -303,7 +367,7 @@ fn provider_fields_same_eval(a: &ProviderField, b: &ProviderField) -> bool {
             .iter()
             .zip(b.methods.iter())
             .all(|(ma, mb)| ma.name == mb.name && ma.args == mb.args)
-        && a.declaration == b.declaration
+        && decls_match
         && a.entity_types == b.entity_types
         && a.entity_type_names == b.entity_type_names
 }
@@ -1909,6 +1973,8 @@ struct PreparedSinglePlatformContract<'a> {
     /// `true` when every response signature's request action is relaxed, so passing `None`
     /// triggers `note_unsupported` directly without unnecessary SMT encoding.
     all_responses_relaxed: bool,
+    /// Set when any prior request block failed Cedar SMT capture due to unsupported Unicode (`> 0x2FFFF`).
+    unsupported_reason: Option<String>,
 }
 
 async fn prepare_single_platform_contract_blocks<'a>(
@@ -2027,6 +2093,16 @@ async fn prepare_single_platform_contract_blocks<'a>(
                     req_env.symenv(),
                 )
                 .await?;
+                if let Some(reason) = cap.short_circuited_unsupported {
+                    return Ok(Some(PreparedSinglePlatformContract {
+                        combined_prefix,
+                        all_literals,
+                        per_slot_blocks,
+                        relaxed_req_sigs,
+                        all_responses_relaxed: true,
+                        unsupported_reason: Some(reason),
+                    }));
+                }
                 if cap.short_circuited_unsat {
                     tpl_entries.push(None);
                     continue;
@@ -2074,6 +2150,7 @@ async fn prepare_single_platform_contract_blocks<'a>(
         per_slot_blocks,
         relaxed_req_sigs,
         all_responses_relaxed,
+        unsupported_reason: None,
     }))
 }
 
@@ -2439,6 +2516,26 @@ fn eval_provider_arg_concrete_smt(arg: &ProviderArg, cedar: &DecodedCedarState) 
     }
 }
 
+fn json_decimal_to_scaled_i64(val: &serde_json::Value) -> Option<i64> {
+    if let Some(obj) = val.as_object()
+        && let Some(extn) = obj.get("__extn").and_then(serde_json::Value::as_object)
+        && extn.get("fn").and_then(serde_json::Value::as_str) == Some("decimal")
+        && let Some(arg) = extn.get("arg").and_then(serde_json::Value::as_str)
+    {
+        return parse_decimal_scaled(arg);
+    }
+    if let Some(s) = val.as_str() {
+        if let Some(inner) = s
+            .strip_prefix("decimal(\"")
+            .and_then(|r| r.strip_suffix("\")"))
+        {
+            return parse_decimal_scaled(inner);
+        }
+        return parse_decimal_scaled(s);
+    }
+    None
+}
+
 fn json_provider_out_to_smt(val: &serde_json::Value, out_ty: &TermType) -> Option<String> {
     match out_ty {
         TermType::Bool => val.as_bool().map(|b| b.to_string()),
@@ -2449,7 +2546,46 @@ fn json_provider_out_to_smt(val: &serde_json::Value, out_ty: &TermType) -> Optio
         TermType::Bitvec { n } if n.get() == 64 => {
             val.as_i64().map(|n| format!("(_ bv{} 64)", n as u64))
         }
+        TermType::Ext {
+            xty: cedar_policy_symcc::type_abbrevs::ExtType::Decimal,
+        } => json_decimal_to_scaled_i64(val).map(|scaled| format!("(_ bv{} 64)", scaled as u64)),
         _ => None,
+    }
+}
+
+/// Populates `pointwise_out_smt` as `(decimalVal <out>)` for `Decimal` provider outputs
+/// when `emit_provider_constraints` leaves it `None`, emitting any cached pointwise axioms.
+fn enrich_decimal_pointwise_bindings(
+    bindings: &mut [ProviderCallBinding],
+    bridges: &[&CedarBridge],
+    pointwise_cache: Option<&PointwiseProviderCache>,
+    em: &mut SmtEmitter,
+) {
+    for b in bindings.iter_mut() {
+        if b.compiled || b.pointwise_out_smt.is_some() {
+            continue;
+        }
+        if !matches!(
+            b.out_ty,
+            TermType::Ext {
+                xty: cedar_policy_symcc::type_abbrevs::ExtType::Decimal,
+            }
+        ) {
+            continue;
+        }
+        let Some(bridge) = bridges.get(b.side_idx) else {
+            continue;
+        };
+        let Some((out_smt, _)) = bridge.provider_smt.get(&b.provider_id) else {
+            continue;
+        };
+        let out_dom = format!("(decimalVal {out_smt})");
+        if b.pointwise_args_supported
+            && let Some(cache) = pointwise_cache
+        {
+            cache.emit_axioms(&b.identity, &b.pointwise_arg_smts, &out_dom, None, em);
+        }
+        b.pointwise_out_smt = Some(out_dom);
     }
 }
 
@@ -2838,6 +2974,7 @@ struct ReadySessionBase {
 enum SessionBaseState {
     NoDecisionSig,
     ShortCircuitedUnsat,
+    ShortCircuitedUnsupported(String),
     Ready(Box<ReadySessionBase>),
 }
 
@@ -3031,6 +3168,36 @@ impl EnvCustomQuerySession {
             env_bundle.symenv(),
         )
         .await?;
+        if let Some(reason) = captured.short_circuited_unsupported {
+            return Ok(Self {
+                env_summary,
+                universe,
+                tier_cert,
+                polarities,
+                provider_tier,
+                has_leaves,
+                base_scope_key,
+                base_tier2: config.tier2.clone(),
+                base_max_history_k: config.max_history_k,
+                base_solver_timeout_ms: config.solver_timeout_ms,
+                base_cvc5_path: config.cvc5_path.clone(),
+                fallback_proxy: JoinedProxySolver::new(proc_cfg.clone()),
+                proc_cfg,
+                registered_lits: make_const_or_missing(registered_bool_terms),
+                registered_terms: registered_bool_terms.to_vec(),
+                term_to_smt: BTreeMap::new(),
+                state: SessionBaseState::ShortCircuitedUnsupported(reason),
+                pw_cache: PointwiseProviderCache::new(cache_cap),
+                error_blocks: Vec::new(),
+                core_cache: ScopedCoreCache::new(),
+                extra_user_probes: 0,
+                extra_check_sat_calls: 0,
+                extra_replays: 0,
+                extra_process_spawns: 0,
+                metrics: SessionMetrics::default(),
+                next_frame_id: 1,
+            });
+        }
         if captured.short_circuited_unsat {
             return Ok(Self {
                 env_summary,
@@ -3120,12 +3287,13 @@ impl EnvCustomQuerySession {
                 &mut base_em,
             );
         }
-        let base_prov_bindings = emit_provider_constraints(
+        let mut base_prov_bindings = emit_provider_constraints(
             &[(bundle, &bridge, &cedar_index)],
             None,
             config,
             &mut base_em,
         );
+        enrich_decimal_pointwise_bindings(&mut base_prov_bindings, &[&bridge], None, &mut base_em);
         let non_opt_errs: Vec<&str> = base_prov_bindings
             .iter()
             .filter(|b| !b.out_is_optional)
@@ -3307,9 +3475,9 @@ impl EnvCustomQuerySession {
     fn sync_metrics(&mut self) {
         let inc = match &self.state {
             SessionBaseState::Ready(ready) => ready.inc_session.metrics().clone(),
-            SessionBaseState::NoDecisionSig | SessionBaseState::ShortCircuitedUnsat => {
-                SessionMetrics::default()
-            }
+            SessionBaseState::NoDecisionSig
+            | SessionBaseState::ShortCircuitedUnsat
+            | SessionBaseState::ShortCircuitedUnsupported(_) => SessionMetrics::default(),
         };
         self.metrics = SessionMetrics {
             user_probes: inc.user_probes.saturating_add(self.extra_user_probes),
@@ -3866,6 +4034,16 @@ async fn solve_env_custom_query_oneshot_with_proxy(
         env_bundle.symenv(),
     )
     .await?;
+    if let Some(reason) = captured.short_circuited_unsupported {
+        return Ok((
+            CustomQuerySessionOutput {
+                outcome: CheckOutcome::Unknown { reason },
+                core_status: unavailable_core("query was not proved unsat"),
+                probed_bools: Vec::new(),
+            },
+            false,
+        ));
+    }
     if captured.short_circuited_unsat {
         let (tier, bcert) = match base_query.mode {
             EnvQueryMode::ZeroHistory | EnvQueryMode::ExactOrBounded => (
@@ -4164,6 +4342,16 @@ pub async fn solve_env_custom_query_with_session(
                 } else {
                     unavailable_core("no assumptions supplied")
                 },
+                probed_bools: Vec::new(),
+            });
+        }
+        SessionBaseState::ShortCircuitedUnsupported(reason) => {
+            let reason = reason.clone();
+            session.extra_user_probes += 1;
+            session.sync_metrics();
+            return Ok(CustomQuerySessionOutput {
+                outcome: CheckOutcome::Unknown { reason },
+                core_status: unavailable_core("query was not proved unsat"),
                 probed_bools: Vec::new(),
             });
         }
@@ -4473,6 +4661,21 @@ pub async fn solve_env_custom_query_with_session(
                     }
                     match replay.result {
                         Ok(witness) => {
+                            if session.provider_tier == ProviderModelTier::ContractOverApprox {
+                                break CustomQuerySessionOutput {
+                                    outcome: external_provider_symbolic_sat(
+                                        config,
+                                        session.provider_tier,
+                                        TierLevel::Tier0ZeroHistory,
+                                        schedule,
+                                        Some(BoundCertificate::ZeroHistory),
+                                        events.len() as u128,
+                                        "本地原生重放缺少外部 ProviderResolver（resolver = None），缺失实现触发的 fail-closed Deny/报错不可标为 VerifiedReplay",
+                                    ),
+                                    core_status: unavailable_core("query was not proved unsat"),
+                                    probed_bools: Vec::new(),
+                                };
+                            }
                             let probed_bools = if probe_registered_bools {
                                 compute_probed_bools(
                                     session.provider_tier,
@@ -4491,6 +4694,24 @@ pub async fn solve_env_custom_query_with_session(
                                 outcome: CheckOutcome::Counterexample { witness },
                                 core_status: unavailable_core("query was not proved unsat"),
                                 probed_bools,
+                            };
+                        }
+                        Err(Error::ReplayMismatch { detail, .. })
+                            if session.provider_tier == ProviderModelTier::ContractOverApprox
+                                && !is_clock_discipline_mismatch(&detail) =>
+                        {
+                            break CustomQuerySessionOutput {
+                                outcome: external_provider_symbolic_sat(
+                                    config,
+                                    session.provider_tier,
+                                    TierLevel::Tier0ZeroHistory,
+                                    schedule,
+                                    Some(BoundCertificate::ZeroHistory),
+                                    events.len() as u128,
+                                    &detail,
+                                ),
+                                core_status: unavailable_core("query was not proved unsat"),
+                                probed_bools: Vec::new(),
                             };
                         }
                         Err(Error::ReplayMismatch { detail, .. })
@@ -4745,6 +4966,7 @@ struct SatModelCapture {
     extracted: ExtractedValueMap,
     concrete_env: Option<(cedar_policy::Request, cedar_policy::Entities)>,
     has_provider_observations: bool,
+    replayed_events: Vec<dogwood_language::Event>,
 }
 
 type SingleSolveOutput = (CheckOutcome, UnsatCoreStatus, Option<SatModelCapture>);
@@ -4798,6 +5020,33 @@ async fn solve_env_custom_query_internal(
     allow_pre_cedar_fail_closed: bool,
     config: &AnalysisConfig,
 ) -> Result<(CheckOutcome, UnsatCoreStatus)> {
+    let (outcome, core, _) = solve_env_custom_query_with_events(
+        bundle,
+        env_bundle,
+        base_query,
+        assumption_terms,
+        polarities,
+        allow_pre_cedar_fail_closed,
+        config,
+    )
+    .await?;
+    Ok((outcome, core))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn solve_env_custom_query_with_events(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    base_query: &CustomEnvQuery,
+    assumption_terms: &[(String, Term)],
+    polarities: &BTreeMap<String, LeafPolarity>,
+    allow_pre_cedar_fail_closed: bool,
+    config: &AnalysisConfig,
+) -> Result<(
+    CheckOutcome,
+    UnsatCoreStatus,
+    Option<Vec<dogwood_language::Event>>,
+)> {
     config.validate()?;
     for (name, term) in assumption_terms {
         if term.type_of() != TermType::Bool {
@@ -4828,6 +5077,7 @@ async fn solve_env_custom_query_internal(
                 ),
             },
             core,
+            None,
         ));
     }
 
@@ -4854,6 +5104,13 @@ async fn solve_env_custom_query_internal(
     let asserts = env_bundle.build_query_asserts(all_extra);
 
     let captured = capture_cedar_block(asserts, env_bundle.symenv()).await?;
+    if let Some(reason) = captured.short_circuited_unsupported {
+        return Ok((
+            CheckOutcome::Unknown { reason },
+            unavailable_core("query was not proved unsat"),
+            None,
+        ));
+    }
     if captured.short_circuited_unsat {
         let (tier, bcert) = match base_query.mode {
             EnvQueryMode::ZeroHistory => (
@@ -4877,6 +5134,7 @@ async fn solve_env_custom_query_internal(
                 scope: make_scope(config, provider_tier, tier, schedule, bcert),
             },
             core,
+            None,
         ));
     }
 
@@ -4927,6 +5185,7 @@ async fn solve_env_custom_query_internal(
                 unavailable_core(format!(
                     "missing SMT anchor symbol for assumption `{caller_name}`"
                 )),
+                None,
             ));
         }
     }
@@ -4972,7 +5231,7 @@ async fn solve_env_custom_query_internal(
     } else {
         None
     };
-    let (outcome, core, _) = dispatch_single_side_ctx(
+    let (outcome, core, capture) = dispatch_single_side_ctx(
         &proc_cfg,
         &mut proxy,
         &sctx,
@@ -4982,7 +5241,7 @@ async fn solve_env_custom_query_internal(
     )
     .await?;
     proxy.clean_up().await;
-    Ok((outcome, core))
+    Ok((outcome, core, capture.map(|c| c.replayed_events)))
 }
 
 async fn dispatch_single_side_ctx(
@@ -5133,10 +5392,11 @@ async fn dispatch_single_side_ctx(
                             .await
                         }
                         Some(DecidableFragment::BapaDistinct { .. }) => {
-                            if let Some(plan) = analyze_bapa_distinct_leaves(
+                            if let Some(plan) = analyze_bapa_distinct_leaves_with_mirror(
                                 sctx.bundle.executable_leaves(),
                                 sctx.universe,
                                 config.clock,
+                                config.mirror,
                             ) {
                                 solve_single_bapa_distinct(
                                     proxy,
@@ -5439,6 +5699,27 @@ async fn solve_single_tier2_widening(
                                 total_rounds,
                             );
                             if !provider_tier_is_exact(eff_tier) {
+                                if eff_tier == ProviderModelTier::ContractOverApprox {
+                                    return Ok((
+                                        CheckOutcome::SymbolicSat {
+                                            scope: make_scope(
+                                                config,
+                                                eff_tier,
+                                                TierLevel::Tier2ExactDecidable,
+                                                schedule,
+                                                bound_cert.clone(),
+                                            ),
+                                            required_len,
+                                            reason: format!(
+                                                "ProviderModelTier::ContractOverApprox: 含无本地实现外部 Provider（implementation: None）的 Tier-2 模型总历史事件数 ({required_len}) 超过 replay_budget.max_replay_events={}",
+                                                config.replay_budget.max_replay_events
+                                            ),
+                                            witness: Some(witness),
+                                        },
+                                        unavailable_core("query was not proved unsat"),
+                                        None,
+                                    ));
+                                }
                                 return Ok((
                                     CheckOutcome::Unknown {
                                         reason: format!(
@@ -5481,6 +5762,21 @@ async fn solve_single_tier2_widening(
                             );
                             match replay.result {
                                 Ok(witness) => {
+                                    if ctx.provider_tier == ProviderModelTier::ContractOverApprox {
+                                        return Ok((
+                                            external_provider_symbolic_sat(
+                                                config,
+                                                ctx.provider_tier,
+                                                TierLevel::Tier2ExactDecidable,
+                                                schedule,
+                                                bound_cert.clone(),
+                                                events.len() as u128,
+                                                "本地原生重放缺少外部 ProviderResolver（resolver = None），缺失实现触发的 fail-closed Deny/报错不可标为 VerifiedReplay",
+                                            ),
+                                            unavailable_core("query was not proved unsat"),
+                                            None,
+                                        ));
+                                    }
                                     return Ok((
                                         CheckOutcome::Counterexample { witness },
                                         unavailable_core("query was not proved unsat"),
@@ -5488,7 +5784,27 @@ async fn solve_single_tier2_widening(
                                             extracted: map,
                                             concrete_env: replay.last_cedar_env,
                                             has_provider_observations: !replay.prov_obs.is_empty(),
+                                            replayed_events: events,
                                         }),
+                                    ));
+                                }
+                                Err(Error::ReplayMismatch { detail, .. })
+                                    if ctx.provider_tier
+                                        == ProviderModelTier::ContractOverApprox
+                                        && !is_clock_discipline_mismatch(&detail) =>
+                                {
+                                    return Ok((
+                                        external_provider_symbolic_sat(
+                                            config,
+                                            ctx.provider_tier,
+                                            TierLevel::Tier2ExactDecidable,
+                                            schedule,
+                                            bound_cert.clone(),
+                                            events.len() as u128,
+                                            &detail,
+                                        ),
+                                        unavailable_core("query was not proved unsat"),
+                                        None,
                                     ));
                                 }
                                 Err(Error::ReplayMismatch { detail, .. })
@@ -5584,12 +5900,13 @@ async fn run_single_tier2_stage(
         config,
         &mut em,
     );
-    let bindings = emit_provider_constraints(
+    let mut bindings = emit_provider_constraints(
         &[(ctx.bundle, &bridge, ctx.index)],
         pointwise_cache,
         config,
         &mut em,
     );
+    enrich_decimal_pointwise_bindings(&mut bindings, &[&bridge], pointwise_cache, &mut em);
     emit_provider_error_blocks(&bindings, error_blocks, &mut em);
     apply_single_side_provider_err_guards(
         &bindings,
@@ -5745,6 +6062,27 @@ async fn solve_single_bapa_distinct(
                         let eff_tier =
                             effective_provider_tier_after_cache(ctx.provider_tier, total_rounds);
                         if !provider_tier_is_exact(eff_tier) {
+                            if eff_tier == ProviderModelTier::ContractOverApprox {
+                                return Ok((
+                                    CheckOutcome::SymbolicSat {
+                                        scope: make_scope(
+                                            config,
+                                            eff_tier,
+                                            TierLevel::Tier2ExactDecidable,
+                                            schedule,
+                                            bound_cert.clone(),
+                                        ),
+                                        required_len,
+                                        reason: format!(
+                                            "ProviderModelTier::ContractOverApprox: 含无本地实现外部 Provider（implementation: None）的 BAPA 模型总事件数 ({required_len}) 超过 replay_budget.max_replay_events={}",
+                                            config.replay_budget.max_replay_events
+                                        ),
+                                        witness: Some(witness),
+                                    },
+                                    unavailable_core("query was not proved unsat"),
+                                    None,
+                                ));
+                            }
                             return Ok((
                                 CheckOutcome::Unknown {
                                     reason: format!(
@@ -5787,6 +6125,21 @@ async fn solve_single_bapa_distinct(
                         );
                         match replay.result {
                             Ok(witness) => {
+                                if ctx.provider_tier == ProviderModelTier::ContractOverApprox {
+                                    return Ok((
+                                        external_provider_symbolic_sat(
+                                            config,
+                                            ctx.provider_tier,
+                                            TierLevel::Tier2ExactDecidable,
+                                            schedule,
+                                            bound_cert.clone(),
+                                            events.len() as u128,
+                                            "本地原生重放缺少外部 ProviderResolver（resolver = None），缺失实现触发的 fail-closed Deny/报错不可标为 VerifiedReplay",
+                                        ),
+                                        unavailable_core("query was not proved unsat"),
+                                        None,
+                                    ));
+                                }
                                 return Ok((
                                     CheckOutcome::Counterexample { witness },
                                     unavailable_core("query was not proved unsat"),
@@ -5794,7 +6147,26 @@ async fn solve_single_bapa_distinct(
                                         extracted: map,
                                         concrete_env: replay.last_cedar_env,
                                         has_provider_observations: !replay.prov_obs.is_empty(),
+                                        replayed_events: events,
                                     }),
+                                ));
+                            }
+                            Err(Error::ReplayMismatch { detail, .. })
+                                if ctx.provider_tier == ProviderModelTier::ContractOverApprox
+                                    && !is_clock_discipline_mismatch(&detail) =>
+                            {
+                                return Ok((
+                                    external_provider_symbolic_sat(
+                                        config,
+                                        ctx.provider_tier,
+                                        TierLevel::Tier2ExactDecidable,
+                                        schedule,
+                                        bound_cert.clone(),
+                                        events.len() as u128,
+                                        &detail,
+                                    ),
+                                    unavailable_core("query was not proved unsat"),
+                                    None,
                                 ));
                             }
                             Err(Error::ReplayMismatch { detail, .. })
@@ -5869,12 +6241,13 @@ async fn run_single_bapa_stage(
         config,
         &mut em,
     );
-    let bindings = emit_provider_constraints(
+    let mut bindings = emit_provider_constraints(
         &[(ctx.bundle, &bridge, ctx.index)],
         pointwise_cache,
         config,
         &mut em,
     );
+    enrich_decimal_pointwise_bindings(&mut bindings, &[&bridge], pointwise_cache, &mut em);
     emit_provider_error_blocks(&bindings, error_blocks, &mut em);
     apply_single_side_provider_err_guards(
         &bindings,
@@ -6259,6 +6632,30 @@ async fn solve_single_clock_monitor(
                             )));
                         }
                         if !provider_tier_is_exact(ctx.provider_tier) {
+                            if ctx.provider_tier == ProviderModelTier::ContractOverApprox {
+                                return Ok(Some((
+                                    CheckOutcome::SymbolicSat {
+                                        scope: make_scope(
+                                            config,
+                                            ctx.provider_tier,
+                                            TierLevel::Tier2ExactDecidable,
+                                            schedule,
+                                            bound_cert.clone(),
+                                        ),
+                                        required_len: req_len,
+                                        reason: format!(
+                                            "ProviderModelTier::ContractOverApprox: 含无本地实现外部 Provider（implementation: None）的时钟监视器候选路径超过重放预算: {summary}"
+                                        ),
+                                        witness: Some(make_over_budget_witness(
+                                            req_len,
+                                            config.replay_budget.max_replay_events,
+                                            schedule,
+                                            &cedar,
+                                        )),
+                                    },
+                                    None,
+                                )));
+                            }
                             return Ok(Some((
                                 CheckOutcome::Unknown {
                                     reason: format!(
@@ -6315,13 +6712,45 @@ async fn solve_single_clock_monitor(
                         session.close().await;
                         match replay.result {
                             Ok(witness) => {
+                                if ctx.provider_tier == ProviderModelTier::ContractOverApprox {
+                                    return Ok(Some((
+                                        external_provider_symbolic_sat(
+                                            config,
+                                            ctx.provider_tier,
+                                            TierLevel::Tier2ExactDecidable,
+                                            schedule,
+                                            bound_cert.clone(),
+                                            events.len() as u128,
+                                            "本地原生重放缺少外部 ProviderResolver（resolver = None），缺失实现触发的 fail-closed Deny/报错不可标为 VerifiedReplay",
+                                        ),
+                                        None,
+                                    )));
+                                }
                                 return Ok(Some((
                                     CheckOutcome::Counterexample { witness },
                                     Some(SatModelCapture {
                                         extracted: map,
                                         concrete_env: replay.last_cedar_env,
                                         has_provider_observations: !replay.prov_obs.is_empty(),
+                                        replayed_events: events,
                                     }),
+                                )));
+                            }
+                            Err(Error::ReplayMismatch { detail, .. })
+                                if ctx.provider_tier == ProviderModelTier::ContractOverApprox
+                                    && !is_clock_discipline_mismatch(&detail) =>
+                            {
+                                return Ok(Some((
+                                    external_provider_symbolic_sat(
+                                        config,
+                                        ctx.provider_tier,
+                                        TierLevel::Tier2ExactDecidable,
+                                        schedule,
+                                        bound_cert.clone(),
+                                        events.len() as u128,
+                                        &detail,
+                                    ),
+                                    None,
                                 )));
                             }
                             Err(Error::ReplayMismatch { detail, .. })
@@ -6383,6 +6812,16 @@ async fn solve_single_tier3_or_pure(
         Some(k) => prepare_single_platform_contract_blocks(ctx, k, config).await?,
         None => None,
     };
+    if let Some(reason) = prepared_contract
+        .as_ref()
+        .and_then(|p| p.unsupported_reason.clone())
+    {
+        return Ok((
+            CheckOutcome::Unknown { reason },
+            unavailable_core("query was not proved unsat"),
+            None,
+        ));
+    }
     let contract_compiled_base = match &prepared_contract {
         Some(p) => Some(CompiledBaseScript::compile(&p.combined_prefix)?),
         None => None,
@@ -6392,6 +6831,8 @@ async fn solve_single_tier3_or_pure(
         .as_ref()
         .map(|p| &p.all_literals)
         .unwrap_or(ctx.literal_entities);
+    const MAX_PLATFORM_CONTRACT_RETRIES: usize = 4;
+    let mut contract_blocks: Vec<Vec<(usize, bool, Option<usize>)>> = Vec::new();
 
     loop {
         let mut frame = proxy.begin_frame();
@@ -6427,16 +6868,37 @@ async fn solve_single_tier3_or_pure(
                 config,
                 &mut em,
             );
+            for pat in &contract_blocks {
+                let mut lits = Vec::with_capacity(pat.len() * 2);
+                for &(slot_idx, was_active, sig_opt) in pat {
+                    if let Some(sv) = meta.slots.get(slot_idx) {
+                        if was_active {
+                            lits.push(sv.active_var.clone());
+                            if let Some(sid) = sig_opt {
+                                lits.push(sv.event_slot.matches_sig(sid));
+                            }
+                        } else {
+                            lits.push(format!("(not {})", sv.active_var));
+                        }
+                    }
+                }
+                if !lits.is_empty() {
+                    let refs: Vec<&str> = lits.iter().map(String::as_str).collect();
+                    let conj = smt_and_many(&refs);
+                    em.assert(format!("(not {conj})"));
+                }
+            }
         }
         let cache_opt = (ctx.provider_tier == ProviderModelTier::UninterpretedCongruence
             && pw_cache.rounds_used() > 0)
             .then_some(&pw_cache);
-        let bindings = emit_provider_constraints(
+        let mut bindings = emit_provider_constraints(
             &[(ctx.bundle, &bridge, ctx.index)],
             cache_opt,
             config,
             &mut em,
         );
+        enrich_decimal_pointwise_bindings(&mut bindings, &[&bridge], cache_opt, &mut em);
         emit_provider_error_blocks(&bindings, &error_blocks, &mut em);
         apply_single_side_provider_err_guards(
             &bindings,
@@ -6465,6 +6927,15 @@ async fn solve_single_tier3_or_pure(
 
         match proxy.execute_compiled_frame(base_to_use, &frame).await? {
             ProxyCheckResult::Unsat { core_status, .. } => {
+                if !contract_blocks.is_empty() {
+                    return Ok((
+                        CheckOutcome::Unknown {
+                            reason: "platform_contract: candidate response step relies on an unencoded/temporal or denied prior request decision".into(),
+                        },
+                        unavailable_core("query was not proved unsat"),
+                        None,
+                    ));
+                }
                 let eff_tier = effective_provider_tier_after_cache(
                     ctx.provider_tier,
                     pw_cache.rounds_used().saturating_add(error_blocks.len()),
@@ -6595,10 +7066,52 @@ async fn solve_single_tier3_or_pure(
                                 config,
                             )
                         {
+                            let last_idx = meta.slots.len().saturating_sub(1);
+                            let pat: Vec<(usize, bool, Option<usize>)> = meta
+                                .slots
+                                .iter()
+                                .enumerate()
+                                .take(last_idx)
+                                .map(|(j, sv)| {
+                                    let active =
+                                        map.get(&sv.active_var).is_some_and(|s| s.trim() == "true");
+                                    let sig_opt = active.then(|| match sv.event_slot.fixed_sig {
+                                        Some(id) => id,
+                                        None => map
+                                            .get(&sv.event_slot.sig_var)
+                                            .and_then(|s| decode_smt_int(s))
+                                            .map(|v| v.max(0) as usize)
+                                            .unwrap_or(0),
+                                    });
+                                    (j, active, sig_opt)
+                                })
+                                .collect();
+                            if contract_blocks.len() < MAX_PLATFORM_CONTRACT_RETRIES
+                                && !pat.is_empty()
+                                && !contract_blocks.contains(&pat)
+                            {
+                                contract_blocks.push(pat);
+                                continue;
+                            }
                             return Ok((
                                 CheckOutcome::Unknown {
                                     reason: "platform_contract: candidate response step relies on an unencoded/temporal or denied prior request decision".into(),
                                 },
+                                unavailable_core("query was not proved unsat"),
+                                None,
+                            ));
+                        }
+                        if ctx.provider_tier == ProviderModelTier::ContractOverApprox {
+                            return Ok((
+                                external_provider_symbolic_sat(
+                                    config,
+                                    ctx.provider_tier,
+                                    tier_used,
+                                    schedule,
+                                    bound_cert.clone(),
+                                    events.len() as u128,
+                                    "本地原生重放缺少外部 ProviderResolver（resolver = None），缺失实现触发的 fail-closed Deny/报错不可标为 VerifiedReplay",
+                                ),
                                 unavailable_core("query was not proved unsat"),
                                 None,
                             ));
@@ -6610,7 +7123,26 @@ async fn solve_single_tier3_or_pure(
                                 extracted: map,
                                 concrete_env: replay.last_cedar_env,
                                 has_provider_observations: !replay.prov_obs.is_empty(),
+                                replayed_events: events,
                             }),
+                        ));
+                    }
+                    Err(Error::ReplayMismatch { detail, .. })
+                        if ctx.provider_tier == ProviderModelTier::ContractOverApprox
+                            && !is_clock_discipline_mismatch(&detail) =>
+                    {
+                        return Ok((
+                            external_provider_symbolic_sat(
+                                config,
+                                ctx.provider_tier,
+                                tier_used,
+                                schedule,
+                                bound_cert.clone(),
+                                events.len() as u128,
+                                &detail,
+                            ),
+                            unavailable_core("query was not proved unsat"),
+                            None,
                         ));
                     }
                     Err(Error::ReplayMismatch { detail, .. })
@@ -6755,6 +7287,9 @@ async fn check_provider_error_reachable(
         build_cedar_anchor_plan(bundle, env_bundle, &pin_ctx_paths, &BTreeSet::new(), false);
     let asserts = env_bundle.build_query_asserts(anchor_plan.asserts.clone());
     let captured = capture_cedar_block(asserts, env_bundle.symenv()).await?;
+    if let Some(reason) = captured.short_circuited_unsupported {
+        return Ok(Some(CheckOutcome::Unknown { reason }));
+    }
     if captured.short_circuited_unsat {
         return Ok(None);
     }
@@ -6843,12 +7378,42 @@ async fn check_provider_error_reachable(
             let replay =
                 replay_single_side_capturing(bundle, env_bundle, &err_query, true, &events, config);
             match replay.result {
-                Ok(witness) => Some(CheckOutcome::Counterexample { witness }),
-                Err(Error::ReplayMismatch { detail, .. }) => Some(CheckOutcome::Unknown {
-                    reason: format!(
-                        "ProviderModelTier::UninterpretedCongruence 保守回退：静态 Rhai 错误候选未在原生重放复现: {detail}"
-                    ),
-                }),
+                Ok(witness) => {
+                    if bundle_has_external_provider(bundle) {
+                        Some(external_provider_symbolic_sat(
+                            config,
+                            ProviderModelTier::ContractOverApprox,
+                            TierLevel::Tier0ZeroHistory,
+                            DeploymentSchedule::ColdStart,
+                            Some(BoundCertificate::ZeroHistory),
+                            events.len() as u128,
+                            "本地原生重放缺少外部 ProviderResolver（resolver = None），缺失实现触发的报错不可标为 VerifiedReplay",
+                        ))
+                    } else {
+                        Some(CheckOutcome::Counterexample { witness })
+                    }
+                }
+                Err(Error::ReplayMismatch { detail, .. }) => {
+                    if bundle_has_external_provider(bundle)
+                        && !is_clock_discipline_mismatch(&detail)
+                    {
+                        Some(external_provider_symbolic_sat(
+                            config,
+                            ProviderModelTier::ContractOverApprox,
+                            TierLevel::Tier0ZeroHistory,
+                            DeploymentSchedule::ColdStart,
+                            Some(BoundCertificate::ZeroHistory),
+                            events.len() as u128,
+                            &detail,
+                        ))
+                    } else {
+                        Some(CheckOutcome::Unknown {
+                            reason: format!(
+                                "ProviderModelTier::UninterpretedCongruence 保守回退：静态 Rhai 错误候选未在原生重放复现: {detail}"
+                            ),
+                        })
+                    }
+                }
                 Err(err) => {
                     proxy.clean_up().await;
                     return Err(err);
@@ -6948,7 +7513,14 @@ pub async fn compare_bundles(
                 ComparisonKind::Disjoint => CheckOutcome::Proved {
                     scope: make_scope(
                         config,
-                        env_provider_tier(lhs, le, config),
+                        combine_provider_tiers(
+                            env_provider_tier(lhs, le, config),
+                            if bundle_has_external_provider(rhs) {
+                                ProviderModelTier::ContractOverApprox
+                            } else {
+                                ProviderModelTier::None
+                            },
+                        ),
                         TierLevel::Tier0ZeroHistory,
                         schedule,
                         Some(BoundCertificate::ZeroHistory),
@@ -6972,23 +7544,78 @@ pub async fn compare_bundles(
                             expected_leaves: BTreeMap::new(),
                         };
                         let pols = scan_bundle_leaf_polarities(lhs, false);
-                        let (out, _) =
-                            solve_env_custom_query_internal(lhs, le, &q, &[], &pols, false, config)
-                                .await?;
-                        stamp_outcome_schedule(out, schedule)
+                        let (out, _, events_opt) = solve_env_custom_query_with_events(
+                            lhs,
+                            le,
+                            &q,
+                            &[],
+                            &pols,
+                            false,
+                            config,
+                        )
+                        .await?;
+                        let pt = combine_provider_tiers(
+                            env_provider_tier(lhs, le, config),
+                            if bundle_has_external_provider(rhs) {
+                                ProviderModelTier::ContractOverApprox
+                            } else {
+                                ProviderModelTier::None
+                            },
+                        );
+                        finalize_one_sided_outcome(
+                            out,
+                            events_opt.as_deref(),
+                            lhs,
+                            rhs,
+                            kind,
+                            schedule,
+                            pt,
+                            config,
+                        )?
                     }
                 }
             },
             (None, Some(re)) => match kind {
-                ComparisonKind::Implies | ComparisonKind::Disjoint => CheckOutcome::Proved {
+                ComparisonKind::Implies => CheckOutcome::Proved {
                     scope: make_scope(
                         config,
-                        env_provider_tier(rhs, re, config),
+                        combine_provider_tiers(
+                            if bundle_has_external_provider(lhs) {
+                                ProviderModelTier::ContractOverApprox
+                            } else {
+                                ProviderModelTier::None
+                            },
+                            env_provider_tier(rhs, re, config),
+                        ),
                         TierLevel::Tier0ZeroHistory,
                         schedule,
                         Some(BoundCertificate::ZeroHistory),
                     ),
                 },
+                ComparisonKind::Disjoint => {
+                    if let DeploymentSchedule::LiveUpdate { switch_at } = schedule
+                        && switch_at >= 1
+                    {
+                        check_preswitch_rhs_allow(lhs, rhs, re, switch_at, config).await?
+                    } else {
+                        CheckOutcome::Proved {
+                            scope: make_scope(
+                                config,
+                                combine_provider_tiers(
+                                    if bundle_has_external_provider(lhs) {
+                                        ProviderModelTier::ContractOverApprox
+                                    } else {
+                                        ProviderModelTier::None
+                                    },
+                                    env_provider_tier(rhs, re, config),
+                                ),
+                                TierLevel::Tier0ZeroHistory,
+                                schedule,
+                                Some(BoundCertificate::ZeroHistory),
+                            ),
+                        }
+                    }
+                }
                 ComparisonKind::Equivalent => {
                     if let DeploymentSchedule::LiveUpdate { switch_at } = schedule
                         && switch_at > 0
@@ -7007,10 +7634,34 @@ pub async fn compare_bundles(
                             expected_leaves: BTreeMap::new(),
                         };
                         let pols = scan_bundle_leaf_polarities(rhs, false);
-                        let (out, _) =
-                            solve_env_custom_query_internal(rhs, re, &q, &[], &pols, false, config)
-                                .await?;
-                        stamp_outcome_schedule(out, schedule)
+                        let (out, _, events_opt) = solve_env_custom_query_with_events(
+                            rhs,
+                            re,
+                            &q,
+                            &[],
+                            &pols,
+                            false,
+                            config,
+                        )
+                        .await?;
+                        let pt = combine_provider_tiers(
+                            if bundle_has_external_provider(lhs) {
+                                ProviderModelTier::ContractOverApprox
+                            } else {
+                                ProviderModelTier::None
+                            },
+                            env_provider_tier(rhs, re, config),
+                        );
+                        finalize_one_sided_outcome(
+                            out,
+                            events_opt.as_deref(),
+                            lhs,
+                            rhs,
+                            kind,
+                            schedule,
+                            pt,
+                            config,
+                        )?
                     }
                 }
             },
@@ -7043,7 +7694,296 @@ struct DualSideCtx<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn finalize_one_sided_outcome(
+    out: CheckOutcome,
+    events_opt: Option<&[dogwood_language::Event]>,
+    lhs: &CompiledDogwoodBundle,
+    rhs: &CompiledDogwoodBundle,
+    kind: ComparisonKind,
+    schedule: DeploymentSchedule,
+    provider_tier: ProviderModelTier,
+    config: &AnalysisConfig,
+) -> Result<CheckOutcome> {
+    if matches!(schedule, DeploymentSchedule::LiveUpdate { .. })
+        && matches!(out, CheckOutcome::Counterexample { .. })
+        && let Some(events) = events_opt
+        && !events.is_empty()
+    {
+        return match replay_dual_side_with_scope(
+            lhs,
+            rhs,
+            kind,
+            schedule,
+            provider_tier,
+            TierLevel::Tier0ZeroHistory,
+            None,
+            events,
+            config,
+        ) {
+            Ok(dual_out) => Ok(dual_out),
+            Err(Error::ReplayMismatch { detail, .. })
+                if detail.contains("末端事件未产出授权裁决") =>
+            {
+                Ok(CheckOutcome::Unknown {
+                    reason: format!(
+                        "保守降级为 Unknown: 单侧 RequestEnv 的 LiveUpdate 双流重放未在缺失侧产出授权裁决: {detail}"
+                    ),
+                })
+            }
+            Err(err) => Err(err),
+        };
+    }
+    let stamped = stamp_outcome_schedule(out, schedule);
+    Ok(match stamped {
+        CheckOutcome::Proved { mut scope } => {
+            scope.provider_tier = combine_provider_tiers(scope.provider_tier, provider_tier);
+            CheckOutcome::Proved { scope }
+        }
+        CheckOutcome::SymbolicSat {
+            mut scope,
+            required_len,
+            reason,
+            witness,
+        } => {
+            scope.provider_tier = combine_provider_tiers(scope.provider_tier, provider_tier);
+            CheckOutcome::SymbolicSat {
+                scope,
+                required_len,
+                reason,
+                witness,
+            }
+        }
+        other => other,
+    })
+}
+
+/// Checks pre-switch `Disjoint` satisfiability on step indices `0 <= m < switch_at`
+/// (`history_k <= switch_at - 1`), where both the live-updated stream and the baseline stream
+/// execute `rhs` (so `Allow_live(m) && Allow_old(m)` simplifies to `Allow_rhs(m)`).
+async fn check_preswitch_rhs_allow(
+    lhs: &CompiledDogwoodBundle,
+    rhs: &CompiledDogwoodBundle,
+    rhs_env: &CompiledEnvBundle,
+    switch_at: usize,
+    config: &AnalysisConfig,
+) -> Result<CheckOutcome> {
+    let schedule = DeploymentSchedule::LiveUpdate { switch_at };
+    let rhs_provider_tier = env_provider_tier(rhs, rhs_env, config);
+    let combined_pt = combine_provider_tiers(
+        if bundle_has_external_provider(lhs) {
+            ProviderModelTier::ContractOverApprox
+        } else {
+            ProviderModelTier::None
+        },
+        rhs_provider_tier,
+    );
+    let pre_max_k = switch_at.saturating_sub(1);
+    let universe = build_universe_for_config(&[rhs], rhs_env.env(), config);
+    if !universe.has_decision_sig() {
+        return Ok(CheckOutcome::Proved {
+            scope: make_scope(
+                config,
+                combined_pt,
+                TierLevel::Tier0ZeroHistory,
+                schedule,
+                Some(BoundCertificate::ZeroHistory),
+            ),
+        });
+    }
+    let pin_ctx_paths = collect_pin_context_paths(&universe);
+    let anchor_plan =
+        build_cedar_anchor_plan(rhs, rhs_env, &pin_ctx_paths, &BTreeSet::new(), false);
+    let dec_term = rhs_env.decision_term(config.decision_mode).clone();
+    let mut all_extra = vec![dec_term.clone()];
+    all_extra.extend(anchor_plan.asserts.clone());
+    let asserts = rhs_env.build_query_asserts(all_extra);
+    let captured = capture_cedar_block(asserts, rhs_env.symenv()).await?;
+    if let Some(reason) = captured.short_circuited_unsupported {
+        return Ok(CheckOutcome::Unknown { reason });
+    }
+    if captured.short_circuited_unsat {
+        return Ok(CheckOutcome::Proved {
+            scope: make_scope(
+                config,
+                combined_pt,
+                TierLevel::Tier0ZeroHistory,
+                schedule,
+                Some(BoundCertificate::ZeroHistory),
+            ),
+        });
+    }
+    let mut builtins = BTreeSet::new();
+    let clean_items = rename_cedar_block(&captured.items, "", &mut builtins);
+    let cedar_index = index_cedar_items_with_schema(&clean_items, rhs.augmented_schema().as_ref());
+    let literal_entities = collect_literal_entities_from_items(&clean_items, &cedar_index);
+    let cedar_prefix = render_items(&clean_items);
+    let compiled_base = CompiledBaseScript::compile(&cedar_prefix)?;
+
+    let q = CustomEnvQuery {
+        target_terms: vec![dec_term],
+        mode: EnvQueryMode::ExactOrBounded,
+        expected_decision: Some(DecisionKind::Allow),
+        expect_error: false,
+        expected_leaves: BTreeMap::new(),
+    };
+    let sctx = SingleSideCtx {
+        bundle: rhs,
+        env_bundle: rhs_env,
+        universe: &universe,
+        plan: &anchor_plan,
+        index: &cedar_index,
+        literal_entities: &literal_entities,
+        base_builtins: &builtins,
+        cedar_prefix: &cedar_prefix,
+        compiled_base: &compiled_base,
+        query: &q,
+        replay_query: &q,
+        assumptions: &[],
+        extra_target_asserts: &[],
+        extra_value_queries: &[],
+        allow_pre_cedar_fail_closed: false,
+        provider_tier: rhs_provider_tier,
+    };
+    let search_k = pre_max_k.min(config.max_history_k);
+    let pre_complete = config.max_history_k >= pre_max_k;
+    let (tier_used, bound_cert) = if !pre_complete {
+        (
+            TierLevel::Tier3BoundedK(search_k),
+            Some(BoundCertificate::BoundedFallback {
+                max_history_k: search_k,
+            }),
+        )
+    } else if pre_max_k == 0 {
+        (
+            TierLevel::Tier0ZeroHistory,
+            Some(BoundCertificate::ZeroHistory),
+        )
+    } else {
+        (
+            TierLevel::Tier2ExactDecidable,
+            Some(BoundCertificate::SmallTraceMem0 {
+                expanded_occurrences_m: 0,
+                switch_offset_s: pre_max_k,
+                complete_k: pre_max_k,
+            }),
+        )
+    };
+    let history_k_opt = if search_k == 0 && rhs.executable_leaves().is_empty() {
+        None
+    } else {
+        Some(search_k)
+    };
+    let proc_cfg = Cvc5ProcessConfig::from_analysis_config(config)?;
+    let mut proxy = JoinedProxySolver::new(proc_cfg);
+    let (raw_out, _, capture) = solve_single_tier3_or_pure(
+        &mut proxy,
+        &sctx,
+        history_k_opt,
+        tier_used,
+        bound_cert.clone(),
+        pre_complete,
+        config,
+    )
+    .await?;
+    proxy.clean_up().await;
+
+    match raw_out {
+        CheckOutcome::Counterexample { witness } => {
+            if let Some(cap) = capture
+                && !cap.replayed_events.is_empty()
+            {
+                replay_dual_side_with_scope(
+                    lhs,
+                    rhs,
+                    ComparisonKind::Disjoint,
+                    schedule,
+                    combined_pt,
+                    tier_used,
+                    bound_cert,
+                    &cap.replayed_events,
+                    config,
+                )
+            } else {
+                Ok(CheckOutcome::Counterexample { witness })
+            }
+        }
+        CheckOutcome::Proved { mut scope } => {
+            if !pre_complete {
+                return Ok(CheckOutcome::Unknown {
+                    reason: format!(
+                        "LiveUpdate(switch_at={switch_at}) 切换前 Disjoint 检验要求 max_history_k >= {pre_max_k}（当前 {}），保守降级为 Unknown",
+                        config.max_history_k
+                    ),
+                });
+            }
+            scope.provider_tier = combine_provider_tiers(scope.provider_tier, combined_pt);
+            Ok(CheckOutcome::Proved {
+                scope: scope.with_schedule(schedule),
+            })
+        }
+        CheckOutcome::SymbolicSat {
+            mut scope,
+            required_len,
+            reason,
+            witness,
+        } => {
+            scope.provider_tier = combine_provider_tiers(scope.provider_tier, combined_pt);
+            Ok(CheckOutcome::SymbolicSat {
+                scope: scope.with_schedule(schedule),
+                required_len,
+                reason,
+                witness,
+            })
+        }
+        other @ CheckOutcome::Unknown { .. } => Ok(other),
+    }
+}
+
+fn combine_live_disjoint_outcomes(
+    pre_outcome: CheckOutcome,
+    post_outcome: CheckOutcome,
+) -> CheckOutcome {
+    match (pre_outcome, post_outcome) {
+        (c @ CheckOutcome::Counterexample { .. }, _)
+        | (_, c @ CheckOutcome::Counterexample { .. }) => c,
+        (CheckOutcome::Proved { scope: pre_scope }, CheckOutcome::Proved { scope: post_scope }) => {
+            CheckOutcome::Proved {
+                scope: merge_env_proved_scope(Some(pre_scope), post_scope),
+            }
+        }
+        (s @ CheckOutcome::SymbolicSat { .. }, _) | (_, s @ CheckOutcome::SymbolicSat { .. }) => s,
+        (u @ CheckOutcome::Unknown { .. }, _) | (_, u @ CheckOutcome::Unknown { .. }) => u,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn compare_shared_env(
+    lhs: &CompiledDogwoodBundle,
+    lhs_env: &CompiledEnvBundle,
+    rhs: &CompiledDogwoodBundle,
+    rhs_env: &CompiledEnvBundle,
+    kind: ComparisonKind,
+    schedule: DeploymentSchedule,
+    config: &AnalysisConfig,
+) -> Result<CheckOutcome> {
+    if kind == ComparisonKind::Disjoint
+        && let DeploymentSchedule::LiveUpdate { switch_at } = schedule
+        && switch_at >= 1
+    {
+        let pre_outcome = check_preswitch_rhs_allow(lhs, rhs, rhs_env, switch_at, config).await?;
+        if matches!(pre_outcome, CheckOutcome::Counterexample { .. }) {
+            return Ok(pre_outcome);
+        }
+        let post_outcome =
+            compare_shared_env_post_switch(lhs, lhs_env, rhs, rhs_env, kind, schedule, config)
+                .await?;
+        return Ok(combine_live_disjoint_outcomes(pre_outcome, post_outcome));
+    }
+    compare_shared_env_post_switch(lhs, lhs_env, rhs, rhs_env, kind, schedule, config).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn compare_shared_env_post_switch(
     lhs: &CompiledDogwoodBundle,
     lhs_env: &CompiledEnvBundle,
     rhs: &CompiledDogwoodBundle,
@@ -7106,6 +8046,12 @@ async fn compare_shared_env(
     )
     .await?;
 
+    if let Some(reason) = lhs_cap
+        .short_circuited_unsupported
+        .or(rhs_cap.short_circuited_unsupported)
+    {
+        return Ok(CheckOutcome::Unknown { reason });
+    }
     if lhs_cap.short_circuited_unsat || rhs_cap.short_circuited_unsat {
         return Ok(CheckOutcome::Proved {
             scope: make_scope(
@@ -7159,19 +8105,65 @@ async fn compare_shared_env(
     let proc_cfg = Cvc5ProcessConfig::from_analysis_config(config)?;
     let mut proxy = JoinedProxySolver::new(proc_cfg.clone());
 
+    let live_switch_ge_1 = match schedule {
+        DeploymentSchedule::LiveUpdate { switch_at } if switch_at >= 1 => Some(switch_at),
+        _ => None,
+    };
+    let is_zero_switch_schedule = live_switch_ge_1.is_none();
+
     let outcome = match cert.tier {
         TierLevel::Tier0ZeroHistory => {
-            solve_dual_tier3_or_pure(
-                &mut proxy,
-                &dctx,
-                None,
-                TierLevel::Tier0ZeroHistory,
-                cert.bound_certificate.clone(),
-                schedule,
-                provider_tier,
-                config,
-            )
-            .await?
+            if let Some(switch_at) = live_switch_ge_1 {
+                if let ProxyCheckResult::Unsat { .. } =
+                    run_dual_tier1(&mut proxy, &dctx, schedule, config).await?
+                {
+                    proxy.clean_up().await;
+                    let proved = CheckOutcome::Proved {
+                        scope: make_scope(
+                            config,
+                            provider_tier,
+                            TierLevel::Tier1AbstractOver,
+                            schedule,
+                            None,
+                        ),
+                    };
+                    return Ok(guard_dual_proved_provider_outcome(
+                        proved, lhs, lhs_env, rhs, rhs_env, kind, config,
+                    ));
+                }
+                let k = config.max_history_k;
+                if k < switch_at {
+                    CheckOutcome::Unknown {
+                        reason: format!(
+                            "LiveUpdate(switch_at={switch_at}) 要求 max_history_k >= {switch_at}（当前 {k}），无法构造到达切换点的事件迹，保守降级为 Unknown"
+                        ),
+                    }
+                } else {
+                    solve_dual_tier3_or_pure(
+                        &mut proxy,
+                        &dctx,
+                        Some(k),
+                        TierLevel::Tier3BoundedK(k),
+                        Some(BoundCertificate::BoundedFallback { max_history_k: k }),
+                        schedule,
+                        provider_tier,
+                        config,
+                    )
+                    .await?
+                }
+            } else {
+                solve_dual_tier3_or_pure(
+                    &mut proxy,
+                    &dctx,
+                    None,
+                    TierLevel::Tier0ZeroHistory,
+                    cert.bound_certificate.clone(),
+                    schedule,
+                    provider_tier,
+                    config,
+                )
+                .await?
+            }
         }
         TierLevel::Tier1AbstractOver => {
             proxy.clean_up().await;
@@ -7198,7 +8190,7 @@ async fn compare_shared_env(
                 ));
             }
             match cert.fragment {
-                Some(DecidableFragment::FlatMultiplicity) => {
+                Some(DecidableFragment::FlatMultiplicity) if is_zero_switch_schedule => {
                     let stages = cert
                         .slot_schedule
                         .as_ref()
@@ -7215,11 +8207,51 @@ async fn compare_shared_env(
                     )
                     .await?
                 }
+                Some(DecidableFragment::BapaDistinct { .. })
+                    if is_zero_switch_schedule && !dual_request_schemas_differ(&dctx) =>
+                {
+                    let mut combined_leaves = Vec::with_capacity(
+                        lhs.executable_leaves().len() + rhs.executable_leaves().len(),
+                    );
+                    combined_leaves.extend(lhs.executable_leaves().iter().cloned());
+                    combined_leaves.extend(rhs.executable_leaves().iter().cloned());
+                    if let Some(plan) = analyze_bapa_distinct_leaves_with_mirror(
+                        &combined_leaves,
+                        &universe,
+                        config.clock,
+                        config.mirror,
+                    ) {
+                        solve_dual_bapa_distinct(
+                            &mut proxy,
+                            &dctx,
+                            &plan,
+                            cert.bound_certificate.clone(),
+                            schedule,
+                            provider_tier,
+                            config,
+                        )
+                        .await?
+                    } else {
+                        let k = config.max_history_k;
+                        solve_dual_tier3_or_pure(
+                            &mut proxy,
+                            &dctx,
+                            Some(k),
+                            TierLevel::Tier3BoundedK(k),
+                            Some(BoundCertificate::BoundedFallback { max_history_k: k }),
+                            schedule,
+                            provider_tier,
+                            config,
+                        )
+                        .await?
+                    }
+                }
                 Some(DecidableFragment::SmallTraceMem0 { complete_k, .. }) => {
+                    let eff_k = complete_k.max(live_switch_ge_1.unwrap_or(0));
                     solve_dual_tier3_or_pure(
                         &mut proxy,
                         &dctx,
-                        Some(complete_k),
+                        Some(eff_k),
                         TierLevel::Tier2ExactDecidable,
                         cert.bound_certificate.clone(),
                         schedule,
@@ -7229,11 +8261,7 @@ async fn compare_shared_env(
                     .await?
                 }
                 Some(DecidableFragment::PropositionalClockMonitor { .. })
-                    if matches!(
-                        schedule,
-                        DeploymentSchedule::ColdStart
-                            | DeploymentSchedule::LiveUpdate { switch_at: 0 }
-                    ) =>
+                    if is_zero_switch_schedule =>
                 {
                     if let Some(outcome) = solve_dual_clock_monitor(
                         &proc_cfg,
@@ -7262,10 +8290,11 @@ async fn compare_shared_env(
                     }
                 }
                 Some(DecidableFragment::HorizonDensityBounded { complete_k }) => {
+                    let eff_k = complete_k.max(live_switch_ge_1.unwrap_or(0));
                     solve_dual_tier3_or_pure(
                         &mut proxy,
                         &dctx,
-                        Some(complete_k),
+                        Some(eff_k),
                         TierLevel::Tier2ExactDecidable,
                         cert.bound_certificate.clone(),
                         schedule,
@@ -7661,13 +8690,6 @@ async fn solve_dual_clock_monitor(
     }
 
     let mut seen_queries: BTreeSet<String> = base_em.value_queries.iter().cloned().collect();
-    if schemas_differ {
-        for dec_sym in [ctx.lhs_dec_smt, ctx.rhs_dec_smt] {
-            if seen_queries.insert(dec_sym.to_string()) {
-                base_em.query_value(dec_sym.to_string());
-            }
-        }
-    }
     let mut leaf_bindings: Vec<(String, usize)> = Vec::new();
     for (side_idx, bridge) in [&lhs_bridge, &rhs_bridge].into_iter().enumerate() {
         if let Some(node_map) = compiled.leaf_node_map.get(side_idx) {
@@ -7778,8 +8800,7 @@ async fn solve_dual_clock_monitor(
                     return Ok(None);
                 }
 
-                let prefer_rhs = schemas_differ && should_prefer_rhs_witness(ctx, None, &map);
-                let (cedar, vs) = decode_side_cedar_state(ctx, prefer_rhs, &raw_model, &map)?;
+                let (cedar, vs) = decode_side_cedar_state(ctx, false, &raw_model, &map)?;
 
                 let pref_res = run_monitor_terminal_check(
                     zone_graph.as_ref(),
@@ -7873,6 +8894,27 @@ async fn solve_dual_clock_monitor(
                             }));
                         }
                         if !provider_tier_is_exact(provider_tier) {
+                            if provider_tier == ProviderModelTier::ContractOverApprox {
+                                return Ok(Some(CheckOutcome::SymbolicSat {
+                                    scope: make_scope(
+                                        config,
+                                        provider_tier,
+                                        TierLevel::Tier2ExactDecidable,
+                                        schedule,
+                                        bound_cert.clone(),
+                                    ),
+                                    required_len: req_len,
+                                    reason: format!(
+                                        "ProviderModelTier::ContractOverApprox: 含无本地实现外部 Provider（implementation: None）的双侧时钟监视器候选路径超过重放预算: {summary}"
+                                    ),
+                                    witness: Some(make_over_budget_witness(
+                                        req_len,
+                                        config.replay_budget.max_replay_events,
+                                        schedule,
+                                        &cedar,
+                                    )),
+                                }));
+                            }
                             return Ok(Some(CheckOutcome::Unknown {
                                 reason: format!(
                                     "ProviderModelTier::{provider_tier:?} 时钟监视器候选路径超过重放预算且未经原生 Rhai 复核，保守降级 Unknown: {summary}"
@@ -7911,12 +8953,14 @@ async fn solve_dual_clock_monitor(
                             return Ok(None);
                         };
                         session.record_replay();
-                        let res = replay_dual_side(
+                        let res = replay_dual_side_with_scope(
                             ctx.lhs,
                             ctx.rhs,
                             ctx.kind,
                             schedule,
                             provider_tier,
+                            TierLevel::Tier2ExactDecidable,
+                            bound_cert.clone(),
                             &events,
                             config,
                         );
@@ -7937,6 +8981,504 @@ async fn solve_dual_clock_monitor(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn solve_dual_bapa_distinct(
+    proxy: &mut JoinedProxySolver,
+    ctx: &DualSideCtx<'_>,
+    bapa_plan: &BapaDistinctPlan,
+    bound_cert: Option<BoundCertificate>,
+    schedule: DeploymentSchedule,
+    provider_tier: ProviderModelTier,
+    config: &AnalysisConfig,
+) -> Result<CheckOutcome> {
+    let (res, meta) = run_dual_bapa_stage(proxy, ctx, bapa_plan, None, config).await?;
+    match res {
+        ProxyCheckResult::Unsat { .. } => Ok(CheckOutcome::Proved {
+            scope: make_scope(
+                config,
+                provider_tier,
+                TierLevel::Tier2ExactDecidable,
+                schedule,
+                bound_cert,
+            ),
+        }),
+        ProxyCheckResult::Unknown { reason } => Ok(CheckOutcome::Unknown { reason }),
+        ProxyCheckResult::Sat {
+            extracted_values, ..
+        } => {
+            let mut map = values_to_map(&extracted_values);
+            let mut raw_model = proxy.last_raw_model().unwrap_or("").to_string();
+            let mut used_meta = meta;
+
+            let total_hist = map
+                .get(&used_meta.total_history_var)
+                .and_then(|s| decode_smt_int(s))
+                .map(|v| v.max(0) as u128)
+                .unwrap_or(0);
+            if total_hist > config.replay_budget.max_replay_events as u128 {
+                let cap = config.replay_budget.max_replay_events as u64;
+                let (small_res, small_meta) =
+                    run_dual_bapa_stage(proxy, ctx, bapa_plan, Some(cap), config).await?;
+                if let ProxyCheckResult::Sat {
+                    extracted_values: sv,
+                    ..
+                } = small_res
+                {
+                    map = values_to_map(&sv);
+                    raw_model = proxy.last_raw_model().unwrap_or("").to_string();
+                    used_meta = small_meta;
+                }
+            }
+
+            let (cedar, vs) = decode_side_cedar_state(ctx, false, &raw_model, &map)?;
+            match materialize_bapa_to_events(&used_meta, &map, &cedar, ctx.universe, vs, config)? {
+                MaterializedTrace::OverBudget {
+                    required_len,
+                    mut witness,
+                } => {
+                    witness.schedule = schedule;
+                    if !provider_tier_is_exact(provider_tier) {
+                        if provider_tier == ProviderModelTier::ContractOverApprox {
+                            return Ok(CheckOutcome::SymbolicSat {
+                                scope: make_scope(
+                                    config,
+                                    provider_tier,
+                                    TierLevel::Tier2ExactDecidable,
+                                    schedule,
+                                    bound_cert,
+                                ),
+                                required_len,
+                                reason: format!(
+                                    "ProviderModelTier::ContractOverApprox: 含无本地实现外部 Provider（implementation: None）的双侧 BAPA 模型总事件数 ({required_len}) 超过 replay_budget.max_replay_events={}",
+                                    config.replay_budget.max_replay_events
+                                ),
+                                witness: Some(witness),
+                            });
+                        }
+                        return Ok(CheckOutcome::Unknown {
+                            reason: format!(
+                                "ProviderModelTier::{provider_tier:?} 双侧 BAPA 模型总事件数 ({required_len}) 超过 replay_budget.max_replay_events={} 且未经原生 Rhai 复核，保守降级 Unknown",
+                                config.replay_budget.max_replay_events
+                            ),
+                        });
+                    }
+                    Ok(CheckOutcome::SymbolicSat {
+                        scope: make_scope(
+                            config,
+                            provider_tier,
+                            TierLevel::Tier2ExactDecidable,
+                            schedule,
+                            bound_cert,
+                        ),
+                        required_len,
+                        reason: format!(
+                            "双侧 BAPA count_distinct_within 精确模型总事件数超过 replay_budget.max_replay_events={}，签发 SymbolicSatOverBudget",
+                            config.replay_budget.max_replay_events
+                        ),
+                        witness: Some(witness),
+                    })
+                }
+                MaterializedTrace::Events(events) => replay_dual_side_with_scope(
+                    ctx.lhs,
+                    ctx.rhs,
+                    ctx.kind,
+                    schedule,
+                    provider_tier,
+                    TierLevel::Tier2ExactDecidable,
+                    bound_cert,
+                    &events,
+                    config,
+                ),
+            }
+        }
+    }
+}
+
+async fn run_dual_bapa_stage(
+    proxy: &mut JoinedProxySolver,
+    ctx: &DualSideCtx<'_>,
+    bapa_plan: &BapaDistinctPlan,
+    max_hist_override: Option<u64>,
+    config: &AnalysisConfig,
+) -> Result<(ProxyCheckResult, BapaEncodedMeta)> {
+    let mut frame = proxy.begin_frame();
+    let mut em = SmtEmitter::new(frame.frame_id);
+    add_root_value_queries(ctx.lhs_plan, ctx.lhs_index, ctx.literal_entities, &mut em);
+    let lhs_bridge = CedarBridge::build(ctx.lhs_plan, ctx.lhs_index, &mut em);
+    let rhs_bridge = CedarBridge::build(ctx.rhs_plan, ctx.rhs_index, &mut em);
+    emit_dual_side_cedar_bridge(
+        ctx.lhs_env,
+        ctx.lhs_plan,
+        ctx.lhs_index,
+        &lhs_bridge,
+        ctx.rhs_env,
+        ctx.rhs_plan,
+        ctx.rhs_index,
+        &rhs_bridge,
+        ctx.literal_entities,
+        &mut em,
+    );
+    if let Some(reason) =
+        dual_divergent_shared_pin_reason(ctx.lhs, ctx.rhs, ctx.universe, config.mirror)
+    {
+        em.note_unsupported(reason);
+    }
+    let meta = encode_bapa_distinct(
+        &[(ctx.lhs, &lhs_bridge), (ctx.rhs, &rhs_bridge)],
+        bapa_plan,
+        ctx.universe,
+        max_hist_override,
+        config,
+        &mut em,
+    );
+    let bindings = emit_provider_constraints(
+        &[
+            (ctx.lhs, &lhs_bridge, ctx.lhs_index),
+            (ctx.rhs, &rhs_bridge, ctx.rhs_index),
+        ],
+        None,
+        config,
+        &mut em,
+    );
+    let (lhs_evok, rhs_evok) = dual_terminal_event_ok(
+        &meta.current_slot,
+        &lhs_bridge,
+        &rhs_bridge,
+        ctx,
+        config.mirror,
+        false,
+        &mut em,
+    );
+    em.assert(dual_effective_relation_assert(
+        ctx.kind,
+        ctx.lhs_dec_smt,
+        ctx.rhs_dec_smt,
+        &bindings,
+        Some((lhs_evok.as_str(), rhs_evok.as_str())),
+    ));
+    if !em.unsupported_reasons.is_empty() {
+        return Ok((
+            ProxyCheckResult::Unknown {
+                reason: format!(
+                    "保守回退（存在暂不支持的符号类型或表达式）: {}",
+                    em.unsupported_reasons.join("; ")
+                ),
+            },
+            meta,
+        ));
+    }
+    frame.extension_script = em.lines;
+    frame.value_queries = em.value_queries;
+    let res = proxy
+        .execute_compiled_frame(ctx.compiled_base, &frame)
+        .await?;
+    Ok((res, meta))
+}
+
+fn extract_simple_int_agg_cmp(
+    cond: &dogwood_language::temporal_ast::Condition,
+) -> Option<(
+    &dogwood_language::temporal_ast::AggExpr,
+    dogwood_language::temporal_ast::CmpOp,
+    i64,
+    bool,
+)> {
+    use dogwood_language::temporal_ast::{ConditionKind, Term as TTerm, Type as TType};
+    match &cond.kind {
+        ConditionKind::Comparison { op, left, right } => match (left, right) {
+            (TTerm::Agg(agg), TTerm::Integer(k)) => Some((agg, *op, *k, true)),
+            (TTerm::Integer(k), TTerm::Agg(agg)) => Some((agg, *op, *k, false)),
+            _ => None,
+        },
+        ConditionKind::Exists { var, body } if matches!(&var.ty, TType::Named(segs) if segs.len() == 1 && segs[0] == "Long") =>
+        {
+            let vname = crate::tier::binder_slot_name(&var.slot)?;
+            let (bound_term, rest) = crate::tier::match_let_bind(vname, body)?;
+            let TTerm::Agg(agg) = bound_term else {
+                return None;
+            };
+            let [tail] = rest.as_slice() else {
+                return None;
+            };
+            match &tail.kind {
+                ConditionKind::Comparison { op, left, right } => match (left, right) {
+                    (TTerm::Var(v), TTerm::Integer(k)) if v == vname => Some((agg, *op, *k, true)),
+                    (TTerm::Integer(k), TTerm::Var(v)) if v == vname => Some((agg, *op, *k, false)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 1-slot additive equivalence induction for dual `FlatMultiplicity` queries (e.g., `Global`
+/// with pinned isolation fields vs `Partitioned`).
+///
+/// For paired single-event additive `Count`/`Sum` leaves whose outer threshold comparison is
+/// identical, verifies on one unconstrained symbolic terminal decision slot `cur` and one
+/// unconstrained symbolic historical slot `(s0, b0)` that `c_cur_lhs == c_cur_rhs` and
+/// `c_s0_lhs == c_s0_rhs` hold universally. By linearity (and identical final `clamp_i64` for
+/// `Sum`), the aggregated sums coincide on every finite trace of arbitrary length, so the
+/// leaf booleans are identically equal and a 0-slot Cedar equivalence check decides the query.
+async fn try_prove_dual_tier2_single_slot_agg_equiv(
+    proxy: &mut JoinedProxySolver,
+    ctx: &DualSideCtx<'_>,
+    bound_cert: Option<BoundCertificate>,
+    schedule: DeploymentSchedule,
+    provider_tier: ProviderModelTier,
+    config: &AnalysisConfig,
+) -> Result<Option<CheckOutcome>> {
+    if !matches!(
+        schedule,
+        DeploymentSchedule::ColdStart | DeploymentSchedule::LiveUpdate { switch_at: 0 }
+    ) {
+        return Ok(None);
+    }
+    if ctx.universe.side_partition_keys.len() < 2
+        || ctx.universe.side_unlogged_isolation.iter().any(|&u| u)
+        || dual_decision_event_conformance_differs(Some(ctx.lhs), Some(ctx.rhs), ctx.universe)
+        || dual_divergent_shared_pin_reason(ctx.lhs, ctx.rhs, ctx.universe, config.mirror).is_some()
+    {
+        return Ok(None);
+    }
+    let lhs_leaves = ctx.lhs.executable_leaves();
+    let rhs_leaves = ctx.rhs.executable_leaves();
+    if lhs_leaves.is_empty() || lhs_leaves.len() != rhs_leaves.len() {
+        return Ok(None);
+    }
+    let mut pairs = Vec::with_capacity(lhs_leaves.len());
+    for (ll, rl) in lhs_leaves.iter().zip(rhs_leaves.iter()) {
+        let Some((la, lop, lk, lleft)) = extract_simple_int_agg_cmp(&ll.condition) else {
+            return Ok(None);
+        };
+        let Some((ra, rop, rk, rleft)) = extract_simple_int_agg_cmp(&rl.condition) else {
+            return Ok(None);
+        };
+        if (lop, lk, lleft) != (rop, rk, rleft) {
+            return Ok(None);
+        }
+        pairs.push((ll.id.as_str(), rl.id.as_str(), la, ra));
+    }
+
+    // Step 1: 1-slot universal per-event contribution equality check.
+    let mut windows = BTreeSet::new();
+    for bundle in [ctx.lhs, ctx.rhs] {
+        let mut stats = crate::tier::FlatFragmentStats::default();
+        for leaf in bundle.executable_leaves() {
+            let _ = crate::tier::analyze_flat_condition(&leaf.condition, &mut stats);
+        }
+        windows.extend(stats.windows);
+    }
+    let buckets = build_age_buckets(&windows, config.clock);
+
+    let mut frame1 = proxy.begin_frame();
+    let mut em1 = SmtEmitter::new(frame1.frame_id);
+    let lb1 = CedarBridge::build(ctx.lhs_plan, ctx.lhs_index, &mut em1);
+    let rb1 = CedarBridge::build(ctx.rhs_plan, ctx.rhs_index, &mut em1);
+    emit_dual_side_cedar_bridge(
+        ctx.lhs_env,
+        ctx.lhs_plan,
+        ctx.lhs_index,
+        &lb1,
+        ctx.rhs_env,
+        ctx.rhs_plan,
+        ctx.rhs_index,
+        &rb1,
+        ctx.literal_entities,
+        &mut em1,
+    );
+    let cur_slot = declare_event_slot(
+        &mut em1,
+        ctx.universe,
+        "t2i_cur",
+        Some(&ctx.universe.current_decision_sigs),
+        true,
+        &lb1,
+        config.mirror,
+        "true",
+    );
+    let s0_slot = declare_event_slot(
+        &mut em1,
+        ctx.universe,
+        "t2i_s0",
+        None,
+        false,
+        &lb1,
+        config.mirror,
+        "true",
+    );
+    let b0 = em1.declare_const("t2i_b0", "Int");
+    em1.assert(format!("(>= {b0} 0)"));
+    em1.assert(format!("(< {b0} {})", buckets.len()));
+    let slots = vec![Tier2SlotVars {
+        mult_var: "1".to_string(),
+        bucket_var: b0,
+        event_slot: s0_slot,
+    }];
+    let cur_ok_l = side_event_ok(
+        &cur_slot,
+        0,
+        ctx.universe,
+        config.mirror,
+        Some(&lb1),
+        &mut em1,
+    );
+    let cur_ok_r = side_event_ok(
+        &cur_slot,
+        1,
+        ctx.universe,
+        config.mirror,
+        Some(&rb1),
+        &mut em1,
+    );
+    let s0_ok_l = side_event_ok(
+        &slots[0].event_slot,
+        0,
+        ctx.universe,
+        config.mirror,
+        None,
+        &mut em1,
+    );
+    let s0_ok_r = side_event_ok(
+        &slots[0].event_slot,
+        1,
+        ctx.universe,
+        config.mirror,
+        None,
+        &mut em1,
+    );
+    let same_l = same_partition_key(
+        &slots[0].event_slot,
+        &cur_slot,
+        &ctx.universe.side_partition_keys[0],
+    );
+    let same_r = same_partition_key(
+        &slots[0].event_slot,
+        &cur_slot,
+        &ctx.universe.side_partition_keys[1],
+    );
+    let vis_l = vec![em1.define_fun("t2i_vl", "Bool", &smt_and_many(&[&s0_ok_l, &same_l]))];
+    let vis_r = vec![em1.define_fun("t2i_vr", "Bool", &smt_and_many(&[&s0_ok_r, &same_r]))];
+    let mut mul_cache = BTreeMap::new();
+    let mut diffs = Vec::new();
+    for &(_, _, la, ra) in &pairs {
+        let lhs_c = {
+            let mut cx = Tier2SideCx {
+                em: &mut em1,
+                universe: ctx.universe,
+                bridge: &lb1,
+                buckets: &buckets,
+                current_slot: &cur_slot,
+                current_vis: &cur_ok_l,
+                slots: &slots,
+                slot_vis: &vis_l,
+                mul_cache: &mut mul_cache,
+                agg_cache: BTreeMap::new(),
+            };
+            cx.single_event_agg_contrib(la)
+        };
+        let rhs_c = {
+            let mut cx = Tier2SideCx {
+                em: &mut em1,
+                universe: ctx.universe,
+                bridge: &rb1,
+                buckets: &buckets,
+                current_slot: &cur_slot,
+                current_vis: &cur_ok_r,
+                slots: &slots,
+                slot_vis: &vis_r,
+                mul_cache: &mut mul_cache,
+                agg_cache: BTreeMap::new(),
+            };
+            cx.single_event_agg_contrib(ra)
+        };
+        let (Some((_, c0_l, cs_l, cl_l)), Some((_, c0_r, cs_r, cl_r))) = (lhs_c, rhs_c) else {
+            return Ok(None);
+        };
+        if cl_l != cl_r {
+            return Ok(None);
+        }
+        diffs.push(format!("(not (= {c0_l} {c0_r}))"));
+        diffs.push(format!("(not (= {cs_l} {cs_r}))"));
+    }
+    if !em1.unsupported_reasons.is_empty() || diffs.is_empty() {
+        return Ok(None);
+    }
+    let diff_refs: Vec<&str> = diffs.iter().map(String::as_str).collect();
+    em1.assert(smt_or_many(&diff_refs));
+    frame1.extension_script = em1.lines;
+    let res1 = proxy
+        .execute_compiled_frame(ctx.compiled_base, &frame1)
+        .await?;
+    if !matches!(res1, ProxyCheckResult::Unsat { .. }) {
+        return Ok(None);
+    }
+
+    // Step 2: 0-slot Cedar relation check under the inductively proved leaf equalities.
+    let mut frame2 = proxy.begin_frame();
+    let mut em2 = SmtEmitter::new(frame2.frame_id);
+    let lb2 = CedarBridge::build(ctx.lhs_plan, ctx.lhs_index, &mut em2);
+    let rb2 = CedarBridge::build(ctx.rhs_plan, ctx.rhs_index, &mut em2);
+    emit_dual_side_cedar_bridge(
+        ctx.lhs_env,
+        ctx.lhs_plan,
+        ctx.lhs_index,
+        &lb2,
+        ctx.rhs_env,
+        ctx.rhs_plan,
+        ctx.rhs_index,
+        &rb2,
+        ctx.literal_entities,
+        &mut em2,
+    );
+    for &(lid, rid, _, _) in &pairs {
+        if let (Some(ls), Some(rs)) = (lb2.leaf_smt.get(lid), rb2.leaf_smt.get(rid)) {
+            em2.assert(format!("(= {ls} {rs})"));
+        }
+    }
+    let bindings = emit_provider_constraints(
+        &[
+            (ctx.lhs, &lb2, ctx.lhs_index),
+            (ctx.rhs, &rb2, ctx.rhs_index),
+        ],
+        None,
+        config,
+        &mut em2,
+    );
+    // Invariant: `!schemas_differ` (caller gate) and `!dual_decision_event_conformance_differs`
+    // (entry gate above) ensure both sides share identical terminal `evok` guards, so omitting
+    // `terminal_ok` (`None`) is a sound over-approximation for the `UNSAT` proof check below.
+    em2.assert(dual_effective_relation_assert(
+        ctx.kind,
+        ctx.lhs_dec_smt,
+        ctx.rhs_dec_smt,
+        &bindings,
+        None,
+    ));
+    if !em2.unsupported_reasons.is_empty() {
+        return Ok(None);
+    }
+    frame2.extension_script = em2.lines;
+    let res2 = proxy
+        .execute_compiled_frame(ctx.compiled_base, &frame2)
+        .await?;
+    if matches!(res2, ProxyCheckResult::Unsat { .. }) {
+        Ok(Some(CheckOutcome::Proved {
+            scope: make_scope(
+                config,
+                provider_tier,
+                TierLevel::Tier2ExactDecidable,
+                schedule,
+                bound_cert,
+            ),
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn solve_dual_tier2_widening(
     proxy: &mut JoinedProxySolver,
     ctx: &DualSideCtx<'_>,
@@ -7947,8 +9489,22 @@ async fn solve_dual_tier2_widening(
     config: &AnalysisConfig,
 ) -> Result<CheckOutcome> {
     let schemas_differ = dual_request_schemas_differ(ctx);
+    if !schemas_differ
+        && stages.last().copied().unwrap_or(0) >= 8
+        && let Some(proved) = try_prove_dual_tier2_single_slot_agg_equiv(
+            proxy,
+            ctx,
+            bound_cert.clone(),
+            schedule,
+            provider_tier,
+            config,
+        )
+        .await?
+    {
+        return Ok(proved);
+    }
     for &num_slots in stages {
-        let (res, meta, evok_vars) =
+        let (res, meta) =
             run_dual_tier2_stage(proxy, ctx, num_slots, None, schemas_differ, config).await?;
         match res {
             ProxyCheckResult::Unsat { .. } => continue,
@@ -7959,13 +9515,12 @@ async fn solve_dual_tier2_widening(
                 let mut map = values_to_map(&extracted_values);
                 let mut raw_model = proxy.last_raw_model().unwrap_or("").to_string();
                 let mut used_meta = meta;
-                let mut used_evok = evok_vars;
 
                 if tier2_total_history(&used_meta, &map)
                     > config.replay_budget.max_replay_events as u128
                 {
                     let cap = config.replay_budget.max_replay_events as u64;
-                    let (small_res, small_meta, small_evok) = run_dual_tier2_stage(
+                    let (small_res, small_meta) = run_dual_tier2_stage(
                         proxy,
                         ctx,
                         num_slots,
@@ -7982,13 +9537,10 @@ async fn solve_dual_tier2_widening(
                         map = values_to_map(&sv);
                         raw_model = proxy.last_raw_model().unwrap_or("").to_string();
                         used_meta = small_meta;
-                        used_evok = small_evok;
                     }
                 }
 
-                let prefer_rhs =
-                    schemas_differ && should_prefer_rhs_witness(ctx, used_evok.as_ref(), &map);
-                let (cedar, vs) = decode_side_cedar_state(ctx, prefer_rhs, &raw_model, &map)?;
+                let (cedar, vs) = decode_side_cedar_state(ctx, false, &raw_model, &map)?;
                 match materialize_tier2_or_budget(
                     &used_meta,
                     &map,
@@ -8003,6 +9555,23 @@ async fn solve_dual_tier2_widening(
                         witness,
                     } => {
                         if !provider_tier_is_exact(provider_tier) {
+                            if provider_tier == ProviderModelTier::ContractOverApprox {
+                                return Ok(CheckOutcome::SymbolicSat {
+                                    scope: make_scope(
+                                        config,
+                                        provider_tier,
+                                        TierLevel::Tier2ExactDecidable,
+                                        schedule,
+                                        bound_cert,
+                                    ),
+                                    required_len,
+                                    reason: format!(
+                                        "ProviderModelTier::ContractOverApprox: 含无本地实现外部 Provider（implementation: None）的双侧 Tier-2 模型总历史事件数 ({required_len}) 超过 replay_budget.max_replay_events={}",
+                                        config.replay_budget.max_replay_events
+                                    ),
+                                    witness: Some(witness),
+                                });
+                            }
                             return Ok(CheckOutcome::Unknown {
                                 reason: format!(
                                     "ProviderModelTier::{provider_tier:?} 双侧 Tier-2 模型总历史事件数 ({required_len}) 超过 replay_budget.max_replay_events={} 且未经原生 Rhai 复核，保守降级 Unknown",
@@ -8027,42 +9596,17 @@ async fn solve_dual_tier2_widening(
                         });
                     }
                     MaterializedTrace::Events(events) => {
-                        let primary = replay_dual_side(
+                        return replay_dual_side_with_scope(
                             ctx.lhs,
                             ctx.rhs,
                             ctx.kind,
                             schedule,
                             provider_tier,
+                            TierLevel::Tier2ExactDecidable,
+                            bound_cert,
                             &events,
                             config,
                         );
-                        if let Err(Error::ReplayMismatch { .. }) = &primary
-                            && schemas_differ
-                            && let Ok((alt_cedar, alt_vs)) =
-                                decode_side_cedar_state(ctx, !prefer_rhs, &raw_model, &map)
-                            && let Ok(MaterializedTrace::Events(alt_events)) =
-                                materialize_tier2_or_budget(
-                                    &used_meta,
-                                    &map,
-                                    &alt_cedar,
-                                    ctx.universe,
-                                    alt_vs,
-                                    schedule,
-                                    config,
-                                )
-                            && let Ok(outcome) = replay_dual_side(
-                                ctx.lhs,
-                                ctx.rhs,
-                                ctx.kind,
-                                schedule,
-                                provider_tier,
-                                &alt_events,
-                                config,
-                            )
-                        {
-                            return Ok(outcome);
-                        }
-                        return primary;
                     }
                 }
             }
@@ -8086,15 +9630,10 @@ async fn run_dual_tier2_stage(
     max_hist_override: Option<u64>,
     schemas_differ: bool,
     config: &AnalysisConfig,
-) -> Result<(ProxyCheckResult, Tier2EncodedMeta, Option<(String, String)>)> {
+) -> Result<(ProxyCheckResult, Tier2EncodedMeta)> {
     let mut frame = proxy.begin_frame();
     let mut em = SmtEmitter::new(frame.frame_id);
     add_root_value_queries(ctx.lhs_plan, ctx.lhs_index, ctx.literal_entities, &mut em);
-    if schemas_differ {
-        add_root_value_queries(ctx.rhs_plan, ctx.rhs_index, ctx.literal_entities, &mut em);
-        em.query_value(ctx.lhs_dec_smt.to_string());
-        em.query_value(ctx.rhs_dec_smt.to_string());
-    }
     let lhs_bridge = CedarBridge::build(ctx.lhs_plan, ctx.lhs_index, &mut em);
     let rhs_bridge = CedarBridge::build(ctx.rhs_plan, ctx.rhs_index, &mut em);
     emit_dual_side_cedar_bridge(
@@ -8140,18 +9679,14 @@ async fn run_dual_tier2_stage(
         false,
         &mut em,
     );
-    let evok_pair = (lhs_evok, rhs_evok);
-    let evok_vars = schemas_differ
-        .then(|| query_dual_evok_vars(Some(&evok_pair), &mut em))
-        .flatten();
     em.assert(dual_effective_relation_assert(
         ctx.kind,
         ctx.lhs_dec_smt,
         ctx.rhs_dec_smt,
         &bindings,
-        Some((evok_pair.0.as_str(), evok_pair.1.as_str())),
+        Some((lhs_evok.as_str(), rhs_evok.as_str())),
     ));
-    if dual_request_schemas_differ(ctx) && em.unsupported_reasons.is_empty() {
+    if schemas_differ && em.unsupported_reasons.is_empty() {
         em.note_unsupported(
             "双侧策略 Cedar schema（实体层级/枚举/属性/上下文）存在差异，无法无损桥接全部实体存储",
         );
@@ -8165,7 +9700,6 @@ async fn run_dual_tier2_stage(
                 ),
             },
             meta,
-            evok_vars,
         ));
     }
     frame.extension_script = em.lines;
@@ -8173,7 +9707,7 @@ async fn run_dual_tier2_stage(
     let res = proxy
         .execute_compiled_frame(ctx.compiled_base, &frame)
         .await?;
-    Ok((res, meta, evok_vars))
+    Ok((res, meta))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8187,6 +9721,27 @@ async fn solve_dual_tier3_or_pure(
     provider_tier: ProviderModelTier,
     config: &AnalysisConfig,
 ) -> Result<CheckOutcome> {
+    if let DeploymentSchedule::LiveUpdate { switch_at } = schedule
+        && switch_at >= 1
+    {
+        match history_k {
+            None => {
+                return Ok(CheckOutcome::Unknown {
+                    reason: format!(
+                        "LiveUpdate(switch_at={switch_at}) 禁止零历史单步求解，要求 max_history_k >= {switch_at}，保守降级为 Unknown"
+                    ),
+                });
+            }
+            Some(k) if k < switch_at => {
+                return Ok(CheckOutcome::Unknown {
+                    reason: format!(
+                        "LiveUpdate(switch_at={switch_at}) 要求 max_history_k >= {switch_at}（当前 {k}），无法构造到达切换点的事件迹，保守降级为 Unknown"
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
     let schemas_differ = dual_request_schemas_differ(ctx);
     let mut frame = proxy.begin_frame();
     let mut em = SmtEmitter::new(frame.frame_id);
@@ -8361,12 +9916,14 @@ async fn solve_dual_tier3_or_pure(
                 }
             };
             let primary = materialize_for_side(prefer_rhs).and_then(|events| {
-                replay_dual_side(
+                replay_dual_side_with_scope(
                     ctx.lhs,
                     ctx.rhs,
                     ctx.kind,
                     schedule,
                     provider_tier,
+                    tier_used,
+                    bound_cert.clone(),
                     &events,
                     config,
                 )
@@ -8374,12 +9931,14 @@ async fn solve_dual_tier3_or_pure(
             let resolved = if let Err(Error::ReplayMismatch { .. }) = &primary
                 && schemas_differ
                 && let Ok(alt_events) = materialize_for_side(!prefer_rhs)
-                && let Ok(outcome) = replay_dual_side(
+                && let Ok(outcome) = replay_dual_side_with_scope(
                     ctx.lhs,
                     ctx.rhs,
                     ctx.kind,
                     schedule,
                     provider_tier,
+                    tier_used,
+                    bound_cert.clone(),
                     &alt_events,
                     config,
                 ) {
@@ -8403,12 +9962,15 @@ async fn solve_dual_tier3_or_pure(
     }
 }
 
-fn replay_dual_side(
+#[allow(clippy::too_many_arguments)]
+fn replay_dual_side_with_scope(
     lhs: &CompiledDogwoodBundle,
     rhs: &CompiledDogwoodBundle,
     kind: ComparisonKind,
     schedule: DeploymentSchedule,
     provider_tier: ProviderModelTier,
+    tier_used: TierLevel,
+    bound_cert: Option<BoundCertificate>,
     events: &[dogwood_language::Event],
     config: &AnalysisConfig,
 ) -> Result<CheckOutcome> {
@@ -8442,6 +10004,22 @@ fn replay_dual_side(
             if kind == ComparisonKind::Equivalent
                 && run.witness.verdicts[0].decision == run.witness.verdicts[1].decision
             {
+                if provider_tier == ProviderModelTier::ContractOverApprox {
+                    return Ok(external_provider_symbolic_sat(
+                        config,
+                        provider_tier,
+                        tier_used,
+                        schedule,
+                        bound_cert,
+                        events.len() as u128,
+                        &format!(
+                            "check_equivalent 双侧原生重放均返回 {}（errors_lhs={:?}, errors_rhs={:?}）",
+                            run.witness.verdicts[0].decision,
+                            run.witness.verdicts[0].errors,
+                            run.witness.verdicts[1].errors
+                        ),
+                    ));
+                }
                 if provider_tier == ProviderModelTier::UninterpretedCongruence {
                     return Ok(CheckOutcome::Unknown {
                         reason: "ProviderModelTier::UninterpretedCongruence 单次原生 Rhai 复核两侧裁决一致，保守降级为 Unknown".into(),
@@ -8455,9 +10033,34 @@ fn replay_dual_side(
                     ),
                 });
             }
+            if provider_tier == ProviderModelTier::ContractOverApprox {
+                return Ok(external_provider_symbolic_sat(
+                    config,
+                    provider_tier,
+                    tier_used,
+                    schedule,
+                    bound_cert,
+                    events.len() as u128,
+                    "本地原生重放缺少外部 ProviderResolver（resolver = None），缺失实现触发的 fail-closed Deny/报错不可标为 VerifiedReplay",
+                ));
+            }
             Ok(CheckOutcome::Counterexample {
                 witness: run.witness,
             })
+        }
+        Err(Error::ReplayMismatch { detail, .. })
+            if provider_tier == ProviderModelTier::ContractOverApprox
+                && !is_clock_discipline_mismatch(&detail) =>
+        {
+            Ok(external_provider_symbolic_sat(
+                config,
+                provider_tier,
+                tier_used,
+                schedule,
+                bound_cert,
+                events.len() as u128,
+                &detail,
+            ))
         }
         Err(Error::ReplayMismatch { detail, .. })
             if provider_tier == ProviderModelTier::UninterpretedCongruence =>
@@ -9923,9 +11526,20 @@ mod tests {
         )
         .await
         .expect("Disjoint must not raise ReplayMismatch");
+        // Under P0-12, `SubmitDomain` is narrowed to `TypedImageDomain`, so `ComparisonReport`
+        // reports `passed == false, inconclusive == true` even when the underlying `TypedImageDomain`
+        // outcome is `Proved` (no `ReplayMismatch`).
         assert!(
-            disj.passed,
-            "incompatible required x: Long vs x: String must prove Disjoint"
+            !disj.passed && disj.inconclusive,
+            "SubmitDomain narrowing must mark report inconclusive: {disj:?}"
+        );
+        assert!(
+            matches!(
+                &disj.env_outcomes[0].outcome,
+                CheckOutcome::Proved { scope } if scope.requested_domain == Some(QueryDomain::SubmitDomain)
+            ),
+            "incompatible required x: Long vs x: String must prove Disjoint in narrowed scope, got {:?}",
+            disj.env_outcomes[0].outcome
         );
     }
 
@@ -11056,6 +12670,606 @@ mod tests {
                 && !matches!(eq_enum.env_outcomes[0].outcome, CheckOutcome::Proved { .. }),
             "non-scope enum narrowing must not yield false Proved: {:?}",
             eq_enum.env_outcomes[0].outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn p0_4_live_update_switch_at_1_single_action_go_no_1_step_false_refutation() {
+        let pol_schema = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace GoApp {
+                entity Agent;
+                entity Res;
+                action "Go" appliesTo {
+                    principal: [Agent],
+                    resource: [Res],
+                };
+            }
+            "#,
+        )
+        .expect("schema");
+        let svc = ServiceSchema::defaults();
+        let cfg = AnalysisConfig {
+            max_history_k: 4,
+            ..AnalysisConfig::default()
+        };
+        let old_b = CompiledDogwoodBundle::from_source(
+            r#"forbid(principal is GoApp::Agent, action == GoApp::Action::"Go", resource is GoApp::Res);"#,
+            &svc,
+            &pol_schema,
+            &cfg,
+        )
+        .expect("old");
+        let new_b = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is GoApp::Agent, action == GoApp::Action::"Go", resource is GoApp::Res)
+            when { temporal { !(previous within 24h GoApp::Action::"Go"::request{}) } };
+            "#,
+            &svc,
+            &pol_schema,
+            &cfg,
+        )
+        .expect("new");
+
+        let rep = compare_bundles(
+            &new_b,
+            &old_b,
+            ComparisonKind::Implies,
+            DeploymentSchedule::LiveUpdate { switch_at: 1 },
+            &cfg,
+        )
+        .await
+        .expect("compare LiveUpdate switch_at=1");
+        let go_out = &rep.env_outcomes[0].outcome;
+        if let CheckOutcome::Counterexample { witness } = go_out {
+            assert!(
+                witness.events.len() >= 2,
+                "LiveUpdate(switch_at=1) must NEVER falsely refute with a 1-step trace [Go@0]: {witness:?}"
+            );
+            assert_eq!(witness.status, WitnessStatus::VerifiedReplay);
+        }
+
+        // Under bounded Tier-3 when max_history_k < switch_at, must return Unknown instead of a
+        // short-trace refutation (disable Tier-2 Mem0 / ClockMonitor auto-widening to force Tier-3).
+        let mut short_cfg = AnalysisConfig {
+            max_history_k: 0,
+            ..AnalysisConfig::default()
+        };
+        short_cfg.tier2.mem0_complete_k_cap = 0;
+        short_cfg.tier2.enable_clock_monitor = false;
+        let rep_short = compare_bundles(
+            &new_b,
+            &old_b,
+            ComparisonKind::Implies,
+            DeploymentSchedule::LiveUpdate { switch_at: 1 },
+            &short_cfg,
+        )
+        .await
+        .expect("compare with max_history_k=0");
+        assert!(
+            matches!(
+                &rep_short.env_outcomes[0].outcome,
+                CheckOutcome::Unknown { .. }
+            ),
+            "expected Unknown when max_history_k < switch_at, got {:?}",
+            rep_short.env_outcomes[0].outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn p0_4_live_update_switch_at_1_preswitch_disjoint_detects_counterexample() {
+        let full_schema = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Disj {
+                entity Agent;
+                entity Res;
+                action "A" appliesTo { principal: [Agent], resource: [Res] };
+                action "B" appliesTo { principal: [Agent], resource: [Res] };
+            }
+            "#,
+        )
+        .expect("full schema");
+        let narrow_schema = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Disj {
+                entity Agent;
+                entity Res;
+                action "B" appliesTo { principal: [Agent], resource: [Res] };
+            }
+            "#,
+        )
+        .expect("narrow schema");
+        let svc = ServiceSchema::defaults();
+        let cfg = AnalysisConfig::default();
+
+        let old_b = CompiledDogwoodBundle::from_source(
+            r#"permit(principal is Disj::Agent, action == Disj::Action::"A", resource is Disj::Res);"#,
+            &svc,
+            &full_schema,
+            &cfg,
+        )
+        .expect("old");
+        let new_forbid = CompiledDogwoodBundle::from_source(
+            r#"forbid(principal is Disj::Agent, action == Disj::Action::"A", resource is Disj::Res);"#,
+            &svc,
+            &full_schema,
+            &cfg,
+        )
+        .expect("new forbid");
+        let new_omit = CompiledDogwoodBundle::from_source(
+            r#"forbid(principal is Disj::Agent, action == Disj::Action::"B", resource is Disj::Res);"#,
+            &svc,
+            &narrow_schema,
+            &cfg,
+        )
+        .expect("new omit");
+
+        for (label, new_b) in [
+            ("shared_forbid", &new_forbid),
+            ("one_sided_omit", &new_omit),
+        ] {
+            let rep = compare_bundles(
+                new_b,
+                &old_b,
+                ComparisonKind::Disjoint,
+                DeploymentSchedule::LiveUpdate { switch_at: 1 },
+                &cfg,
+            )
+            .await
+            .expect("check_disjoint LiveUpdate");
+            assert!(
+                !rep.passed,
+                "{label}: pre-switch old Allow must refute Disjoint"
+            );
+            let a_out = rep
+                .env_outcomes
+                .iter()
+                .find(|e| e.env.action.contains("\"A\""))
+                .expect("Action::A env");
+            match &a_out.outcome {
+                CheckOutcome::Counterexample { witness } => {
+                    assert_eq!(witness.status, WitnessStatus::VerifiedReplay);
+                    assert_eq!(witness.events.len(), 1);
+                    assert_eq!(witness.verdicts.len(), 2);
+                    assert_eq!(witness.verdicts[0].decision, DecisionKind::Allow);
+                    assert_eq!(witness.verdicts[1].decision, DecisionKind::Allow);
+                }
+                other => panic!("{label}: expected VerifiedReplay Counterexample, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn p0_5_provider_fields_same_eval_ignores_script_file_and_uncalled_methods() {
+        let schema_src = r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { tag: String } },
+                };
+            }
+        "#;
+        let decls_v1 = ProviderDeclarations::from_json(
+            r#"{
+                "availableProviders": {
+                    "Guard::Check": {
+                        "argumentTypes": [{ "paramType": "string" }],
+                        "outputType": { "paramType": "bool" },
+                        "availableMethods": {
+                            "used": { "argumentTypes": [], "outputType": { "paramType": "bool" } },
+                            "unusedV1": { "argumentTypes": [], "outputType": { "paramType": "integer" } }
+                        },
+                        "implementation": {
+                            "kind": "rhai",
+                            "script": "fn evaluate(s) { true } fn used(v) { v }",
+                            "scriptFile": "v1/guard.rhai"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("v1 decls");
+        let decls_v2 = ProviderDeclarations::from_json(
+            r#"{
+                "availableProviders": {
+                    "Guard::Check": {
+                        "argumentTypes": [{ "paramType": "string" }],
+                        "outputType": { "paramType": "bool" },
+                        "availableMethods": {
+                            "used": { "argumentTypes": [], "outputType": { "paramType": "bool" } },
+                            "unusedV2": { "argumentTypes": [{ "paramType": "string" }], "outputType": { "paramType": "string" } }
+                        },
+                        "implementation": {
+                            "kind": "rhai",
+                            "script": "fn evaluate(s) { true } fn used(v) { v }",
+                            "scriptFile": "v2/guard.rhai"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("v2 decls");
+        let decls_diff_script = ProviderDeclarations::from_json(
+            r#"{
+                "availableProviders": {
+                    "Guard::Check": {
+                        "argumentTypes": [{ "paramType": "string" }],
+                        "outputType": { "paramType": "bool" },
+                        "availableMethods": {
+                            "used": { "argumentTypes": [], "outputType": { "paramType": "bool" } }
+                        },
+                        "implementation": {
+                            "kind": "rhai",
+                            "script": "fn evaluate(s) { false } fn used(v) { v }",
+                            "scriptFile": "v1/guard.rhai"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("diff script decls");
+
+        let cfg = AnalysisConfig::default();
+        let pol = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let policy_src = r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { Guard::Check(context.input.tag).used() };
+        "#;
+        let compile_with = |decls| {
+            let svc = ServiceSchema::builder()
+                .providers(decls)
+                .build()
+                .expect("svc");
+            CompiledDogwoodBundle::from_source(policy_src, &svc, &pol, &cfg).expect("bundle")
+        };
+        let b1 = compile_with(decls_v1);
+        let b2 = compile_with(decls_v2);
+        let b3 = compile_with(decls_diff_script);
+        let pf1 = b1.lowered().provider_fields().next().expect("pf1");
+        let pf2 = b2.lowered().provider_fields().next().expect("pf2");
+        let pf3 = b3.lowered().provider_fields().next().expect("pf3");
+
+        assert!(
+            provider_fields_same_eval(pf1, pf2),
+            "identical Rhai script with different scriptFile and uncalled methods must match"
+        );
+        assert!(
+            !provider_fields_same_eval(pf1, pf3),
+            "different Rhai script body must not match"
+        );
+    }
+
+    #[tokio::test]
+    async fn p0_5_external_provider_yields_contract_over_approx_and_symbolic_sat() {
+        let pol = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace ExtDemo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { tag: String } },
+                };
+            }
+            "#,
+        )
+        .expect("schema");
+        let decls = ProviderDeclarations::from_json(
+            r#"{
+                "availableProviders": {
+                    "Ext::Check": {
+                        "argumentTypes": [{ "paramType": "string" }],
+                        "outputType": { "paramType": "bool" }
+                    }
+                }
+            }"#,
+        )
+        .expect("external decls");
+        let svc = ServiceSchema::builder()
+            .providers(decls)
+            .build()
+            .expect("svc");
+        let cfg = AnalysisConfig::default();
+
+        let sat_b = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is ExtDemo::Agent, action == ExtDemo::Action::"Transfer", resource is ExtDemo::Account)
+            when { Ext::Check(context.input.tag) };
+            "#,
+            &svc,
+            &pol,
+            &cfg,
+        )
+        .expect("sat bundle");
+        assert_eq!(
+            env_provider_tier(&sat_b, &sat_b.envs()[0], &cfg),
+            ProviderModelTier::ContractOverApprox
+        );
+        let sat_out = check_always_denies_impl(&sat_b, &cfg)
+            .await
+            .expect("external provider SAT must not fail with ReplayMismatch");
+        assert!(
+            matches!(
+                &sat_out,
+                CheckOutcome::SymbolicSat { scope, .. }
+                    if scope.provider_tier == ProviderModelTier::ContractOverApprox
+            ),
+            "expected SymbolicSat(ContractOverApprox), got {sat_out:?}"
+        );
+
+        // Engineer sign-off regression: Deny-expected / error-expected single-side and dual-side
+        // replays MUST NOT label missing-implementation fail-closed Deny as VerifiedReplay.
+        let allow_out = check_always_allows_impl(&sat_b, &cfg)
+            .await
+            .expect("external provider check_always_allows");
+        assert!(
+            matches!(
+                &allow_out,
+                CheckOutcome::SymbolicSat { scope, .. }
+                    if scope.provider_tier == ProviderModelTier::ContractOverApprox
+            ),
+            "check_always_allows with external provider must return SymbolicSat, got {allow_out:?}"
+        );
+        let ne_out = check_never_errors_impl(&sat_b, &cfg)
+            .await
+            .expect("external provider check_never_errors");
+        assert!(
+            matches!(
+                &ne_out,
+                CheckOutcome::SymbolicSat { scope, .. }
+                    if scope.provider_tier == ProviderModelTier::ContractOverApprox
+            ) || matches!(&ne_out, CheckOutcome::Unknown { .. }),
+            "check_never_errors with external provider must return SymbolicSat or Unknown (never VerifiedReplay/Proved), got {ne_out:?}"
+        );
+        // Also check the single-side error-expected replay branch with an optional Cedar error
+        // alongside an external provider (must still downgrade to SymbolicSat, never VerifiedReplay).
+        let ne_div_pol = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace ExtDemo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { tag: String, n: Long } },
+                };
+            }
+            "#,
+        )
+        .expect("ne_div_pol");
+        let ne_div_b = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is ExtDemo::Agent, action == ExtDemo::Action::"Transfer", resource is ExtDemo::Account)
+            when { Ext::Check(context.input.tag) && context.input.n + 1 > 0 };
+            "#,
+            &svc,
+            &ne_div_pol,
+            &cfg,
+        )
+        .expect("ne_div_b");
+        let ne_div_out = check_never_errors_impl(&ne_div_b, &cfg)
+            .await
+            .expect("external provider check_never_errors with overflow");
+        assert!(
+            !matches!(
+                &ne_div_out,
+                CheckOutcome::Counterexample { .. } | CheckOutcome::Proved { .. }
+            ),
+            "check_never_errors with external provider must never yield VerifiedReplay or Proved, got {ne_div_out:?}"
+        );
+        let open_b = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is ExtDemo::Agent, action == ExtDemo::Action::"Transfer", resource is ExtDemo::Account);
+            "#,
+            &ServiceSchema::defaults(),
+            &pol,
+            &cfg,
+        )
+        .expect("open bundle");
+        let imp_rep = compare_bundles(
+            &open_b,
+            &sat_b,
+            ComparisonKind::Implies,
+            DeploymentSchedule::ColdStart,
+            &cfg,
+        )
+        .await
+        .expect("dual implies with external rhs");
+        assert!(!imp_rep.passed);
+        assert!(
+            matches!(
+                &imp_rep.env_outcomes[0].outcome,
+                CheckOutcome::SymbolicSat { scope, .. }
+                    if scope.provider_tier == ProviderModelTier::ContractOverApprox
+            ),
+            "dual implies against external provider rhs must return SymbolicSat, got {:?}",
+            imp_rep.env_outcomes[0].outcome
+        );
+
+        let unsat_b = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is ExtDemo::Agent, action == ExtDemo::Action::"Transfer", resource is ExtDemo::Account)
+            when { Ext::Check(context.input.tag) && context.input.tag == "a" && context.input.tag == "b" };
+            "#,
+            &svc,
+            &pol,
+            &cfg,
+        )
+        .expect("unsat bundle");
+        let unsat_out = check_always_denies_impl(&unsat_b, &cfg)
+            .await
+            .expect("external provider UNSAT");
+        assert!(
+            matches!(
+                &unsat_out,
+                CheckOutcome::Proved { scope }
+                    if scope.provider_tier == ProviderModelTier::ContractOverApprox
+            ),
+            "expected Proved(ContractOverApprox), got {unsat_out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn p0_10_unicode_above_2ffff_degrades_gracefully_to_unknown() {
+        let pol = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Uni {
+                entity Agent;
+                entity Res;
+                action "Go" appliesTo {
+                    principal: [Agent],
+                    resource: [Res],
+                    context: { input: { tag: String } },
+                };
+            }
+            "#,
+        )
+        .expect("schema");
+        let svc = ServiceSchema::defaults();
+        let cfg = AnalysisConfig::default();
+
+        // U+30000 and emoji tag character U+E0067 exceed SMT-LIB's 0x2FFFF ceiling.
+        for lit in ["\u{30000}", "🏴\u{e0067}"] {
+            let src = format!(
+                r#"permit(principal is Uni::Agent, action == Uni::Action::"Go", resource is Uni::Res) when {{ context.input.tag == "{lit}" }};"#
+            );
+            let bundle =
+                CompiledDogwoodBundle::from_source(&src, &svc, &pol, &cfg).expect("bundle");
+            let out = check_always_denies_impl(&bundle, &cfg)
+                .await
+                .expect("codepoints > U+2FFFF must degrade to Unknown, not Err(Error::Symcc)");
+            assert!(
+                matches!(&out, CheckOutcome::Unknown { .. }) && out.is_conservative_unknown(),
+                "expected conservative Unknown for literal {lit:?}, got {out:?}"
+            );
+        }
+
+        // Standard SMP emoji U+1F600 (<= 0x2FFFF) succeeds without Err(Error::Symcc).
+        let emoji_src = r#"permit(principal is Uni::Agent, action == Uni::Action::"Go", resource is Uni::Res) when { context.input.tag == "😀" };"#;
+        let emoji_b =
+            CompiledDogwoodBundle::from_source(emoji_src, &svc, &pol, &cfg).expect("emoji bundle");
+        let emoji_out = check_always_denies_impl(&emoji_b, &cfg)
+            .await
+            .expect("emoji U+1F600 must not raise Err(Error::Symcc)");
+        assert!(
+            !matches!(emoji_out, CheckOutcome::Proved { .. }),
+            "emoji permit must be satisfiable or Unknown, got {emoji_out:?}"
+        );
+    }
+
+    #[test]
+    fn p1_2_json_provider_out_to_smt_supports_decimal_scaled_bv64() {
+        let dec_ty = TermType::Ext {
+            xty: cedar_policy_symcc::type_abbrevs::ExtType::Decimal,
+        };
+        assert_eq!(
+            json_provider_out_to_smt(
+                &serde_json::json!({ "__extn": { "fn": "decimal", "arg": "12.34" } }),
+                &dec_ty
+            )
+            .as_deref(),
+            Some("(_ bv123400 64)")
+        );
+        assert_eq!(
+            json_provider_out_to_smt(
+                &serde_json::json!({ "__extn": { "fn": "decimal", "arg": "-0.5" } }),
+                &dec_ty
+            ),
+            Some(format!("(_ bv{} 64)", (-5_000i64) as u64))
+        );
+        assert_eq!(
+            json_provider_out_to_smt(&serde_json::json!("decimal(\"0.0001\")"), &dec_ty).as_deref(),
+            Some("(_ bv1 64)")
+        );
+        assert_eq!(
+            json_provider_out_to_smt(
+                &serde_json::json!({ "__extn": { "fn": "decimal", "arg": "999999999999999999.0" } }),
+                &dec_ty
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_2_dual_bapa_distinct_threshold_tightening_proved_unbounded() {
+        let svc = ServiceSchema::builder()
+            .event_schema_str("decision event <A>::request { ...inputs(A), }")
+            .build()
+            .expect("svc");
+        let pol = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Owl {
+                entity Gateway;
+                entity Agent;
+                action "Login" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: { user: String, region: String } },
+                };
+                action "Alert" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: {} },
+                };
+            }
+            "#,
+        )
+        .expect("schema");
+        let cfg = AnalysisConfig::default();
+        let tight_src = r#"
+            permit(principal is Owl::Agent, action == Owl::Action::"Alert", resource is Owl::Gateway)
+            when temporal {
+                exists (d: Long). (
+                    (count_distinct_within(u, 1h, Owl::Action::"Login"::request{ input.user: u, input.region: "us" })) == d
+                    && d >= 20
+                )
+            };
+        "#;
+        let loose_src = r#"
+            permit(principal is Owl::Agent, action == Owl::Action::"Alert", resource is Owl::Gateway)
+            when temporal {
+                exists (d: Long). (
+                    (count_distinct_within(u, 1h, Owl::Action::"Login"::request{ input.user: u })) == d
+                    && d >= 10
+                )
+            };
+        "#;
+        let tight =
+            CompiledDogwoodBundle::from_source(tight_src, &svc, &pol, &cfg).expect("tight bapa");
+        let loose =
+            CompiledDogwoodBundle::from_source(loose_src, &svc, &pol, &cfg).expect("loose bapa");
+
+        let rep = compare_bundles(
+            &tight,
+            &loose,
+            ComparisonKind::Implies,
+            DeploymentSchedule::ColdStart,
+            &cfg,
+        )
+        .await
+        .expect("dual BapaDistinct implies");
+        assert!(
+            rep.passed && !rep.inconclusive,
+            "expected proved report: {rep:?}"
+        );
+        let alert_out = rep
+            .env_outcomes
+            .iter()
+            .find(|e| e.env.action.contains("Alert"))
+            .expect("Alert env");
+        assert!(
+            matches!(
+                &alert_out.outcome,
+                CheckOutcome::Proved { scope }
+                    if scope.tier_used == TierLevel::Tier2ExactDecidable
+                        && scope.is_unbounded_global_proof()
+            ),
+            "expected unbounded Tier2ExactDecidable Proved on Alert, got {:?}",
+            alert_out.outcome
         );
     }
 }

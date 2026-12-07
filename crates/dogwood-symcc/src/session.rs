@@ -19,7 +19,7 @@ use crate::config::{
 use crate::encoder::{SmtEmitter, smt_and_many, smt_or_many};
 use crate::sexpr::{
     CedarScriptIndex, SExpr, filter_model_for_symcc, index_cedar_items, parse_get_value_pairs,
-    parse_single_sexpr, parse_smt_items,
+    parse_single_sexpr, parse_smt_items, strip_smt_inline_comments,
 };
 use crate::solver::{
     Cvc5ProcessConfig, DOGWOOD_ANCHOR_PREFIX, DOGWOOD_EXT_PREFIX, JoinedProxySolver,
@@ -83,11 +83,71 @@ fn solver_err(msg: impl Into<String>) -> Error {
 }
 
 fn is_smt_error_response(raw: &str) -> bool {
-    let trimmed = raw.trim_start();
+    let clean = strip_smt_inline_comments(raw);
+    let trimmed = clean.trim_start();
     let Some(rest) = trimmed.strip_prefix("(error") else {
         return false;
     };
     rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '"')
+}
+
+/// Parses an SMT-LIB2 `(get-info :reason-unknown)` response such as `(:reason-unknown timeout)`
+/// or `(:reason-unknown incomplete)`.
+pub(crate) fn parse_reason_unknown(raw: &str) -> Option<String> {
+    let clean = strip_smt_inline_comments(raw);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() || trimmed == "unsupported" || is_smt_error_response(trimmed) {
+        return None;
+    }
+    let expr = parse_single_sexpr(trimmed).ok()?;
+    let parts = expr.as_list()?;
+    if parts.len() != 2 || parts[0].as_symbol() != Some(":reason-unknown") {
+        return None;
+    }
+    match &parts[1] {
+        SExpr::Symbol(s) | SExpr::StringLit(s) => {
+            let v = s.trim();
+            (!v.is_empty()).then(|| v.to_string())
+        }
+        other => {
+            let rendered = other.render();
+            let v = rendered.trim();
+            (!v.is_empty()).then(|| v.to_string())
+        }
+    }
+}
+
+fn is_timeout_or_resource_unknown_reason(reason: &str) -> bool {
+    let low = reason.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "timeout"
+            | "resourceout"
+            | "memout"
+            | "canceled"
+            | "cancelled"
+            | "interrupted"
+            | "unknown"
+            | "other"
+    ) || low.contains("timeout")
+        || low.contains("time limit")
+        || low.contains("tlimit")
+        || low.contains("resource")
+        || low.contains("memout")
+        || low.contains("memory")
+}
+
+/// Formats an `unknown` solver result, distinguishing timeout/resource exhaustion
+/// (non-conservative, mapped to CLI `EXIT_ERROR`) from theory incompleteness
+/// (conservative `CheckOutcome::Unknown`).
+pub(crate) fn format_unknown_reason(reason_unknown: Option<&str>) -> String {
+    match reason_unknown {
+        Some(r) if is_timeout_or_resource_unknown_reason(r) => {
+            format!("cvc5 返回 unknown（:reason-unknown = {r}，可能触发 --tlimit-per 超时）")
+        }
+        Some(r) => format!("保守回退（cvc5 理论未决 :reason-unknown = {r}）"),
+        None => "cvc5 返回 unknown（可能触发 --tlimit-per 超时）".to_string(),
+    }
 }
 
 fn is_smt_error_list(items: &[SExpr]) -> bool {
@@ -740,8 +800,9 @@ impl ChildProcess {
 
     async fn expect_sync(&mut self, token: &str) -> Result<()> {
         let resp = self.read_balanced_response().await?;
+        let resp_clean = strip_smt_inline_comments(&resp);
         let expected = format!("\"{token}\"");
-        if resp.trim() != expected {
+        if resp_clean.trim() != expected {
             return Err(solver_err(format!(
                 "cvc5 sync mismatch: expected {expected}, got `{}`",
                 resp.trim()
@@ -1498,7 +1559,8 @@ async fn execute_scoped_protocol(
 ) -> Result<IncrementalCheckResult> {
     proc.send_all(args.framed_check_script).await?;
     let status_raw = proc.read_balanced_response().await?;
-    let status = status_raw.trim();
+    let status_clean = strip_smt_inline_comments(&status_raw);
+    let status = status_clean.trim();
 
     let result = match status {
         "unsat" => {
@@ -1565,9 +1627,14 @@ async fn execute_scoped_protocol(
                 extracted_values,
             }
         }
-        "unknown" => IncrementalCheckResult::Unknown {
-            reason: "cvc5 returned unknown (possible --tlimit-per timeout)".to_string(),
-        },
+        "unknown" => {
+            proc.send_all("(get-info :reason-unknown)\n").await?;
+            let info_raw = proc.read_balanced_response().await?;
+            let reason_unknown = parse_reason_unknown(&info_raw);
+            IncrementalCheckResult::Unknown {
+                reason: format_unknown_reason(reason_unknown.as_deref()),
+            }
+        }
         other => return Err(solver_err(other.to_string())),
     };
 
@@ -2390,6 +2457,9 @@ mod tests {
                          printf 'sat\\n'\n\
                        fi\n\
                        ;;\n\
+                     \"(get-info :reason-unknown)\")\n\
+                       printf '(:reason-unknown incomplete)\\n'\n\
+                       ;;\n\
                      \"(get-value \"*)\n\
                        printf '((x 7))\\n'\n\
                        ;;\n\
@@ -2492,5 +2562,70 @@ mod tests {
             ),
             "(= c_ctx c_ctx)"
         );
+    }
+
+    #[test]
+    fn p4_5_strip_smt_inline_comments_and_reason_unknown_classification() {
+        assert_eq!(
+            strip_smt_inline_comments("sat ; inline comment\n").trim(),
+            "sat"
+        );
+        assert_eq!(
+            strip_smt_inline_comments("unsat;tight comment\n").trim(),
+            "unsat"
+        );
+        assert_eq!(
+            strip_smt_inline_comments("unknown ; theory incomplete\n").trim(),
+            "unknown"
+        );
+        assert_eq!(
+            strip_smt_inline_comments("\"dw_sync_0\" ; ack\n").trim(),
+            "\"dw_sync_0\""
+        );
+        // Preserve semicolons inside string literals (with `""` escapes) and `|...|` quoted symbols.
+        assert_eq!(
+            strip_smt_inline_comments("\"a;b\"\" ; c\" ; trailing\n").trim(),
+            "\"a;b\"\" ; c\""
+        );
+        assert_eq!(
+            strip_smt_inline_comments("|sym;name| ; trailing\n").trim(),
+            "|sym;name|"
+        );
+
+        assert_eq!(
+            parse_reason_unknown("(:reason-unknown timeout) ; ok\n").as_deref(),
+            Some("timeout")
+        );
+        assert_eq!(
+            parse_reason_unknown("(:reason-unknown resourceout)\n").as_deref(),
+            Some("resourceout")
+        );
+        assert_eq!(
+            parse_reason_unknown("(:reason-unknown incomplete)\n").as_deref(),
+            Some("incomplete")
+        );
+        assert_eq!(
+            parse_reason_unknown("(:reason-unknown \"incomplete\")\n").as_deref(),
+            Some("incomplete")
+        );
+        assert_eq!(parse_reason_unknown("unsupported\n"), None);
+        assert_eq!(parse_reason_unknown("(error \"no reason\")\n"), None);
+
+        let incomplete_out = crate::tier::CheckOutcome::Unknown {
+            reason: format_unknown_reason(Some("incomplete")),
+        };
+        assert!(
+            incomplete_out.is_conservative_unknown(),
+            "theory-unknown must map to conservative Unknown: {incomplete_out:?}"
+        );
+        for non_cons in [Some("timeout"), Some("resourceout"), Some("memout"), None] {
+            let out = crate::tier::CheckOutcome::Unknown {
+                reason: format_unknown_reason(non_cons),
+            };
+            assert!(
+                !out.is_conservative_unknown(),
+                "timeout/resource unknown ({non_cons:?}) must stay non-conservative: {out:?}"
+            );
+        }
     }
 }

@@ -3,7 +3,7 @@ use std::fmt;
 
 use cedar_policy::Policy;
 use cedar_policy_symcc::term::Term;
-use cedar_policy_symcc::{never_matches_asserts, term_factory};
+use cedar_policy_symcc::{CompiledPolicy, never_matches_asserts, term_factory};
 use dogwood_symcc::{
     CompiledDogwoodBundle, CompiledEnvBundle, ProofScope, RequestEnvSummary, TraceWitness,
 };
@@ -501,7 +501,13 @@ pub(crate) fn compile_cedar_predicate_term(
         "permit(principal is {p_ty}, action == {a_uid}, resource is {r_ty}) when {{ {cedar_expr} }};"
     );
     let policy = Policy::parse(None, &policy_src).ok()?;
-    let cp = bundle.compile_policy_in_env(&policy, env).ok()?;
+    let cp = CompiledPolicy::compile_with_custom_symenv(
+        &policy,
+        env,
+        bundle.augmented_schema(),
+        env_bundle.symenv().clone(),
+    )
+    .ok()?;
     let asserts = never_matches_asserts(&cp);
     let slice = asserts.asserts().as_slice();
     if slice.len() == 1 && slice[0] == Term::from(false) {

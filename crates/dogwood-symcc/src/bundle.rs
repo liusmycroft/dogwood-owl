@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -8,8 +9,10 @@ use cedar_policy_core::ast::{
 use cedar_policy_symcc::{
     Asserts, CompiledPolicy, CompiledPolicySet, CompiledSchema, SymEnv, always_allows_asserts,
     always_denies_asserts, never_errors_asserts, never_matches_asserts,
-    term::{Term, TermPrim},
+    op::{Op, Uuf},
+    term::{Term, TermPrim, TermVar},
     term_factory,
+    term_type::TermType,
 };
 use dogwood_language::temporal_ast::{
     AggExpr, AggExprKind, BinderSlot, CmpOp, Condition, ConditionKind, Term as TemporalTerm,
@@ -17,6 +20,7 @@ use dogwood_language::temporal_ast::{
 };
 use dogwood_language::{ActionRef, LoweredPolicySet, PolicySchema, ServiceSchema, Validator};
 use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
 
 use crate::config::{AnalysisConfig, DecisionMode, EngineMode, Error, RequestEnvSummary, Result};
 
@@ -109,7 +113,10 @@ impl CompiledEnvBundle {
             .compiled_rules
             .iter()
             .find(|r| r.policy_id == policy_id)?;
-        Some(extract_rule_match_term(&rule.compiled))
+        Some(zero_entity_tags_term(
+            &extract_rule_match_term(&rule.compiled),
+            &self.symenv,
+        ))
     }
 }
 
@@ -284,6 +291,8 @@ impl CompiledDogwoodBundle {
         let mut envs = Vec::with_capacity(req_envs.len());
         for env in req_envs {
             let symenv = compiled_schema.sym_env(&env)?;
+            let tag_key_uufs = collect_tag_key_uufs(&symenv);
+            let mut tag_memo = BTreeMap::new();
             let compiled_pset = CompiledPolicySet::compile_with_custom_symenv(
                 cedar_pset,
                 &env,
@@ -300,7 +309,12 @@ impl CompiledDogwoodBundle {
                     aug_schema,
                     symenv.clone(),
                 )?;
-                let error_term = extract_rule_error_term(&cp);
+                let raw_error_term = extract_rule_error_term(&cp);
+                let error_term = if tag_key_uufs.is_empty() {
+                    raw_error_term
+                } else {
+                    zero_entity_tags_inner(&raw_error_term, &tag_key_uufs, &mut tag_memo)
+                };
                 let can_error_statically = error_term != Term::from(false);
                 cedar_error_term = term_factory::or(cedar_error_term, error_term.clone());
                 compiled_rules.push(CompiledRule {
@@ -312,8 +326,15 @@ impl CompiledDogwoodBundle {
                 });
             }
 
-            let (enforce_terms, cedar_raw_allow) =
+            let (mut enforce_terms, mut cedar_raw_allow) =
                 extract_pset_enforce_and_raw_allow(&compiled_pset);
+            if !tag_key_uufs.is_empty() {
+                for t in &mut enforce_terms {
+                    *t = zero_entity_tags_inner(t, &tag_key_uufs, &mut tag_memo);
+                }
+                cedar_raw_allow =
+                    zero_entity_tags_inner(&cedar_raw_allow, &tag_key_uufs, &mut tag_memo);
+            }
             let host_strict_allow = term_factory::and(
                 cedar_raw_allow.clone(),
                 term_factory::not(cedar_error_term.clone()),
@@ -430,8 +451,17 @@ impl CompiledDogwoodBundle {
 
     /// 编译辅助单规则并提取其匹配布尔项 $M_r$（供 Phase 4 预编译格节点与静态分解复用）。
     pub fn compile_policy_match_term(&self, policy: &Policy, env: &RequestEnv) -> Result<Term> {
-        let cp = self.compile_policy_in_env(policy, env)?;
-        Ok(extract_rule_match_term(&cp))
+        let symenv = self.sym_env(env)?;
+        let cp = CompiledPolicy::compile_with_custom_symenv(
+            policy,
+            env,
+            self.compiled_schema.schema(),
+            symenv.clone(),
+        )?;
+        Ok(zero_entity_tags_term(
+            &extract_rule_match_term(&cp),
+            &symenv,
+        ))
     }
 
     /// 编译辅助策略集并按指定 `DecisionMode` 提取布尔决策项（落实 M-1）。
@@ -442,13 +472,18 @@ impl CompiledDogwoodBundle {
         mode: DecisionMode,
     ) -> Result<Term> {
         let symenv = self.sym_env(env)?;
+        let tag_key_uufs = collect_tag_key_uufs(&symenv);
+        let mut tag_memo = BTreeMap::new();
         let cpset = CompiledPolicySet::compile_with_custom_symenv(
             pset,
             env,
             self.compiled_schema.schema(),
             symenv.clone(),
         )?;
-        let (_, raw_allow) = extract_pset_enforce_and_raw_allow(&cpset);
+        let (_, mut raw_allow) = extract_pset_enforce_and_raw_allow(&cpset);
+        if !tag_key_uufs.is_empty() {
+            raw_allow = zero_entity_tags_inner(&raw_allow, &tag_key_uufs, &mut tag_memo);
+        }
         if mode == DecisionMode::CedarRaw {
             return Ok(raw_allow);
         }
@@ -460,10 +495,110 @@ impl CompiledDogwoodBundle {
                 self.compiled_schema.schema(),
                 symenv.clone(),
             )?;
-            err_term = term_factory::or(err_term, extract_rule_error_term(&cp));
+            let raw_rule_err = extract_rule_error_term(&cp);
+            let rule_err = if tag_key_uufs.is_empty() {
+                raw_rule_err
+            } else {
+                zero_entity_tags_inner(&raw_rule_err, &tag_key_uufs, &mut tag_memo)
+            };
+            err_term = term_factory::or(err_term, rule_err);
         }
         Ok(term_factory::and(raw_allow, term_factory::not(err_term)))
     }
+}
+
+/// 收集 `symenv` 中全部 Cedar v4 实体标签键集合 UUF（`tagKeys[Ety]`）。
+///
+/// 上游 `dogwood_language::EntityRecord` 不含 `tags` 字段，`build_entity` 始终构造零标签
+/// `cedar_policy::Entity::new(uid, attrs, parents)`，因此运行时任何 `hasTag` 均恒为 `false`、
+/// `getTag` 均恒触发缺标签错误。将 `tagKeys[Ety]` 折叠为空 `Set<String>` 可在全部 `QueryDomain`
+/// 中无量词、无 `ReplayMismatch` 地精确匹配原生语义。
+fn collect_tag_key_uufs(symenv: &SymEnv) -> BTreeSet<Arc<Uuf>> {
+    let mut out = BTreeSet::new();
+    for (ety, sym_data) in symenv.entities.iter() {
+        let Some(tags) = &sym_data.tags else {
+            continue;
+        };
+        let dummy_ent = Term::Var(TermVar {
+            id: SmolStr::new_static("__dw_tag_keys_probe"),
+            ty: TermType::Entity { ety: ety.clone() },
+        });
+        if let Term::App {
+            op: Op::Uuf(uuf), ..
+        } = term_factory::app(tags.keys.clone(), dummy_ent)
+        {
+            out.insert(uuf);
+        }
+    }
+    out
+}
+
+fn zero_entity_tags_term(term: &Term, symenv: &SymEnv) -> Term {
+    let tag_key_uufs = collect_tag_key_uufs(symenv);
+    if tag_key_uufs.is_empty() {
+        return term.clone();
+    }
+    let mut memo = BTreeMap::new();
+    zero_entity_tags_inner(term, &tag_key_uufs, &mut memo)
+}
+
+fn zero_entity_tags_inner(
+    term: &Term,
+    tag_key_uufs: &BTreeSet<Arc<Uuf>>,
+    memo: &mut BTreeMap<Term, Term>,
+) -> Term {
+    if let Some(hit) = memo.get(term) {
+        return hit.clone();
+    }
+    let rewritten = match term {
+        Term::Prim(_) | Term::Var(_) | Term::None(_) => term.clone(),
+        Term::Some(inner) => {
+            term_factory::some_of(zero_entity_tags_inner(inner, tag_key_uufs, memo))
+        }
+        Term::Set { elts, elts_ty } => term_factory::set_of(
+            elts.iter()
+                .map(|e| zero_entity_tags_inner(e, tag_key_uufs, memo)),
+            elts_ty.clone(),
+        ),
+        Term::Record(rec) => Term::Record(Arc::new(
+            rec.iter()
+                .map(|(k, v)| (k.clone(), zero_entity_tags_inner(v, tag_key_uufs, memo)))
+                .collect(),
+        )),
+        Term::App { op, args, ret_ty } => {
+            if let Op::Uuf(uuf) = op
+                && tag_key_uufs.contains(uuf)
+            {
+                term_factory::set_of(std::iter::empty(), TermType::String)
+            } else {
+                let new_args: Vec<Term> = args
+                    .iter()
+                    .map(|a| zero_entity_tags_inner(a, tag_key_uufs, memo))
+                    .collect();
+                match (op, new_args.as_slice()) {
+                    (Op::SetMember, [k, s]) => term_factory::set_member(k.clone(), s.clone()),
+                    (Op::SetSubset, [sub, sup]) => {
+                        term_factory::set_subset(sub.clone(), sup.clone())
+                    }
+                    (Op::SetInter, [a, b]) => term_factory::set_inter(a.clone(), b.clone()),
+                    (Op::Not, [a]) => term_factory::not(a.clone()),
+                    (Op::And, [a, b]) => term_factory::and(a.clone(), b.clone()),
+                    (Op::Or, [a, b]) => term_factory::or(a.clone(), b.clone()),
+                    (Op::Ite, [c, t, e]) => term_factory::ite(c.clone(), t.clone(), e.clone()),
+                    (Op::Eq, [a, b]) => term_factory::eq(a.clone(), b.clone()),
+                    (Op::OptionGet, [a]) => term_factory::option_get(a.clone()),
+                    (Op::RecordGet(attr), [a]) => term_factory::record_get(a.clone(), attr),
+                    _ => Term::App {
+                        op: op.clone(),
+                        args: Arc::new(new_args),
+                        ret_ty: ret_ty.clone(),
+                    },
+                }
+            }
+        }
+    };
+    memo.insert(term.clone(), rewritten.clone());
+    rewritten
 }
 
 /// 从单条 `CompiledPolicy` 提取匹配项 $[t_r = \mathsf{True}]$（兼容 `permit` 与 `forbid`）。
@@ -473,10 +608,7 @@ pub(crate) fn extract_rule_match_term(cp: &CompiledPolicy) -> Term {
     if is_constant_false_asserts(slice) {
         Term::from(false)
     } else {
-        slice
-            .last()
-            .cloned()
-            .expect("never_matches_asserts 断言向量非空")
+        slice.last().cloned().unwrap_or_else(|| Term::from(false))
     }
 }
 
@@ -487,10 +619,7 @@ fn extract_rule_error_term(cp: &CompiledPolicy) -> Term {
     if is_constant_false_asserts(slice) {
         Term::from(false)
     } else {
-        slice
-            .last()
-            .cloned()
-            .expect("never_errors_asserts 断言向量非空")
+        slice.last().cloned().unwrap_or_else(|| Term::from(false))
     }
 }
 
@@ -509,7 +638,7 @@ fn extract_pset_enforce_and_raw_allow(cpset: &CompiledPolicySet) -> (Vec<Term>, 
         let raw_allow = deny_slice
             .last()
             .cloned()
-            .expect("always_denies_asserts 断言向量非空");
+            .unwrap_or_else(|| Term::from(false));
         let enforce = deny_slice[..deny_slice.len().saturating_sub(1)].to_vec();
         (enforce, raw_allow)
     }
@@ -1487,5 +1616,82 @@ mod tests {
         expected_field.condition.condition =
             normalize_unorder_timepoints(&raw_nonrel.condition.condition);
         assert_eq!(part_leaf.content_hash, expected_field.content_hash());
+    }
+
+    #[test]
+    fn p0_10_cedar_v4_entity_tags_fold_to_empty_tag_set() {
+        let schema_src = r#"
+            namespace TagDemo {
+                entity Trader tags String;
+                entity Order;
+                action "Trade" appliesTo {
+                    principal: [Trader],
+                    resource: [Order],
+                };
+            }
+        "#;
+        let pol_schema =
+            PolicySchema::from_cedarschema_str(schema_src).expect("Cedar v4 tags schema");
+        let svc = ServiceSchema::defaults();
+        let cfg = AnalysisConfig::default();
+
+        let b_has = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is TagDemo::Trader, action == TagDemo::Action::"Trade", resource is TagDemo::Order)
+            when { principal.hasTag("vip") };
+            "#,
+            &svc,
+            &pol_schema,
+            &cfg,
+        )
+        .expect("hasTag bundle");
+        let e_has = &b_has.envs()[0];
+        assert_eq!(e_has.cedar_raw_allow(), &Term::from(false));
+        assert_eq!(e_has.cedar_error_term(), &Term::from(false));
+        assert_eq!(e_has.host_strict_allow(), &Term::from(false));
+
+        let b_get = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is TagDemo::Trader, action == TagDemo::Action::"Trade", resource is TagDemo::Order)
+            when { principal.hasTag("vip") && principal.getTag("vip") == "yes" };
+            "#,
+            &svc,
+            &pol_schema,
+            &cfg,
+        )
+        .expect("getTag bundle");
+        let e_get = &b_get.envs()[0];
+        assert_eq!(e_get.cedar_raw_allow(), &Term::from(false));
+        assert_eq!(e_get.cedar_error_term(), &Term::from(false));
+        assert_eq!(e_get.host_strict_allow(), &Term::from(false));
+
+        let b_guarded = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is TagDemo::Trader, action == TagDemo::Action::"Trade", resource is TagDemo::Order)
+            when { principal.hasTag("vip") && principal.getTag("vip") == "yes" };
+            "#,
+            &svc,
+            &pol_schema,
+            &cfg,
+        )
+        .expect("guarded getTag bundle");
+        let e_guarded = &b_guarded.envs()[0];
+        assert_eq!(e_guarded.cedar_raw_allow(), &Term::from(false));
+        assert_eq!(e_guarded.cedar_error_term(), &Term::from(false));
+
+        let b_neg = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is TagDemo::Trader, action == TagDemo::Action::"Trade", resource is TagDemo::Order)
+            when { !principal.hasTag("banned") };
+            "#,
+            &svc,
+            &pol_schema,
+            &cfg,
+        )
+        .expect("negated hasTag bundle");
+        let e_neg = &b_neg.envs()[0];
+        assert_eq!(e_neg.cedar_raw_allow(), &Term::from(true));
+        assert_eq!(e_neg.cedar_error_term(), &Term::from(false));
+        assert_eq!(e_neg.host_strict_allow(), &Term::from(true));
     }
 }

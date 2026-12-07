@@ -6,17 +6,20 @@ pub mod tier01;
 pub mod tier2;
 pub mod tier3;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cedar_policy::RequestEnv;
 use cedar_policy_core::validator::types::{Attributes, EntityKind, Type as ValType};
+use cedar_policy_symcc::op::Op;
 use cedar_policy_symcc::term::{Term, TermVar};
 use cedar_policy_symcc::term_type::TermType;
 use cedar_policy_symcc::{SymEnv, term_factory};
 use dogwood_language::temporal_ast::{AggExprKind, Condition, ConditionKind, Term as TemporalTerm};
 use dogwood_language::{
-    Arg as ProviderArg, EventFieldType, EventPin, EventPinRoot, EventSignature, ProviderField,
+    Arg as ProviderArg, EventFieldType, EventPin, EventPinRoot, EventSignature, Implementation,
+    ParamType, ProviderField,
 };
 use smol_str::SmolStr;
 
@@ -1952,18 +1955,13 @@ pub fn entity_eid_smt_checked(
     Some(format!("({sort}_eid {smt_expr})"))
 }
 
-pub fn entity_eid_smt(smt_expr: &str, sort: &str, index: &CedarScriptIndex) -> String {
-    if let Some(info) = index.entity_types_by_sort.get(sort)
-        && let Some(members) = &info.enum_members
-    {
-        let mut acc = smt_str(members.last().map(String::as_str).unwrap_or(""));
-        for (i, m) in members.iter().enumerate().rev().skip(1) {
-            let ctor = format!("{sort}_m{i}");
-            acc = format!("(ite (= {smt_expr} {ctor}) {} {acc})", smt_str(m));
-        }
-        return acc;
-    }
-    format!("({sort}_eid {smt_expr})")
+#[allow(dead_code)]
+pub(crate) fn entity_eid_smt(
+    smt_expr: &str,
+    sort: &str,
+    index: &CedarScriptIndex,
+) -> Option<String> {
+    entity_eid_smt_checked(smt_expr, sort, index)
 }
 
 fn bridge_bv64_to_int(
@@ -2139,6 +2137,452 @@ fn resolve_anchored_path(
     resolve_cedar_term_to_symval(val_smt, val_sort, &ap.val_ty, pres, index, em, bv_cache)
 }
 
+const MAX_DERIVED_ENTITY_DEPTH: usize = 8;
+const MAX_DERIVED_ENTITY_PAIRS: usize = 64;
+const MAX_SHARED_STORE_ACKERMANN_PAIRS: usize = 256;
+
+#[derive(Debug, Clone)]
+struct DerivedEntityPair {
+    guard: String,
+    ety: String,
+    l_expr: String,
+    r_expr: String,
+}
+
+#[derive(Debug, Clone)]
+struct SideEntityTerm {
+    guard: String,
+    ety: String,
+    expr: String,
+    sort: String,
+    lit_eid: Option<String>,
+}
+
+fn combine_smt_guards(a: &str, b: &str) -> String {
+    match (a, b) {
+        ("true", other) | (other, "true") => other.to_string(),
+        (x, y) if x == y => x.to_string(),
+        (x, y) => format!("(and {x} {y})"),
+    }
+}
+
+fn assert_guarded(em: &mut SmtEmitter, guard: &str, expr: String) {
+    if expr == "true" {
+        return;
+    }
+    if guard == "true" {
+        em.assert(expr);
+    } else {
+        em.assert(format!("(=> {guard} {expr})"));
+    }
+}
+
+fn note_unsupported_residual_tag_uufs(
+    index: &CedarScriptIndex,
+    side_label: &str,
+    em: &mut SmtEmitter,
+) {
+    for uuf_id in index.uufs_by_id.keys() {
+        if uuf_id.starts_with("tagKeys[") || uuf_id.starts_with("tagVals[") {
+            em.note_unsupported(format!(
+                "{side_label} Cedar 符号索引包含未消除的标签 UUF `{uuf_id}`（上游 EntityRecord 不支持标签）"
+            ));
+        }
+    }
+}
+
+fn term_entity_uuf_depth(term: &Term, memo: &mut BTreeMap<Term, usize>) -> usize {
+    if let Some(&depth) = memo.get(term) {
+        return depth;
+    }
+    let depth = match term {
+        Term::Prim(_) | Term::Var(_) | Term::None(_) => 0,
+        Term::Some(inner) => term_entity_uuf_depth(inner, memo),
+        Term::Set { elts, .. } => elts
+            .iter()
+            .map(|e| term_entity_uuf_depth(e, memo))
+            .max()
+            .unwrap_or(0),
+        Term::Record(rec) => rec
+            .values()
+            .map(|v| term_entity_uuf_depth(v, memo))
+            .max()
+            .unwrap_or(0),
+        Term::App { op, args, .. } => {
+            let child_max = args
+                .iter()
+                .map(|a| term_entity_uuf_depth(a, memo))
+                .max()
+                .unwrap_or(0);
+            let is_entity_uuf = matches!(
+                op,
+                Op::Uuf(uuf)
+                    if uuf.id.starts_with("attrs[")
+                        || uuf.id.starts_with("ancs[")
+                        || uuf.id.starts_with("tagKeys[")
+                        || uuf.id.starts_with("tagVals[")
+            );
+            if is_entity_uuf {
+                child_max.saturating_add(1)
+            } else {
+                child_max
+            }
+        }
+    };
+    memo.insert(term.clone(), depth);
+    depth
+}
+
+fn collect_env_entity_uuf_depth(env: &CompiledEnvBundle) -> usize {
+    let mut memo = BTreeMap::new();
+    let mut max_depth = 0usize;
+    for t in env.enforce_terms() {
+        max_depth = max_depth.max(term_entity_uuf_depth(t, &mut memo));
+    }
+    max_depth = max_depth.max(term_entity_uuf_depth(env.cedar_raw_allow(), &mut memo));
+    max_depth = max_depth.max(term_entity_uuf_depth(env.cedar_error_term(), &mut memo));
+    for r in env.compiled_rules() {
+        max_depth = max_depth.max(term_entity_uuf_depth(&r.error_term, &mut memo));
+    }
+    max_depth
+}
+
+fn entity_has_any_uuf(index: &CedarScriptIndex, ety: &str) -> bool {
+    let attrs_key = format!("attrs[{ety}]");
+    if index.uufs_by_id.contains_key(&attrs_key) {
+        return true;
+    }
+    let ancs_prefix = format!("ancs[{ety}, ");
+    index
+        .uufs_by_id
+        .keys()
+        .any(|k| k.starts_with(&ancs_prefix) && k.ends_with(']'))
+}
+
+fn entity_schema_ancestors_match(
+    lhs_env: &CompiledEnvBundle,
+    rhs_env: &CompiledEnvBundle,
+    ety: &str,
+) -> bool {
+    let l_ancs: Option<BTreeSet<String>> = lhs_env
+        .symenv()
+        .entities
+        .iter()
+        .find(|(k, _)| k.to_string() == ety)
+        .map(|(_, d)| d.ancestors.keys().map(ToString::to_string).collect());
+    let r_ancs: Option<BTreeSet<String>> = rhs_env
+        .symenv()
+        .entities
+        .iter()
+        .find(|(k, _)| k.to_string() == ety)
+        .map(|(_, d)| d.ancestors.keys().map(ToString::to_string).collect());
+    l_ancs == r_ancs
+}
+
+fn entity_sort_for_type<'a>(index: &'a CedarScriptIndex, ety: &str) -> Option<&'a str> {
+    index
+        .entity_types_by_sort
+        .iter()
+        .find(|(_, info)| info.cedar_type == ety)
+        .map(|(sort, _)| sort.as_str())
+}
+
+fn extract_side_entities_from_value(
+    expr: &str,
+    sort: &str,
+    ty: &TermType,
+    index: &CedarScriptIndex,
+    guard: &str,
+    out: &mut Vec<SideEntityTerm>,
+    em: &mut SmtEmitter,
+) {
+    match ty {
+        TermType::Option { ty: inner } => {
+            if let Some(inner_sort) = unwrap_option_sort(sort) {
+                let is_some = format!("((_ is some) {expr})");
+                let inner_guard = combine_smt_guards(guard, &is_some);
+                extract_side_entities_from_value(
+                    &format!("(val {expr})"),
+                    inner_sort,
+                    inner,
+                    index,
+                    &inner_guard,
+                    out,
+                    em,
+                );
+            }
+        }
+        TermType::Entity { ety } => {
+            out.push(SideEntityTerm {
+                guard: guard.to_string(),
+                ety: ety.to_string(),
+                expr: expr.to_string(),
+                sort: sort.to_string(),
+                lit_eid: None,
+            });
+        }
+        TermType::Record { rty } => {
+            if rty.is_empty() {
+                return;
+            }
+            let Some(rec_info) = index.record_types_by_sort.get(sort) else {
+                return;
+            };
+            if rec_info.fields.len() != rty.len() {
+                return;
+            }
+            for (i, ((_, fty), (_, fsort))) in rty.iter().zip(rec_info.fields.iter()).enumerate() {
+                let sel = format!("({sort}_a{i} {expr})");
+                extract_side_entities_from_value(&sel, fsort, fty, index, guard, out, em);
+            }
+        }
+        TermType::Set { ty: elem_ty } if term_type_contains_entity(elem_ty) => {
+            let is_closed_enum = matches!(elem_ty.as_ref(), TermType::Entity { ety } if {
+                unwrap_set_sort(sort)
+                    .and_then(|es| index.entity_types_by_sort.get(es))
+                    .is_some_and(|info| info.cedar_type == ety.to_string() && info.enum_members.is_some())
+            });
+            if !is_closed_enum {
+                em.note_unsupported(format!("共享实体存储桥接暂不支持开放实体集合属性 `{sort}`"));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_side_entity_terms(
+    env: &CompiledEnvBundle,
+    plan: &CedarAnchorPlan,
+    index: &CedarScriptIndex,
+    literal_entities: &BTreeSet<(String, String)>,
+    max_uuf_depth: usize,
+    em: &mut SmtEmitter,
+) -> BTreeMap<String, Vec<SideEntityTerm>> {
+    let mut by_ty: BTreeMap<String, Vec<SideEntityTerm>> = BTreeMap::new();
+    let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut worklist: VecDeque<(SideEntityTerm, usize, bool)> = VecDeque::new();
+    let mut derived_count = 0usize;
+
+    let enqueue = |term: SideEntityTerm,
+                   depth: usize,
+                   is_root: bool,
+                   seen: &mut BTreeSet<(String, String, String)>,
+                   worklist: &mut VecDeque<(SideEntityTerm, usize, bool)>,
+                   derived_count: &mut usize,
+                   em: &mut SmtEmitter| {
+        let key = (term.ety.clone(), term.expr.clone(), term.guard.clone());
+        if !seen.insert(key) {
+            return;
+        }
+        if !is_root && depth > 0 {
+            *derived_count += 1;
+            if *derived_count > MAX_DERIVED_ENTITY_PAIRS {
+                em.note_unsupported(format!(
+                    "共享实体存储桥接派生实体数量超过上限 {MAX_DERIVED_ENTITY_PAIRS}"
+                ));
+                return;
+            }
+        }
+        worklist.push_back((term, depth, is_root));
+    };
+
+    if let Some((ps, psort)) = index.var_smt(&plan.principal_var) {
+        enqueue(
+            SideEntityTerm {
+                guard: "true".to_string(),
+                ety: plan.principal_ty.clone(),
+                expr: ps.to_string(),
+                sort: psort.to_string(),
+                lit_eid: None,
+            },
+            0,
+            true,
+            &mut seen,
+            &mut worklist,
+            &mut derived_count,
+            em,
+        );
+    }
+    if let Some((rs, rsort)) = index.var_smt(&plan.resource_var) {
+        enqueue(
+            SideEntityTerm {
+                guard: "true".to_string(),
+                ety: plan.resource_ty.clone(),
+                expr: rs.to_string(),
+                sort: rsort.to_string(),
+                lit_eid: None,
+            },
+            0,
+            true,
+            &mut seen,
+            &mut worklist,
+            &mut derived_count,
+            em,
+        );
+    }
+    for (ety, eid) in literal_entities {
+        if let (Some(es), Some(esort)) = (
+            entity_literal_smt(ety, eid, index),
+            entity_sort_for_type(index, ety),
+        ) {
+            enqueue(
+                SideEntityTerm {
+                    guard: "true".to_string(),
+                    ety: ety.clone(),
+                    expr: es,
+                    sort: esort.to_string(),
+                    lit_eid: Some(eid.clone()),
+                },
+                0,
+                true,
+                &mut seen,
+                &mut worklist,
+                &mut derived_count,
+                em,
+            );
+        }
+    }
+    for info in index.entity_types_by_sort.values() {
+        if is_action_entity_type(&info.cedar_type) {
+            continue;
+        }
+        if let Some(members) = &info.enum_members {
+            for m in members {
+                if let Some(es) = entity_literal_smt(&info.cedar_type, m, index) {
+                    enqueue(
+                        SideEntityTerm {
+                            guard: "true".to_string(),
+                            ety: info.cedar_type.clone(),
+                            expr: es,
+                            sort: info.smt_sort.clone(),
+                            lit_eid: Some(m.clone()),
+                        },
+                        0,
+                        true,
+                        &mut seen,
+                        &mut worklist,
+                        &mut derived_count,
+                        em,
+                    );
+                }
+            }
+        }
+    }
+    let mut anchored_extracted = Vec::new();
+    for (path, ap) in &plan.context_paths {
+        if path
+            .first()
+            .is_some_and(|k| is_hoisted_context_attr(k) || plan.leaf_vars.contains_key(k))
+        {
+            continue;
+        }
+        let Some((vs, vsort)) = index.var_smt(&ap.val_var) else {
+            continue;
+        };
+        let guard = ap
+            .pres_var
+            .as_deref()
+            .and_then(|v| index.var_smt(v))
+            .map(|(s, _)| s)
+            .unwrap_or("true");
+        extract_side_entities_from_value(
+            vs,
+            vsort,
+            &ap.val_ty,
+            index,
+            guard,
+            &mut anchored_extracted,
+            em,
+        );
+    }
+    for t in anchored_extracted.drain(..) {
+        enqueue(
+            t,
+            0,
+            false,
+            &mut seen,
+            &mut worklist,
+            &mut derived_count,
+            em,
+        );
+    }
+    for (path, ap) in &plan.scope_paths {
+        let Some((vs, vsort)) = index.var_smt(&ap.val_var) else {
+            continue;
+        };
+        let guard = ap
+            .pres_var
+            .as_deref()
+            .and_then(|v| index.var_smt(v))
+            .map(|(s, _)| s)
+            .unwrap_or("true");
+        let depth = usize::from(path.len() >= 2);
+        extract_side_entities_from_value(
+            vs,
+            vsort,
+            &ap.val_ty,
+            index,
+            guard,
+            &mut anchored_extracted,
+            em,
+        );
+        for t in anchored_extracted.drain(..) {
+            enqueue(
+                t,
+                depth,
+                false,
+                &mut seen,
+                &mut worklist,
+                &mut derived_count,
+                em,
+            );
+        }
+    }
+
+    while let Some((term, depth, _is_root)) = worklist.pop_front() {
+        by_ty
+            .entry(term.ety.clone())
+            .or_default()
+            .push(term.clone());
+        if depth >= max_uuf_depth || is_action_entity_type(&term.ety) {
+            continue;
+        }
+        let attrs_key = format!("attrs[{}]", term.ety);
+        let (Some(uuf), Some(attrs_ty)) = (
+            index.uufs_by_id.get(&attrs_key),
+            lookup_entity_attrs_term_type(env, &term.ety),
+        ) else {
+            continue;
+        };
+        let attrs_expr = format!("({} {})", uuf.smt_name, term.expr);
+        let mut next_terms = Vec::new();
+        extract_side_entities_from_value(
+            &attrs_expr,
+            &uuf.ret_sort,
+            &attrs_ty,
+            index,
+            &term.guard,
+            &mut next_terms,
+            em,
+        );
+        for nt in next_terms {
+            enqueue(
+                nt,
+                depth + 1,
+                false,
+                &mut seen,
+                &mut worklist,
+                &mut derived_count,
+                em,
+            );
+            if derived_count > MAX_DERIVED_ENTITY_PAIRS {
+                break;
+            }
+        }
+    }
+    by_ty
+}
+
 /// 强制双策略查询的 `lhs` 与 `rhs` 两个 Cedar 块共享同一原始请求（`principal`、`resource`、基础 `context` 与实体属性/祖先）。
 #[allow(clippy::too_many_arguments)]
 pub fn emit_dual_side_cedar_bridge(
@@ -2153,6 +2597,9 @@ pub fn emit_dual_side_cedar_bridge(
     literal_entities: &BTreeSet<(String, String)>,
     em: &mut SmtEmitter,
 ) {
+    note_unsupported_residual_tag_uufs(lhs_idx, "左侧", em);
+    note_unsupported_residual_tag_uufs(rhs_idx, "右侧", em);
+
     if let (Some(lc), Some(rc)) = (
         lhs_bridge.context_smt.as_deref(),
         rhs_bridge.context_smt.as_deref(),
@@ -2188,53 +2635,58 @@ pub fn emit_dual_side_cedar_bridge(
     }
     check_dual_context_schema_compat(lhs_env, lhs_plan, rhs_env, rhs_plan, em);
 
-    // 收集各实体类型的候选跨块句柄对 `(lhs_smt, rhs_smt)`（含字面实体、枚举成员与作用域实体）。
-    let mut candidates_by_ty: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    let mut push_cand = |ety: &str, l: String, r: String| {
+    let max_uuf_depth =
+        collect_env_entity_uuf_depth(lhs_env).max(collect_env_entity_uuf_depth(rhs_env));
+    if max_uuf_depth > MAX_DERIVED_ENTITY_DEPTH {
+        em.note_unsupported(format!(
+            "双侧 Cedar 派生实体解引用深度 {max_uuf_depth} 超过有界桥接上限 {MAX_DERIVED_ENTITY_DEPTH}"
+        ));
+    }
+    let eff_max_depth = max_uuf_depth.min(MAX_DERIVED_ENTITY_DEPTH);
+
+    // 收集各实体类型的候选跨块句柄对 `(guard, lhs_smt, rhs_smt)`（含字面实体、枚举成员、作用域实体及派生实体）。
+    let mut candidates_by_ty: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
+    let mut push_cand = |ety: &str, guard: String, l: String, r: String| {
         let entry = candidates_by_ty.entry(ety.to_string()).or_default();
-        let pair = (l, r);
-        if !entry.contains(&pair) {
-            entry.push(pair);
+        let triple = (guard, l, r);
+        if !entry.contains(&triple) {
+            entry.push(triple);
         }
     };
-    if lhs_plan.principal_ty == rhs_plan.principal_ty
-        && let (Some((ls, _)), Some((rs, _))) = (
-            lhs_idx.var_smt(&lhs_plan.principal_var),
-            rhs_idx.var_smt(&rhs_plan.principal_var),
-        )
-    {
-        push_cand(&lhs_plan.principal_ty, ls.to_string(), rs.to_string());
-    }
-    if lhs_plan.resource_ty == rhs_plan.resource_ty
-        && let (Some((ls, _)), Some((rs, _))) = (
-            lhs_idx.var_smt(&lhs_plan.resource_var),
-            rhs_idx.var_smt(&rhs_plan.resource_var),
-        )
-    {
-        push_cand(&lhs_plan.resource_ty, ls.to_string(), rs.to_string());
-    }
-    for (ety, eid) in literal_entities {
-        if let (Some(ls), Some(rs)) = (
-            entity_literal_smt(ety, eid, lhs_idx),
-            entity_literal_smt(ety, eid, rhs_idx),
-        ) {
-            push_cand(ety, ls, rs);
+
+    let mut worklist: VecDeque<(DerivedEntityPair, usize, bool, bool)> = VecDeque::new();
+    let mut seen_pairs: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+    let mut derived_count = 0usize;
+    let enqueue_pair = |pair: DerivedEntityPair,
+                        depth: usize,
+                        is_root: bool,
+                        attrs_bridged: bool,
+                        seen_pairs: &mut BTreeSet<(String, String, String, String)>,
+                        worklist: &mut VecDeque<(DerivedEntityPair, usize, bool, bool)>,
+                        derived_count: &mut usize,
+                        em: &mut SmtEmitter| {
+        let key = (
+            pair.ety.clone(),
+            pair.l_expr.clone(),
+            pair.r_expr.clone(),
+            pair.guard.clone(),
+        );
+        if !seen_pairs.insert(key) {
+            return;
         }
-    }
-    for info in lhs_idx.entity_types_by_sort.values() {
-        if let Some(members) = &info.enum_members {
-            for m in members {
-                if let (Some(ls), Some(rs)) = (
-                    entity_literal_smt(&info.cedar_type, m, lhs_idx),
-                    entity_literal_smt(&info.cedar_type, m, rhs_idx),
-                ) {
-                    push_cand(&info.cedar_type, ls, rs);
-                }
+        if !is_root && depth > 0 {
+            *derived_count += 1;
+            if *derived_count > MAX_DERIVED_ENTITY_PAIRS {
+                em.note_unsupported(format!(
+                    "双侧 Cedar 派生实体桥接对数量超过上限 {MAX_DERIVED_ENTITY_PAIRS}"
+                ));
+                return;
             }
         }
-    }
+        worklist.push_back((pair, depth, is_root, attrs_bridged));
+    };
 
-    // 对齐共享的非提升 context 叶路径与 scope 路径（直接递归桥接 Cedar SMT 值，覆盖 Record/Option/Set/Ext）。
+    // 对齐共享的非提升 context 叶路径与 scope 路径，并收集其中出现的实体句柄对。
     let is_lhs_hoisted_path = |path: &[String]| {
         path.first()
             .is_some_and(|k| is_hoisted_context_attr(k) || lhs_plan.leaf_vars.contains_key(k))
@@ -2243,6 +2695,7 @@ pub fn emit_dual_side_cedar_bridge(
         path.first()
             .is_some_and(|k| is_hoisted_context_attr(k) || rhs_plan.leaf_vars.contains_key(k))
     };
+    let mut discovered = Vec::new();
     for path in &lhs_plan.base_context_leaf_paths {
         if is_lhs_hoisted_path(path) {
             continue;
@@ -2252,7 +2705,19 @@ pub fn emit_dual_side_cedar_bridge(
             rhs_plan.context_paths.get(path),
         ) {
             (Some(lap), Some(rap)) => {
-                bridge_anchored_path_pair(lap, lhs_idx, rap, rhs_idx, em);
+                bridge_anchored_path_pair(lap, lhs_idx, rap, rhs_idx, em, Some(&mut discovered));
+                for pair in discovered.drain(..) {
+                    enqueue_pair(
+                        pair,
+                        0,
+                        false,
+                        false,
+                        &mut seen_pairs,
+                        &mut worklist,
+                        &mut derived_count,
+                        em,
+                    );
+                }
             }
             (Some(_), None) => {
                 em.note_unsupported(format!(
@@ -2276,24 +2741,84 @@ pub fn emit_dual_side_cedar_bridge(
     }
     for (path, lap) in &lhs_plan.scope_paths {
         if let Some(rap) = rhs_plan.scope_paths.get(path) {
-            bridge_anchored_path_pair(lap, lhs_idx, rap, rhs_idx, em);
+            bridge_anchored_path_pair(lap, lhs_idx, rap, rhs_idx, em, Some(&mut discovered));
+            let depth = usize::from(path.len() >= 2);
+            for pair in discovered.drain(..) {
+                enqueue_pair(
+                    pair,
+                    depth,
+                    false,
+                    false,
+                    &mut seen_pairs,
+                    &mut worklist,
+                    &mut derived_count,
+                    em,
+                );
+            }
         }
     }
 
-    // 对齐 principal、resource 与全部策略字面实体的祖先集合和完整属性记录。
+    // 桥接 principal / resource 的完整属性记录锚点，并提取其深度 1 的派生实体属性（如 `principal.manager`）。
+    let p_attrs_bridged = bridge_entity_attrs_var_pair(
+        lhs_plan.principal_attrs_var.as_ref(),
+        lhs_idx,
+        rhs_plan.principal_attrs_var.as_ref(),
+        rhs_idx,
+        em,
+        Some(&mut discovered),
+    );
+    for pair in discovered.drain(..) {
+        enqueue_pair(
+            pair,
+            1,
+            false,
+            false,
+            &mut seen_pairs,
+            &mut worklist,
+            &mut derived_count,
+            em,
+        );
+    }
+    let r_attrs_bridged = bridge_entity_attrs_var_pair(
+        lhs_plan.resource_attrs_var.as_ref(),
+        lhs_idx,
+        rhs_plan.resource_attrs_var.as_ref(),
+        rhs_idx,
+        em,
+        Some(&mut discovered),
+    );
+    for pair in discovered.drain(..) {
+        enqueue_pair(
+            pair,
+            1,
+            false,
+            false,
+            &mut seen_pairs,
+            &mut worklist,
+            &mut derived_count,
+            em,
+        );
+    }
+
     if lhs_plan.principal_ty == rhs_plan.principal_ty
         && let (Some((ls, _)), Some((rs, _))) = (
             lhs_idx.var_smt(&lhs_plan.principal_var),
             rhs_idx.var_smt(&rhs_plan.principal_var),
         )
     {
-        bridge_entity_ancestors_for_pair(
-            ls,
-            rs,
-            &lhs_plan.principal_ty,
-            lhs_idx,
-            rhs_idx,
-            &candidates_by_ty,
+        enqueue_pair(
+            DerivedEntityPair {
+                guard: "true".to_string(),
+                ety: lhs_plan.principal_ty.clone(),
+                l_expr: ls.to_string(),
+                r_expr: rs.to_string(),
+            },
+            0,
+            true,
+            p_attrs_bridged,
+            &mut seen_pairs,
+            &mut worklist,
+            &mut derived_count,
             em,
         );
     }
@@ -2303,48 +2828,375 @@ pub fn emit_dual_side_cedar_bridge(
             rhs_idx.var_smt(&rhs_plan.resource_var),
         )
     {
-        bridge_entity_ancestors_for_pair(
-            ls,
-            rs,
-            &lhs_plan.resource_ty,
-            lhs_idx,
-            rhs_idx,
-            &candidates_by_ty,
+        enqueue_pair(
+            DerivedEntityPair {
+                guard: "true".to_string(),
+                ety: lhs_plan.resource_ty.clone(),
+                l_expr: ls.to_string(),
+                r_expr: rs.to_string(),
+            },
+            0,
+            true,
+            r_attrs_bridged,
+            &mut seen_pairs,
+            &mut worklist,
+            &mut derived_count,
             em,
         );
     }
-    bridge_entity_attrs_var_pair(
-        lhs_plan.principal_attrs_var.as_ref(),
+    for (ety, eid) in literal_entities {
+        if let (Some(ls), Some(rs)) = (
+            entity_literal_smt(ety, eid, lhs_idx),
+            entity_literal_smt(ety, eid, rhs_idx),
+        ) {
+            enqueue_pair(
+                DerivedEntityPair {
+                    guard: "true".to_string(),
+                    ety: ety.clone(),
+                    l_expr: ls,
+                    r_expr: rs,
+                },
+                0,
+                true,
+                false,
+                &mut seen_pairs,
+                &mut worklist,
+                &mut derived_count,
+                em,
+            );
+        }
+    }
+    for info in lhs_idx.entity_types_by_sort.values() {
+        if let Some(members) = &info.enum_members {
+            let need_uuf = !is_action_entity_type(&info.cedar_type)
+                && (entity_has_any_uuf(lhs_idx, &info.cedar_type)
+                    || entity_has_any_uuf(rhs_idx, &info.cedar_type));
+            for m in members {
+                if let (Some(ls), Some(rs)) = (
+                    entity_literal_smt(&info.cedar_type, m, lhs_idx),
+                    entity_literal_smt(&info.cedar_type, m, rhs_idx),
+                ) {
+                    push_cand(&info.cedar_type, "true".to_string(), ls.clone(), rs.clone());
+                    if need_uuf {
+                        enqueue_pair(
+                            DerivedEntityPair {
+                                guard: "true".to_string(),
+                                ety: info.cedar_type.clone(),
+                                l_expr: ls,
+                                r_expr: rs,
+                            },
+                            0,
+                            false,
+                            false,
+                            &mut seen_pairs,
+                            &mut worklist,
+                            &mut derived_count,
+                            em,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 有界 BFS 递归桥接派生实体的 `attrs[*]`，同时补全跨 sort `ancs[*]` 所需的候选实体集合。
+    let mut ancs_targets: Vec<(DerivedEntityPair, usize, bool)> = Vec::new();
+    while let Some((pair, depth, is_root, attrs_bridged)) = worklist.pop_front() {
+        push_cand(
+            &pair.ety,
+            pair.guard.clone(),
+            pair.l_expr.clone(),
+            pair.r_expr.clone(),
+        );
+        if !attrs_bridged && !is_action_entity_type(&pair.ety) && (is_root || depth < eff_max_depth)
+        {
+            let attrs_key = format!("attrs[{}]", pair.ety);
+            if let (Some(lty), Some(rty)) = (
+                lookup_entity_attrs_term_type(lhs_env, &pair.ety),
+                lookup_entity_attrs_term_type(rhs_env, &pair.ety),
+            ) {
+                if let (Some(lu), Some(ru)) = (
+                    lhs_idx.uufs_by_id.get(&attrs_key),
+                    rhs_idx.uufs_by_id.get(&attrs_key),
+                ) {
+                    let l_expr = format!("({} {})", lu.smt_name, pair.l_expr);
+                    let r_expr = format!("({} {})", ru.smt_name, pair.r_expr);
+                    let mut next_entities = Vec::new();
+                    if let Some(eq) = bridge_smt_values_inner(
+                        &l_expr,
+                        &lu.ret_sort,
+                        &lty,
+                        lhs_idx,
+                        &r_expr,
+                        &ru.ret_sort,
+                        &rty,
+                        rhs_idx,
+                        em,
+                        &pair.guard,
+                        Some(&mut next_entities),
+                    ) {
+                        assert_guarded(em, &pair.guard, eq);
+                    }
+                    if depth < eff_max_depth {
+                        for next in next_entities {
+                            enqueue_pair(
+                                next,
+                                depth + 1,
+                                false,
+                                false,
+                                &mut seen_pairs,
+                                &mut worklist,
+                                &mut derived_count,
+                                em,
+                            );
+                            if derived_count > MAX_DERIVED_ENTITY_PAIRS {
+                                break;
+                            }
+                        }
+                    }
+                } else if lty != rty {
+                    em.note_unsupported(format!(
+                        "双侧实体 `{}` 属性记录类型不一致（{lty:?} vs {rty:?}），无法无损桥接",
+                        pair.ety
+                    ));
+                }
+            }
+        }
+        ancs_targets.push((pair, depth, is_root));
+    }
+
+    for (pair, depth, is_root) in &ancs_targets {
+        if *is_root || *depth < eff_max_depth {
+            let eqs = collect_entity_ancestors_eqs_guarded(
+                &pair.l_expr,
+                &pair.r_expr,
+                &pair.ety,
+                lhs_env,
+                lhs_idx,
+                rhs_env,
+                rhs_idx,
+                &candidates_by_ty,
+                *is_root,
+                em,
+            );
+            for eq in eqs {
+                assert_guarded(em, &pair.guard, eq);
+            }
+        }
+    }
+}
+
+/// 跨不同请求块桥接同一实体存储（对齐字面实体、枚举成员及有界深度内任意同 UID 实体/派生实体的祖先与属性，不强制主体或资源相等）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_shared_entity_store_bridge(
+    lhs_env: &CompiledEnvBundle,
+    lhs_plan: &CedarAnchorPlan,
+    lhs_idx: &CedarScriptIndex,
+    lhs_bridge: &CedarBridge,
+    rhs_env: &CompiledEnvBundle,
+    rhs_plan: &CedarAnchorPlan,
+    rhs_idx: &CedarScriptIndex,
+    rhs_bridge: &CedarBridge,
+    literal_entities: &BTreeSet<(String, String)>,
+    em: &mut SmtEmitter,
+) {
+    note_unsupported_residual_tag_uufs(lhs_idx, "左侧", em);
+    note_unsupported_residual_tag_uufs(rhs_idx, "右侧", em);
+
+    let max_uuf_depth =
+        collect_env_entity_uuf_depth(lhs_env).max(collect_env_entity_uuf_depth(rhs_env));
+    if max_uuf_depth > MAX_DERIVED_ENTITY_DEPTH {
+        em.note_unsupported(format!(
+            "共享实体存储桥接派生实体解引用深度 {max_uuf_depth} 超过上限 {MAX_DERIVED_ENTITY_DEPTH}"
+        ));
+    }
+    let eff_max_depth = max_uuf_depth.min(MAX_DERIVED_ENTITY_DEPTH);
+
+    let lhs_terms = collect_side_entity_terms(
+        lhs_env,
+        lhs_plan,
         lhs_idx,
-        rhs_plan.principal_attrs_var.as_ref(),
-        rhs_idx,
+        literal_entities,
+        eff_max_depth,
         em,
     );
-    bridge_entity_attrs_var_pair(
-        lhs_plan.resource_attrs_var.as_ref(),
-        lhs_idx,
-        rhs_plan.resource_attrs_var.as_ref(),
+    let rhs_terms = collect_side_entity_terms(
+        rhs_env,
+        rhs_plan,
         rhs_idx,
+        literal_entities,
+        eff_max_depth,
         em,
     );
 
+    let mut candidates_by_ty: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
+    let mut uncond_lits: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut push_cand = |ety: &str, l: String, r: String| {
+        let entry = candidates_by_ty.entry(ety.to_string()).or_default();
+        let triple = ("true".to_string(), l, r);
+        if !entry.contains(&triple) {
+            entry.push(triple);
+        }
+    };
     for (ety, eid) in literal_entities {
-        let (Some(ls), Some(rs)) = (
+        if let (Some(ls), Some(rs)) = (
             entity_literal_smt(ety, eid, lhs_idx),
             entity_literal_smt(ety, eid, rhs_idx),
-        ) else {
-            continue;
-        };
-        bridge_entity_ancestors_for_pair(&ls, &rs, ety, lhs_idx, rhs_idx, &candidates_by_ty, em);
-        let attrs_key = format!("attrs[{ety}]");
-        if let (Some(lty), Some(rty)) = (
-            lookup_entity_attrs_term_type(lhs_env, ety),
-            lookup_entity_attrs_term_type(rhs_env, ety),
         ) {
-            if let (Some(lu), Some(ru)) = (
-                lhs_idx.uufs_by_id.get(&attrs_key),
-                rhs_idx.uufs_by_id.get(&attrs_key),
-            ) {
+            push_cand(ety, ls, rs);
+            uncond_lits
+                .entry(ety.clone())
+                .or_default()
+                .insert(eid.clone());
+        }
+    }
+    for info in lhs_idx.entity_types_by_sort.values() {
+        if let Some(members) = &info.enum_members {
+            for m in members {
+                if let (Some(ls), Some(rs)) = (
+                    entity_literal_smt(&info.cedar_type, m, lhs_idx),
+                    entity_literal_smt(&info.cedar_type, m, rhs_idx),
+                ) {
+                    push_cand(&info.cedar_type, ls, rs);
+                    if !is_action_entity_type(&info.cedar_type) {
+                        uncond_lits
+                            .entry(info.cedar_type.clone())
+                            .or_default()
+                            .insert(m.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ackermann_pairs = 0usize;
+    let push_cross_anc_members = |ety: &str,
+                                  l_smt: &str,
+                                  r_smt: &str,
+                                  prem: &str,
+                                  eqs: &mut Vec<String>,
+                                  ackermann_pairs: &mut usize,
+                                  em: &mut SmtEmitter| {
+        let prefix = format!("ancs[{ety}, ");
+        for (uuf_id, l_uuf) in &lhs_idx.uufs_by_id {
+            let Some(anc_ety) = uuf_id
+                .strip_prefix(&prefix)
+                .and_then(|s| s.strip_suffix(']'))
+            else {
+                continue;
+            };
+            let Some(r_uuf) = rhs_idx.uufs_by_id.get(uuf_id) else {
+                continue;
+            };
+            if l_uuf.ret_sort == r_uuf.ret_sort {
+                continue;
+            }
+            let (Some(l_ancs), Some(r_ancs)) = (lhs_terms.get(anc_ety), rhs_terms.get(anc_ety))
+            else {
+                continue;
+            };
+            let l_set = format!("({} {l_smt})", l_uuf.smt_name);
+            let r_set = format!("({} {r_smt})", r_uuf.smt_name);
+            let shared_lits = uncond_lits.get(anc_ety);
+            for la in l_ancs {
+                if la
+                    .lit_eid
+                    .as_ref()
+                    .is_some_and(|e| shared_lits.is_some_and(|s| s.contains(e)))
+                {
+                    continue;
+                }
+                for ra in r_ancs {
+                    if ra
+                        .lit_eid
+                        .as_ref()
+                        .is_some_and(|e| shared_lits.is_some_and(|s| s.contains(e)))
+                    {
+                        continue;
+                    }
+                    if let (Some(lk), Some(rk)) = (&la.lit_eid, &ra.lit_eid)
+                        && lk != rk
+                    {
+                        continue;
+                    }
+                    *ackermann_pairs += 1;
+                    if *ackermann_pairs > MAX_SHARED_STORE_ACKERMANN_PAIRS {
+                        em.note_unsupported(format!(
+                            "共享实体存储 Ackermann 同余对数量超过上限 {MAX_SHARED_STORE_ACKERMANN_PAIRS}"
+                        ));
+                        return;
+                    }
+                    let (Some(le), Some(re)) = (
+                        entity_eid_smt_checked(&la.expr, &la.sort, lhs_idx),
+                        entity_eid_smt_checked(&ra.expr, &ra.sort, rhs_idx),
+                    ) else {
+                        em.note_unsupported(format!(
+                            "枚举实体 `{anc_ety}` 包含超出 SMT-LIB 2.6/2.7 范围 (> 0x2FFFF) 的成员 EID"
+                        ));
+                        continue;
+                    };
+                    let cond = combine_smt_guards(
+                        prem,
+                        &combine_smt_guards(
+                            &combine_smt_guards(&la.guard, &ra.guard),
+                            &format!("(= {le} {re})"),
+                        ),
+                    );
+                    let mem_eq = format!(
+                        "(= (set.member {} {l_set}) (set.member {} {r_set}))",
+                        la.expr, ra.expr
+                    );
+                    if cond == "true" {
+                        eqs.push(mem_eq);
+                    } else {
+                        eqs.push(format!("(=> {cond} {mem_eq})"));
+                    }
+                }
+            }
+        }
+    };
+
+    // 1. 无条件桥接双侧共享的字面实体与封闭枚举成员。
+    for (ety, eids) in &uncond_lits {
+        let is_lit_root = literal_entities.iter().any(|(t, _)| t == ety);
+        if !is_lit_root && !entity_has_any_uuf(lhs_idx, ety) && !entity_has_any_uuf(rhs_idx, ety) {
+            continue;
+        }
+        let attrs_key = format!("attrs[{ety}]");
+        for eid in eids {
+            let (Some(ls), Some(rs)) = (
+                entity_literal_smt(ety, eid, lhs_idx),
+                entity_literal_smt(ety, eid, rhs_idx),
+            ) else {
+                continue;
+            };
+            let strict_root = literal_entities.contains(&(ety.clone(), eid.clone()));
+            let mut eqs = collect_entity_ancestors_eqs_guarded(
+                &ls,
+                &rs,
+                ety,
+                lhs_env,
+                lhs_idx,
+                rhs_env,
+                rhs_idx,
+                &candidates_by_ty,
+                strict_root,
+                em,
+            );
+            push_cross_anc_members(ety, &ls, &rs, "true", &mut eqs, &mut ackermann_pairs, em);
+            for eq in eqs {
+                em.assert(eq);
+            }
+            if !is_action_entity_type(ety)
+                && let (Some(lu), Some(ru)) = (
+                    lhs_idx.uufs_by_id.get(&attrs_key),
+                    rhs_idx.uufs_by_id.get(&attrs_key),
+                )
+                && let (Some(lty), Some(rty)) = (
+                    lookup_entity_attrs_term_type(lhs_env, ety),
+                    lookup_entity_attrs_term_type(rhs_env, ety),
+                )
+            {
                 let l_expr = format!("({} {ls})", lu.smt_name);
                 let r_expr = format!("({} {rs})", ru.smt_name);
                 if let Some(eq) = bridge_smt_values(
@@ -2360,152 +3212,191 @@ pub fn emit_dual_side_cedar_bridge(
                 ) {
                     em.assert(eq);
                 }
-            } else if !is_action_entity_type(ety) && lty != rty {
-                em.note_unsupported(format!(
-                    "双侧字面实体 `{ety}` 属性记录类型不一致（{lty:?} vs {rty:?}），无法无损桥接"
-                ));
             }
         }
     }
-}
 
-/// 跨不同请求块桥接同一实体存储（仅对齐字面实体、枚举成员及同名主体/资源的祖先与属性，不强制主体或资源相等）。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_shared_entity_store_bridge(
-    lhs_env: &CompiledEnvBundle,
-    lhs_plan: &CedarAnchorPlan,
-    lhs_idx: &CedarScriptIndex,
-    lhs_bridge: &CedarBridge,
-    rhs_env: &CompiledEnvBundle,
-    rhs_plan: &CedarAnchorPlan,
-    rhs_idx: &CedarScriptIndex,
-    rhs_bridge: &CedarBridge,
-    literal_entities: &BTreeSet<(String, String)>,
-    em: &mut SmtEmitter,
-) {
-    let mut candidates_by_ty: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    let mut push_cand = |ety: &str, l: String, r: String| {
-        let entry = candidates_by_ty.entry(ety.to_string()).or_default();
-        let pair = (l, r);
-        if !entry.contains(&pair) {
-            entry.push(pair);
+    // 2. 对双侧同类型的符号实体项（含作用域实体、上下文实体与派生实体属性）施加有界 Ackermann 同余。
+    let all_tys: BTreeSet<String> = lhs_terms
+        .keys()
+        .filter(|t| rhs_terms.contains_key(*t))
+        .cloned()
+        .collect();
+    for ety in &all_tys {
+        if is_action_entity_type(ety) {
+            continue;
         }
-    };
-    for (ety, eid) in literal_entities {
-        if let (Some(ls), Some(rs)) = (
-            entity_literal_smt(ety, eid, lhs_idx),
-            entity_literal_smt(ety, eid, rhs_idx),
-        ) {
-            push_cand(ety, ls, rs);
+        let attrs_key = format!("attrs[{ety}]");
+        let has_shared_attrs = lhs_idx.uufs_by_id.contains_key(&attrs_key)
+            && rhs_idx.uufs_by_id.contains_key(&attrs_key);
+        let ancs_prefix = format!("ancs[{ety}, ");
+        let has_any_ancs = lhs_idx
+            .uufs_by_id
+            .keys()
+            .chain(rhs_idx.uufs_by_id.keys())
+            .any(|k| k.starts_with(&ancs_prefix) && k.ends_with(']'));
+        if !has_shared_attrs && !has_any_ancs {
+            continue;
         }
-    }
-    for info in lhs_idx.entity_types_by_sort.values() {
-        if let Some(members) = &info.enum_members {
-            for m in members {
-                if let (Some(ls), Some(rs)) = (
-                    entity_literal_smt(&info.cedar_type, m, lhs_idx),
-                    entity_literal_smt(&info.cedar_type, m, rhs_idx),
-                ) {
-                    push_cand(&info.cedar_type, ls, rs);
+        let shared_lits = uncond_lits.get(ety);
+        let (Some(l_list), Some(r_list)) = (lhs_terms.get(ety), rhs_terms.get(ety)) else {
+            continue;
+        };
+        for lt in l_list {
+            if lt
+                .lit_eid
+                .as_ref()
+                .is_some_and(|e| shared_lits.is_some_and(|s| s.contains(e)))
+            {
+                continue;
+            }
+            for rt in r_list {
+                if rt
+                    .lit_eid
+                    .as_ref()
+                    .is_some_and(|e| shared_lits.is_some_and(|s| s.contains(e)))
+                {
+                    continue;
+                }
+                if let (Some(lk), Some(rk)) = (&lt.lit_eid, &rt.lit_eid)
+                    && lk != rk
+                {
+                    continue;
+                }
+                ackermann_pairs += 1;
+                if ackermann_pairs > MAX_SHARED_STORE_ACKERMANN_PAIRS {
+                    em.note_unsupported(format!(
+                        "共享实体存储 Ackermann 同余对数量超过上限 {MAX_SHARED_STORE_ACKERMANN_PAIRS}"
+                    ));
+                    return;
+                }
+                if !check_entity_enum_compat(ety, &lt.sort, lhs_idx, &rt.sort, rhs_idx, em) {
+                    continue;
+                }
+                let (Some(l_eid), Some(r_eid)) = (
+                    entity_eid_smt_checked(&lt.expr, &lt.sort, lhs_idx),
+                    entity_eid_smt_checked(&rt.expr, &rt.sort, rhs_idx),
+                ) else {
+                    em.note_unsupported(format!(
+                        "枚举实体 `{ety}` 包含超出 SMT-LIB 2.6/2.7 范围 (> 0x2FFFF) 的成员 EID"
+                    ));
+                    continue;
+                };
+                let is_scope_root_pair = (ety == &lhs_plan.principal_ty
+                    && ety == &rhs_plan.principal_ty
+                    && lhs_idx
+                        .var_smt(&lhs_plan.principal_var)
+                        .is_some_and(|(s, _)| s == lt.expr)
+                    && rhs_idx
+                        .var_smt(&rhs_plan.principal_var)
+                        .is_some_and(|(s, _)| s == rt.expr))
+                    || (ety == &lhs_plan.resource_ty
+                        && ety == &rhs_plan.resource_ty
+                        && lhs_idx
+                            .var_smt(&lhs_plan.resource_var)
+                            .is_some_and(|(s, _)| s == lt.expr)
+                        && rhs_idx
+                            .var_smt(&rhs_plan.resource_var)
+                            .is_some_and(|(s, _)| s == rt.expr));
+                let prem = combine_smt_guards(
+                    &combine_smt_guards(&lt.guard, &rt.guard),
+                    &format!("(= {l_eid} {r_eid})"),
+                );
+                let mut eqs = collect_entity_ancestors_eqs_guarded(
+                    &lt.expr,
+                    &rt.expr,
+                    ety,
+                    lhs_env,
+                    lhs_idx,
+                    rhs_env,
+                    rhs_idx,
+                    &candidates_by_ty,
+                    is_scope_root_pair,
+                    em,
+                );
+                if has_shared_attrs
+                    && let (Some(lu), Some(ru)) = (
+                        lhs_idx.uufs_by_id.get(&attrs_key),
+                        rhs_idx.uufs_by_id.get(&attrs_key),
+                    )
+                    && let (Some(lty), Some(rty)) = (
+                        lookup_entity_attrs_term_type(lhs_env, ety),
+                        lookup_entity_attrs_term_type(rhs_env, ety),
+                    )
+                {
+                    let l_expr = format!("({} {})", lu.smt_name, lt.expr);
+                    let r_expr = format!("({} {})", ru.smt_name, rt.expr);
+                    if let Some(eq) = bridge_smt_values(
+                        &l_expr,
+                        &lu.ret_sort,
+                        &lty,
+                        lhs_idx,
+                        &r_expr,
+                        &ru.ret_sort,
+                        &rty,
+                        rhs_idx,
+                        em,
+                    ) {
+                        eqs.push(eq);
+                    }
+                }
+                if !eqs.is_empty() {
+                    let refs: Vec<&str> = eqs.iter().map(String::as_str).collect();
+                    assert_guarded(em, &prem, smt_and_many(&refs));
+                }
+                let mut cross_eqs = Vec::new();
+                push_cross_anc_members(
+                    ety,
+                    &lt.expr,
+                    &rt.expr,
+                    &prem,
+                    &mut cross_eqs,
+                    &mut ackermann_pairs,
+                    em,
+                );
+                for ceq in cross_eqs {
+                    em.assert(ceq);
                 }
             }
         }
     }
 
-    for (ety, eid) in literal_entities {
-        let (Some(ls), Some(rs)) = (
-            entity_literal_smt(ety, eid, lhs_idx),
-            entity_literal_smt(ety, eid, rhs_idx),
-        ) else {
-            continue;
-        };
-        bridge_entity_ancestors_for_pair(&ls, &rs, ety, lhs_idx, rhs_idx, &candidates_by_ty, em);
-        let attrs_key = format!("attrs[{ety}]");
-        if let (Some(lu), Some(ru)) = (
-            lhs_idx.uufs_by_id.get(&attrs_key),
-            rhs_idx.uufs_by_id.get(&attrs_key),
-        ) && let (Some(lty), Some(rty)) = (
-            lookup_entity_attrs_term_type(lhs_env, ety),
-            lookup_entity_attrs_term_type(rhs_env, ety),
-        ) {
-            let l_expr = format!("({} {ls})", lu.smt_name);
-            let r_expr = format!("({} {rs})", ru.smt_name);
-            if let Some(eq) = bridge_smt_values(
-                &l_expr,
-                &lu.ret_sort,
-                &lty,
-                lhs_idx,
-                &r_expr,
-                &ru.ret_sort,
-                &rty,
-                rhs_idx,
-                em,
-            ) {
-                em.assert(eq);
-            }
-        }
-    }
-
-    // 若两块的主体或资源取到相同实体 UID，强制其祖先集合与属性一致。
+    // 3. 保留主/资源属性锚点变量兜底（当索引未直接暴露 `attrs[*]` UUF 时仍对齐）。
+    let p_attrs_key = format!("attrs[{}]", lhs_plan.principal_ty);
     if lhs_plan.principal_ty == rhs_plan.principal_ty
-        && let (Some((ls, _)), Some((rs, _))) = (
-            lhs_idx.var_smt(&lhs_plan.principal_var),
-            rhs_idx.var_smt(&rhs_plan.principal_var),
-        )
-    {
-        let same_p = sym_dom_eq(&lhs_bridge.principal, &rhs_bridge.principal);
-        let mut eqs = collect_entity_ancestors_eqs(
-            ls,
-            rs,
-            &lhs_plan.principal_ty,
-            lhs_idx,
-            rhs_idx,
-            &candidates_by_ty,
-            em,
-        );
-        if let Some(eq) = collect_entity_attrs_var_eq(
+        && !(lhs_idx.uufs_by_id.contains_key(&p_attrs_key)
+            && rhs_idx.uufs_by_id.contains_key(&p_attrs_key))
+        && lhs_idx.var_smt(&lhs_plan.principal_var).is_some()
+        && rhs_idx.var_smt(&rhs_plan.principal_var).is_some()
+        && let Some(eq) = collect_entity_attrs_var_eq(
             lhs_plan.principal_attrs_var.as_ref(),
             lhs_idx,
             rhs_plan.principal_attrs_var.as_ref(),
             rhs_idx,
             em,
-        ) {
-            eqs.push(eq);
-        }
-        if !eqs.is_empty() {
-            let refs: Vec<&str> = eqs.iter().map(String::as_str).collect();
-            em.assert(format!("(=> {same_p} {})", smt_and_many(&refs)));
-        }
-    }
-    if lhs_plan.resource_ty == rhs_plan.resource_ty
-        && let (Some((ls, _)), Some((rs, _))) = (
-            lhs_idx.var_smt(&lhs_plan.resource_var),
-            rhs_idx.var_smt(&rhs_plan.resource_var),
+            None,
         )
     {
-        let same_r = sym_dom_eq(&lhs_bridge.resource, &rhs_bridge.resource);
-        let mut eqs = collect_entity_ancestors_eqs(
-            ls,
-            rs,
-            &lhs_plan.resource_ty,
-            lhs_idx,
-            rhs_idx,
-            &candidates_by_ty,
-            em,
-        );
-        if let Some(eq) = collect_entity_attrs_var_eq(
+        let same_p = sym_dom_eq(&lhs_bridge.principal, &rhs_bridge.principal);
+        assert_guarded(em, &same_p, eq);
+    }
+    let r_attrs_key = format!("attrs[{}]", lhs_plan.resource_ty);
+    if lhs_plan.resource_ty == rhs_plan.resource_ty
+        && !(lhs_idx.uufs_by_id.contains_key(&r_attrs_key)
+            && rhs_idx.uufs_by_id.contains_key(&r_attrs_key))
+        && lhs_idx.var_smt(&lhs_plan.resource_var).is_some()
+        && rhs_idx.var_smt(&rhs_plan.resource_var).is_some()
+        && let Some(eq) = collect_entity_attrs_var_eq(
             lhs_plan.resource_attrs_var.as_ref(),
             lhs_idx,
             rhs_plan.resource_attrs_var.as_ref(),
             rhs_idx,
             em,
-        ) {
-            eqs.push(eq);
-        }
-        if !eqs.is_empty() {
-            let refs: Vec<&str> = eqs.iter().map(String::as_str).collect();
-            em.assert(format!("(=> {same_r} {})", smt_and_many(&refs)));
-        }
+            None,
+        )
+    {
+        let same_r = sym_dom_eq(&lhs_bridge.resource, &rhs_bridge.resource);
+        assert_guarded(em, &same_r, eq);
     }
 }
 
@@ -2734,6 +3625,7 @@ fn bridge_anchored_path_pair(
     rap: &AnchoredPathVar,
     rhs_idx: &CedarScriptIndex,
     em: &mut SmtEmitter,
+    out_entities: Option<&mut Vec<DerivedEntityPair>>,
 ) {
     let l_is_opt = lap.pres_var.is_some();
     let r_is_opt = rap.pres_var.is_some();
@@ -2779,7 +3671,7 @@ fn bridge_anchored_path_pair(
     } else {
         lp.to_string()
     };
-    if let Some(val_eq) = bridge_smt_values(
+    if let Some(val_eq) = bridge_smt_values_inner(
         ls,
         lsort,
         &lap.val_ty,
@@ -2789,12 +3681,10 @@ fn bridge_anchored_path_pair(
         &rap.val_ty,
         rhs_idx,
         em,
+        &guard,
+        out_entities,
     ) {
-        if guard == "true" {
-            em.assert(val_eq);
-        } else {
-            em.assert(format!("(=> {guard} {val_eq})"));
-        }
+        assert_guarded(em, &guard, val_eq);
     }
     if lsort == rsort && lap.val_ty == rap.val_ty {
         let int_pair = em
@@ -2820,17 +3710,21 @@ fn bridge_anchored_path_pair(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_entity_ancestors_eqs(
+fn collect_entity_ancestors_eqs_guarded(
     l_smt: &str,
     r_smt: &str,
     ety: &str,
+    lhs_env: &CompiledEnvBundle,
     lhs_idx: &CedarScriptIndex,
+    rhs_env: &CompiledEnvBundle,
     rhs_idx: &CedarScriptIndex,
-    candidates_by_ty: &BTreeMap<String, Vec<(String, String)>>,
+    candidates_by_ty: &BTreeMap<String, Vec<(String, String, String)>>,
+    strict_one_sided: bool,
     em: &mut SmtEmitter,
 ) -> Vec<String> {
     let mut eqs = Vec::new();
     let prefix = format!("ancs[{ety}, ");
+    let schema_match = entity_schema_ancestors_match(lhs_env, rhs_env, ety);
     for (uuf_id, l_uuf) in &lhs_idx.uufs_by_id {
         let Some(anc_ety) = uuf_id
             .strip_prefix(&prefix)
@@ -2839,9 +3733,13 @@ fn collect_entity_ancestors_eqs(
             continue;
         };
         let Some(r_uuf) = rhs_idx.uufs_by_id.get(uuf_id) else {
-            em.note_unsupported(format!(
-                "双侧实体祖先关系 `{uuf_id}` 仅存在于左侧 Cedar 符号索引，无法无损桥接"
-            ));
+            let anc_schema_match =
+                schema_match && entity_schema_ancestors_match(lhs_env, rhs_env, anc_ety);
+            if !anc_schema_match {
+                em.note_unsupported(format!(
+                    "双侧实体祖先关系 `{uuf_id}` 仅存在于左侧 Cedar 符号索引，无法无损桥接"
+                ));
+            }
             continue;
         };
         if let (Some(l_es), Some(r_es)) = (
@@ -2860,10 +3758,13 @@ fn collect_entity_ancestors_eqs(
             let r_empty = format!("(= {r_set} (as set.empty {}))", r_uuf.ret_sort);
             eqs.push(format!("(= {l_empty} {r_empty})"));
             if let Some(cands) = candidates_by_ty.get(anc_ety) {
-                for (cl, cr) in cands {
-                    eqs.push(format!(
-                        "(= (set.member {cl} {l_set}) (set.member {cr} {r_set}))"
-                    ));
+                for (cg, cl, cr) in cands {
+                    let mem_eq = format!("(= (set.member {cl} {l_set}) (set.member {cr} {r_set}))");
+                    if cg == "true" {
+                        eqs.push(mem_eq);
+                    } else {
+                        eqs.push(format!("(=> {cg} {mem_eq})"));
+                    }
                 }
             }
         }
@@ -2872,6 +3773,7 @@ fn collect_entity_ancestors_eqs(
         if uuf_id.starts_with(&prefix)
             && uuf_id.ends_with(']')
             && !lhs_idx.uufs_by_id.contains_key(uuf_id)
+            && (strict_one_sided || !schema_match)
         {
             em.note_unsupported(format!(
                 "双侧实体祖先关系 `{uuf_id}` 仅存在于右侧 Cedar 符号索引，无法无损桥接"
@@ -2881,29 +3783,13 @@ fn collect_entity_ancestors_eqs(
     eqs
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bridge_entity_ancestors_for_pair(
-    l_smt: &str,
-    r_smt: &str,
-    ety: &str,
-    lhs_idx: &CedarScriptIndex,
-    rhs_idx: &CedarScriptIndex,
-    candidates_by_ty: &BTreeMap<String, Vec<(String, String)>>,
-    em: &mut SmtEmitter,
-) {
-    for eq in
-        collect_entity_ancestors_eqs(l_smt, r_smt, ety, lhs_idx, rhs_idx, candidates_by_ty, em)
-    {
-        em.assert(eq);
-    }
-}
-
 fn collect_entity_attrs_var_eq(
     lhs_attr: Option<&(String, TermType)>,
     lhs_idx: &CedarScriptIndex,
     rhs_attr: Option<&(String, TermType)>,
     rhs_idx: &CedarScriptIndex,
     em: &mut SmtEmitter,
+    out_entities: Option<&mut Vec<DerivedEntityPair>>,
 ) -> Option<String> {
     let (l_var, l_ty, r_var, r_ty) = match (lhs_attr, rhs_attr) {
         (Some((lv, lt)), Some((rv, rt))) => (lv, lt, rv, rt),
@@ -2935,8 +3821,18 @@ fn collect_entity_attrs_var_eq(
         }
         return None;
     };
-    bridge_smt_values(
-        l_smt, l_sort, l_ty, lhs_idx, r_smt, r_sort, r_ty, rhs_idx, em,
+    bridge_smt_values_inner(
+        l_smt,
+        l_sort,
+        l_ty,
+        lhs_idx,
+        r_smt,
+        r_sort,
+        r_ty,
+        rhs_idx,
+        em,
+        "true",
+        out_entities,
     )
 }
 
@@ -2946,9 +3842,15 @@ fn bridge_entity_attrs_var_pair(
     rhs_attr: Option<&(String, TermType)>,
     rhs_idx: &CedarScriptIndex,
     em: &mut SmtEmitter,
-) {
-    if let Some(eq) = collect_entity_attrs_var_eq(lhs_attr, lhs_idx, rhs_attr, rhs_idx, em) {
+    out_entities: Option<&mut Vec<DerivedEntityPair>>,
+) -> bool {
+    if let Some(eq) =
+        collect_entity_attrs_var_eq(lhs_attr, lhs_idx, rhs_attr, rhs_idx, em, out_entities)
+    {
         em.assert(eq);
+        true
+    } else {
+        false
     }
 }
 
@@ -2964,11 +3866,31 @@ fn bridge_smt_values(
     rhs_idx: &CedarScriptIndex,
     em: &mut SmtEmitter,
 ) -> Option<String> {
+    bridge_smt_values_inner(
+        l_expr, l_sort, l_ty, lhs_idx, r_expr, r_sort, r_ty, rhs_idx, em, "true", None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bridge_smt_values_inner(
+    l_expr: &str,
+    l_sort: &str,
+    l_ty: &TermType,
+    lhs_idx: &CedarScriptIndex,
+    r_expr: &str,
+    r_sort: &str,
+    r_ty: &TermType,
+    rhs_idx: &CedarScriptIndex,
+    em: &mut SmtEmitter,
+    guard: &str,
+    mut out_entities: Option<&mut Vec<DerivedEntityPair>>,
+) -> Option<String> {
     if l_sort == r_sort
         && l_ty == r_ty
         && (std::ptr::eq(lhs_idx, rhs_idx)
             || !term_type_contains_entity(l_ty)
-            || same_ordered_enum_defs(l_sort, l_ty, lhs_idx, r_sort, rhs_idx))
+            || (out_entities.is_none()
+                && same_ordered_enum_defs(l_sort, l_ty, lhs_idx, r_sort, rhs_idx)))
     {
         return Some(format!("(= {l_expr} {r_expr})"));
     }
@@ -2985,8 +3907,9 @@ fn bridge_smt_values(
             let l_is = format!("((_ is some) {l_expr})");
             let r_is = format!("((_ is some) {r_expr})");
             let pres_eq = format!("(= {l_is} {r_is})");
+            let inner_guard = combine_smt_guards(guard, &l_is);
             let before = em.unsupported_reasons.len();
-            let inner = bridge_smt_values(
+            let inner = bridge_smt_values_inner(
                 &format!("(val {l_expr})"),
                 l_inner_sort,
                 lt,
@@ -2996,6 +3919,8 @@ fn bridge_smt_values(
                 rt,
                 rhs_idx,
                 em,
+                &inner_guard,
+                out_entities.as_deref_mut(),
             );
             match inner {
                 Some(eq) => Some(smt_and_many(&[&pres_eq, &format!("(=> {l_is} {eq})")])),
@@ -3029,6 +3954,14 @@ fn bridge_smt_values(
                 ));
                 return None;
             };
+            if let Some(out) = out_entities {
+                out.push(DerivedEntityPair {
+                    guard: guard.to_string(),
+                    ety: ety_name,
+                    l_expr: l_expr.to_string(),
+                    r_expr: r_expr.to_string(),
+                });
+            }
             Some(format!("(= {l_eid} {r_eid})"))
         }
         (TermType::Record { rty: l_rty }, TermType::Record { rty: r_rty }) => {
@@ -3080,8 +4013,18 @@ fn bridge_smt_values(
                 let l_sel = format!("({l_sort}_a{li} {l_expr})");
                 let r_sel = format!("({r_sort}_a{ri} {r_expr})");
                 let before = em.unsupported_reasons.len();
-                match bridge_smt_values(
-                    &l_sel, lfsort, lfty, lhs_idx, &r_sel, rfsort, rfty, rhs_idx, em,
+                match bridge_smt_values_inner(
+                    &l_sel,
+                    lfsort,
+                    lfty,
+                    lhs_idx,
+                    &r_sel,
+                    rfsort,
+                    rfty,
+                    rhs_idx,
+                    em,
+                    guard,
+                    out_entities.as_deref_mut(),
                 ) {
                     Some(sub) => eqs.push(sub),
                     None => {
@@ -3237,18 +4180,31 @@ pub fn bundle_env_provider_tier(
     };
 
     let mut matched = 0usize;
+    let mut has_external = false;
+    let mut has_uninterpreted = false;
     for pf in fields {
+        let is_external_resolver = pf
+            .declaration
+            .as_ref()
+            .is_some_and(|d| d.implementation.is_none());
         if let Some(out_ty) = prov_rty.and_then(|pr| pr.get(pf.id.as_str())) {
             matched += 1;
+            if is_external_resolver {
+                has_external = true;
+                continue;
+            }
             if !config.tier2.compile_pure_rhai {
-                return ProviderModelTier::UninterpretedCongruence;
+                has_uninterpreted = true;
+                continue;
             }
             let compile_outcome = cached_compile_provider_field(pf);
             let RhaiCompileOutcome::Compiled(compiled) = compile_outcome.as_ref() else {
-                return ProviderModelTier::UninterpretedCongruence;
+                has_uninterpreted = true;
+                continue;
             };
             if !rhai_scalar_ret_matches_term_type(&compiled.ret_ty, out_ty) {
-                return ProviderModelTier::UninterpretedCongruence;
+                has_uninterpreted = true;
+                continue;
             }
             let all_args: Vec<&ProviderArg> = pf
                 .invocation
@@ -3257,23 +4213,32 @@ pub fn bundle_env_provider_tier(
                 .chain(pf.methods.iter().flat_map(|m| m.args.iter()))
                 .collect();
             if all_args.len() != compiled.params.len() {
-                return ProviderModelTier::UninterpretedCongruence;
+                has_uninterpreted = true;
+                continue;
             }
             if !all_args
                 .iter()
                 .zip(compiled.params.iter())
                 .all(|(arg, (_, pty))| provider_arg_matches_rhai_ty(arg, pty, symenv))
             {
-                return ProviderModelTier::UninterpretedCongruence;
+                has_uninterpreted = true;
             }
+        } else if is_external_resolver {
+            // 外部宿主 `ProviderResolver`（`implementation: None`）在每个决策事件上无条件求值，
+            // 严禁宣称 `ExactKnown` 或 `None`，诚实标记为 `ContractOverApprox`（`VerifiedAssuming`）。
+            has_external = true;
         } else if !provider_field_is_statically_infallible_for_env(pf, None, symenv, config) {
             // `dogwood-language` 在每个决策事件上无条件执行全部已声明 Provider（`api.rs:1840-1859`），
             // 即使该动作上下文不含 `context.providers`；未能静态证明无错时须保守标为 `UninterpretedCongruence`。
-            return ProviderModelTier::UninterpretedCongruence;
+            has_uninterpreted = true;
         }
     }
 
-    if matched == 0 {
+    if has_external {
+        ProviderModelTier::ContractOverApprox
+    } else if has_uninterpreted {
+        ProviderModelTier::UninterpretedCongruence
+    } else if matched == 0 {
         ProviderModelTier::None
     } else {
         ProviderModelTier::ExactKnown
@@ -4267,39 +5232,115 @@ fn provider_out_smt_as_scalar_domain(out_smt: &str, out_ty: &TermType) -> Option
     }
 }
 
+fn push_len_prefixed(out: &mut String, s: &str) {
+    let _ = write!(out, "{}:{s};", s.len());
+}
+
+fn push_count(out: &mut String, n: usize) {
+    let _ = write!(out, "#{n};");
+}
+
+fn push_param_type_canonical(out: &mut String, pt: &ParamType) {
+    push_len_prefixed(out, &pt.param_type);
+    match &pt.entity_type {
+        Some(et) => {
+            out.push('1');
+            push_len_prefixed(out, et);
+        }
+        None => out.push('0'),
+    }
+    match &pt.items {
+        Some(it) => {
+            out.push('1');
+            push_param_type_canonical(out, it);
+        }
+        None => out.push('0'),
+    }
+    push_count(out, pt.fields.len());
+    for (fname, fty) in &pt.fields {
+        push_len_prefixed(out, fname);
+        push_param_type_canonical(out, fty);
+    }
+    let req_sorted: BTreeSet<&str> = pt.required.iter().map(String::as_str).collect();
+    push_count(out, req_sorted.len());
+    for r in req_sorted {
+        push_len_prefixed(out, r);
+    }
+}
+
+/// 长度前缀无碰撞 Provider 实现身份编码：
+/// - 显式编码主调用键、主调用元数与每一级链式方法名及元数；
+/// - 仅编码被调方法的声明签名，忽略未调用的 `methods` 与枚举 `annotations`；
+/// - 对 `Implementation::Rhai` 仅编码解析后的脚本正文 `rhai_script()`，忽略 `script_file` 路径，
+///   使来自不同路径（如 `"v1/p.rhai"` 与 `"v2/p.rhai"`）的相同脚本共享 EUF 同余；
+/// - 对 `implementation: None`（外部宿主 `ProviderResolver`）保留规范签名编码，并由
+///   [`bundle_env_provider_tier`] 标记为 `ProviderModelTier::ContractOverApprox`（`VerifiedAssuming`）。
 fn provider_impl_identity(pf: &ProviderField) -> String {
-    let methods: Vec<&str> = pf.methods.iter().map(|m| m.name.as_str()).collect();
-    let decl_sig = pf
-        .declaration
-        .as_ref()
-        .map(|d| {
-            let method_sigs: Vec<String> = pf
-                .methods
-                .iter()
-                .map(|mc| match d.methods.get(&mc.name) {
-                    Some(md) => format!(
-                        "{}({:?}|{:?}->{:?})",
-                        mc.name, md.input_type, md.argument_types, md.output_type
-                    ),
-                    None => format!("{}(undeclared)", mc.name),
-                })
-                .collect();
-            format!(
-                "args={:?}|out={:?}|msigs=[{}]|impl={:?}",
-                d.argument_types,
-                d.output_type,
-                method_sigs.join(","),
-                d.implementation
-            )
-        })
-        .unwrap_or_else(|| "undeclared".to_string());
-    format!(
-        "{}|{}|{decl_sig}|enums={:?}|enames={:?}",
-        pf.invocation.key(),
-        methods.join("."),
-        pf.entity_types,
-        pf.entity_type_names
-    )
+    let mut out = String::new();
+    push_len_prefixed(&mut out, &pf.invocation.key());
+    push_count(&mut out, pf.invocation.args.len());
+    push_count(&mut out, pf.methods.len());
+    for mc in &pf.methods {
+        push_len_prefixed(&mut out, &mc.name);
+        push_count(&mut out, mc.args.len());
+    }
+    match &pf.declaration {
+        None => out.push_str("U;"),
+        Some(d) => {
+            out.push_str("D;");
+            push_count(&mut out, d.argument_types.len());
+            for at in &d.argument_types {
+                push_param_type_canonical(&mut out, at);
+            }
+            push_param_type_canonical(&mut out, &d.output_type);
+            push_count(&mut out, pf.methods.len());
+            for mc in &pf.methods {
+                push_len_prefixed(&mut out, &mc.name);
+                match d.methods.get(&mc.name) {
+                    Some(md) => {
+                        out.push('M');
+                        match &md.input_type {
+                            Some(it) => {
+                                out.push('1');
+                                push_param_type_canonical(&mut out, it);
+                            }
+                            None => out.push('0'),
+                        }
+                        push_count(&mut out, md.argument_types.len());
+                        for at in &md.argument_types {
+                            push_param_type_canonical(&mut out, at);
+                        }
+                        push_param_type_canonical(&mut out, &md.output_type);
+                    }
+                    None => out.push('N'),
+                }
+            }
+            match &d.implementation {
+                Some(imp @ Implementation::Rhai { .. }) => match imp.rhai_script() {
+                    Some(body) => {
+                        out.push_str("R1");
+                        push_len_prefixed(&mut out, body);
+                    }
+                    None => out.push_str("R0;"),
+                },
+                None => out.push_str("E;"),
+            }
+        }
+    }
+    push_count(&mut out, pf.entity_types.len());
+    for (name, etd) in &pf.entity_types {
+        push_len_prefixed(&mut out, name);
+        push_count(&mut out, etd.values.len());
+        for v in &etd.values {
+            push_len_prefixed(&mut out, v);
+        }
+    }
+    push_count(&mut out, pf.entity_type_names.len());
+    for (name, exported) in &pf.entity_type_names {
+        push_len_prefixed(&mut out, name);
+        push_len_prefixed(&mut out, exported);
+    }
+    out
 }
 
 fn resolve_provider_arg_sym(
@@ -6750,7 +7791,7 @@ mod tests {
             val_ty: TermType::String,
         };
         let mut em_ap = SmtEmitter::new(37);
-        bridge_anchored_path_pair(&lap, &l_ap_idx, &rap, &r_ap_idx, &mut em_ap);
+        bridge_anchored_path_pair(&lap, &l_ap_idx, &rap, &r_ap_idx, &mut em_ap, None);
         assert!(!em_ap.unsupported_reasons.is_empty());
         assert!(!em_ap.lines.iter().any(|l| l.contains("(= lp_smt true)")));
         assert!(
@@ -7323,5 +8364,382 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("rhs_ctx_x"))
         );
+    }
+
+    #[test]
+    fn p0_5_provider_impl_identity_canonical_collision_free_and_external_tier() {
+        let schema_src = r#"
+            namespace P5 {
+                entity Agent;
+                entity Account;
+                action "Go" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { x: Long, y: Long } },
+                };
+            }
+        "#;
+        let pol = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let cfg = AnalysisConfig::default();
+
+        let prov_v1 = ProviderDeclarations::from_json(
+            r#"{
+                "entityTypes": {
+                    "Risk::Level": {
+                        "enum": ["low", "high"],
+                        "annotations": { "doc": "v1 annotation" }
+                    }
+                },
+                "availableProviders": {
+                    "Risk::Check": {
+                        "argumentTypes": [{ "paramType": "integer" }],
+                        "outputType": { "paramType": "entity", "entityType": "Risk::Level" },
+                        "availableMethods": {
+                            "tag": {
+                                "argumentTypes": [{ "paramType": "integer" }],
+                                "outputType": { "paramType": "bool" }
+                            },
+                            "unused_extra": {
+                                "argumentTypes": [{ "paramType": "string" }],
+                                "outputType": { "paramType": "integer" }
+                            }
+                        },
+                        "implementation": {
+                            "kind": "rhai",
+                            "script": "fn evaluate(x) { \"low\" } fn tag(v, y) { y > 0 }"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("prov_v1");
+        let prov_v2 = ProviderDeclarations::from_json(
+            r#"{
+                "entityTypes": {
+                    "Risk::Level": {
+                        "enum": ["low", "high"],
+                        "annotations": { "doc": "v2 completely different annotation" }
+                    }
+                },
+                "availableProviders": {
+                    "Risk::Check": {
+                        "argumentTypes": [{ "paramType": "integer" }],
+                        "outputType": { "paramType": "entity", "entityType": "Risk::Level" },
+                        "availableMethods": {
+                            "tag": {
+                                "argumentTypes": [{ "paramType": "integer" }],
+                                "outputType": { "paramType": "bool" }
+                            }
+                        },
+                        "implementation": {
+                            "kind": "rhai",
+                            "script": "fn evaluate(x) { \"low\" } fn tag(v, y) { y > 0 }"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("prov_v2");
+        let svc_v1 = ServiceSchema::builder()
+            .providers(prov_v1)
+            .build()
+            .expect("svc_v1");
+        let svc_v2 = ServiceSchema::builder()
+            .providers(prov_v2)
+            .build()
+            .expect("svc_v2");
+        let src = r#"
+            permit(principal is P5::Agent, action == P5::Action::"Go", resource is P5::Account)
+            when { Risk::Check(context.input.x).tag(context.input.y) };
+        "#;
+        let b1 = CompiledDogwoodBundle::from_source(src, &svc_v1, &pol, &cfg).expect("b1");
+        let b2 = CompiledDogwoodBundle::from_source(src, &svc_v2, &pol, &cfg).expect("b2");
+        let mut pf1 = b1.lowered().provider_fields().next().expect("pf1").clone();
+        let mut pf2 = b2.lowered().provider_fields().next().expect("pf2").clone();
+        if let Some(d1) = pf1.declaration.as_mut() {
+            d1.implementation = Some(Implementation::Rhai {
+                script: Some("fn evaluate(x) { \"low\" } fn tag(v, y) { y > 0 }".to_string()),
+                script_file: Some("v1/p.rhai".to_string()),
+            });
+        }
+        if let Some(d2) = pf2.declaration.as_mut() {
+            d2.implementation = Some(Implementation::Rhai {
+                script: Some("fn evaluate(x) { \"low\" } fn tag(v, y) { y > 0 }".to_string()),
+                script_file: Some("v2/p.rhai".to_string()),
+            });
+        }
+        assert_eq!(
+            provider_impl_identity(&pf1),
+            provider_impl_identity(&pf2),
+            "identical Rhai script bodies with different script_file, annotations, and uncalled methods must share identity"
+        );
+
+        // Changing script body must break equality.
+        let mut pf_diff_body = pf2.clone();
+        if let Some(d) = pf_diff_body.declaration.as_mut() {
+            d.implementation = Some(Implementation::Rhai {
+                script: Some("fn evaluate(x) { \"high\" } fn tag(v, y) { y > 0 }".to_string()),
+                script_file: Some("v1/p.rhai".to_string()),
+            });
+        }
+        assert_ne!(
+            provider_impl_identity(&pf1),
+            provider_impl_identity(&pf_diff_body)
+        );
+
+        // Collision resistance: shifting an arg from primary call to chained method (even undeclared).
+        let mut shift_a = pf1.clone();
+        shift_a.declaration = None;
+        let mut shift_b = shift_a.clone();
+        let moved_arg = shift_b.methods[0].args.remove(0);
+        shift_b.invocation.args.push(moved_arg);
+        assert_ne!(
+            provider_impl_identity(&shift_a),
+            provider_impl_identity(&shift_b),
+            "P::Check(x).tag(y) and P::Check(x, y).tag() must never collide"
+        );
+
+        // Collision resistance: single method `"a.b"` vs chained `["a", "b"]`.
+        let mut dot_single = shift_a.clone();
+        dot_single.methods[0].name = "a.b".to_string();
+        dot_single.methods[0].args.clear();
+        let mut dot_chain = dot_single.clone();
+        let mut m2 = dot_single.methods[0].clone();
+        dot_chain.methods[0].name = "a".to_string();
+        m2.name = "b".to_string();
+        dot_chain.methods.push(m2);
+        assert_ne!(
+            provider_impl_identity(&dot_single),
+            provider_impl_identity(&dot_chain)
+        );
+
+        // External host `ProviderResolver` (`implementation: None`) reports `ContractOverApprox`.
+        let prov_ext = ProviderDeclarations::from_json(
+            r#"{
+                "availableProviders": {
+                    "Ext::Gate": {
+                        "argumentTypes": [{ "paramType": "integer" }],
+                        "outputType": { "paramType": "bool" }
+                    }
+                }
+            }"#,
+        )
+        .expect("prov_ext");
+        let svc_ext = ServiceSchema::builder()
+            .providers(prov_ext)
+            .build()
+            .expect("svc_ext");
+        let b_ext = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is P5::Agent, action == P5::Action::"Go", resource is P5::Account)
+            when { Ext::Gate(context.input.x) };
+            "#,
+            &svc_ext,
+            &pol,
+            &cfg,
+        )
+        .expect("b_ext");
+        assert_eq!(
+            bundle_env_provider_tier(&b_ext, &b_ext.envs()[0], &cfg),
+            ProviderModelTier::ContractOverApprox
+        );
+    }
+
+    #[test]
+    fn p0_11_rhai_expr_may_error_flags_non_literal_str_method() {
+        use crate::encoder::rhai_compiler::{RhaiStrMethod, compile_rhai_fn};
+        let empty = BTreeSet::new();
+        let RhaiCompileOutcome::Compiled(var_len) = compile_rhai_fn(
+            "P",
+            "fn evaluate(s) { s.len() >= 0 }",
+            "evaluate",
+            &[RhaiTy::String],
+            &RhaiTy::Bool,
+        ) else {
+            panic!("expected var_len to compile");
+        };
+        assert_eq!(
+            rhai_expr_may_error_with_unit_vars(&var_len.body, &empty),
+            (false, false)
+        );
+
+        let lit_len = RhaiExpr::StrMethod {
+            base: Box::new(RhaiExpr::StrLit("abc".to_string())),
+            method: RhaiStrMethod::Len,
+            arg: None,
+            ty: RhaiTy::Int,
+        };
+        assert_eq!(
+            rhai_expr_may_error_with_unit_vars(&lit_len, &empty),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn p0_9_dual_derived_entity_manager_active_bridge_and_p4_6_eid() {
+        use crate::sexpr::UufDeclInfo;
+
+        let schema_src = r#"
+            namespace Org {
+                entity Employee = {
+                    active: Bool,
+                    manager: Employee,
+                };
+                action "Approve" appliesTo {
+                    principal: [Employee],
+                    resource: [Employee],
+                };
+            }
+        "#;
+        let pol = PolicySchema::from_cedarschema_str(schema_src).expect("org schema");
+        let svc = ServiceSchema::defaults();
+        let cfg = AnalysisConfig::default();
+        let src = r#"
+            permit(principal is Org::Employee, action == Org::Action::"Approve", resource is Org::Employee)
+            when { principal.manager.active };
+        "#;
+        let bl = CompiledDogwoodBundle::from_source(src, &svc, &pol, &cfg).expect("bl");
+        let br = CompiledDogwoodBundle::from_source(src, &svc, &pol, &cfg).expect("br");
+        let pl =
+            build_cedar_anchor_plan(&bl, &bl.envs()[0], &BTreeSet::new(), &BTreeSet::new(), true);
+        let pr =
+            build_cedar_anchor_plan(&br, &br.envs()[0], &BTreeSet::new(), &BTreeSet::new(), true);
+
+        let mut l_idx = CedarScriptIndex::default();
+        l_idx.entity_types_by_sort.insert(
+            "E0".into(),
+            EntityTypeDeclInfo {
+                cedar_type: "Org::Employee".into(),
+                smt_sort: "E0".into(),
+                enum_members: None,
+            },
+        );
+        l_idx.record_types_by_sort.insert(
+            "R0".into(),
+            RecordTypeDeclInfo {
+                smt_sort: "R0".into(),
+                fields: vec![
+                    ("active".into(), "Bool".into()),
+                    ("manager".into(), "E0".into()),
+                ],
+            },
+        );
+        l_idx
+            .vars
+            .insert(pl.principal_var.clone(), ("lp".into(), "E0".into()));
+        l_idx
+            .vars
+            .insert(pl.resource_var.clone(), ("lr".into(), "E0".into()));
+        let lp_attrs_id = pl
+            .principal_attrs_var
+            .as_ref()
+            .expect("principal_attrs_var")
+            .0
+            .clone();
+        l_idx
+            .vars
+            .insert(lp_attrs_id, ("lp_attrs".into(), "R0".into()));
+        l_idx.uufs_by_id.insert(
+            "attrs[Org::Employee]".into(),
+            UufDeclInfo {
+                cedar_id: "attrs[Org::Employee]".into(),
+                smt_name: "uuf_attrs_emp".into(),
+                arg_sort: "E0".into(),
+                ret_sort: "R0".into(),
+            },
+        );
+
+        let mut r_idx = CedarScriptIndex::default();
+        r_idx.entity_types_by_sort.insert(
+            "rhs_E0".into(),
+            EntityTypeDeclInfo {
+                cedar_type: "Org::Employee".into(),
+                smt_sort: "rhs_E0".into(),
+                enum_members: None,
+            },
+        );
+        r_idx.record_types_by_sort.insert(
+            "rhs_R0".into(),
+            RecordTypeDeclInfo {
+                smt_sort: "rhs_R0".into(),
+                fields: vec![
+                    ("active".into(), "Bool".into()),
+                    ("manager".into(), "rhs_E0".into()),
+                ],
+            },
+        );
+        r_idx
+            .vars
+            .insert(pr.principal_var.clone(), ("rp".into(), "rhs_E0".into()));
+        r_idx
+            .vars
+            .insert(pr.resource_var.clone(), ("rr".into(), "rhs_E0".into()));
+        let rp_attrs_id = pr
+            .principal_attrs_var
+            .as_ref()
+            .expect("rhs principal_attrs_var")
+            .0
+            .clone();
+        r_idx
+            .vars
+            .insert(rp_attrs_id, ("rp_attrs".into(), "rhs_R0".into()));
+        r_idx.uufs_by_id.insert(
+            "attrs[Org::Employee]".into(),
+            UufDeclInfo {
+                cedar_id: "attrs[Org::Employee]".into(),
+                smt_name: "rhs_uuf_attrs_emp".into(),
+                arg_sort: "rhs_E0".into(),
+                ret_sort: "rhs_R0".into(),
+            },
+        );
+
+        let mut em = SmtEmitter::new(74);
+        let l_br = CedarBridge {
+            principal: SymVal::present_entity(smt_str("Org::Employee"), "(E0_eid lp)".into()),
+            resource: SymVal::present_entity(smt_str("Org::Employee"), "(E0_eid lr)".into()),
+            ..dummy_bridge("lp", "lr")
+        };
+        let r_br = CedarBridge {
+            principal: SymVal::present_entity(smt_str("Org::Employee"), "(rhs_E0_eid rp)".into()),
+            resource: SymVal::present_entity(smt_str("Org::Employee"), "(rhs_E0_eid rr)".into()),
+            ..dummy_bridge("rp", "rr")
+        };
+        emit_dual_side_cedar_bridge(
+            &bl.envs()[0],
+            &pl,
+            &l_idx,
+            &l_br,
+            &br.envs()[0],
+            &pr,
+            &r_idx,
+            &r_br,
+            &BTreeSet::new(),
+            &mut em,
+        );
+        assert!(
+            em.unsupported_reasons.is_empty(),
+            "unexpected unsupported reasons: {:?}",
+            em.unsupported_reasons
+        );
+        assert!(
+            em.lines.iter().any(|l| {
+                l.contains("(R0_a0 (uuf_attrs_emp (R0_a1 lp_attrs)))")
+                    && l.contains("(rhs_R0_a0 (rhs_uuf_attrs_emp (rhs_R0_a1 rp_attrs)))")
+            }),
+            "derived entity `principal.manager.active` must be bridged across sides; lines={:?}",
+            em.lines
+        );
+
+        // P4-6: narrowed `entity_eid_smt` rejects codepoints > U+2FFFF.
+        let mut bad_idx = CedarScriptIndex::default();
+        bad_idx.entity_types_by_sort.insert(
+            "E0".into(),
+            EntityTypeDeclInfo {
+                cedar_type: "Org::Bad".into(),
+                smt_sort: "E0".into(),
+                enum_members: Some(vec!["\u{30000}".into()]),
+            },
+        );
+        assert_eq!(entity_eid_smt("x", "E0", &bad_idx), None);
     }
 }

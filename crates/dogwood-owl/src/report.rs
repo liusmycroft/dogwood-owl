@@ -135,12 +135,37 @@ pub struct PerimeterReport {
     pub warnings: Vec<String>,
 }
 
+impl PerimeterReport {
+    /// 若周界完全干净，或全部未决项均为无域窄化且非 `ContractOverApprox` 的有界/无界证明，则返回 `true`。
+    pub fn all_proved_allowing_bounded(&self) -> bool {
+        self.clean
+            || (!self.violations.is_empty()
+                && self.violations.iter().all(|v| match &v.outcome {
+                    CheckOutcome::Proved { scope } => {
+                        scope.is_bounded_or_unbounded_proof_without_narrowing()
+                    }
+                    _ => false,
+                }))
+    }
+}
+
 impl fmt::Display for PerimeterReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let status = if self.clean {
+            "PASS"
+        } else if !self.violations.is_empty()
+            && self
+                .violations
+                .iter()
+                .all(|v| matches!(v.outcome, CheckOutcome::Proved { .. }))
+        {
+            "INCONCLUSIVE"
+        } else {
+            "FAIL"
+        };
         writeln!(
             f,
-            "PerimeterCheck: {} ({} violation(s))",
-            if self.clean { "PASS" } else { "FAIL" },
+            "PerimeterCheck: {status} ({} violation(s))",
             self.violations.len()
         )?;
         for v in &self.violations {
@@ -317,12 +342,14 @@ pub fn format_comparison_text(report: &ComparisonReport, spelling_sensitive: boo
     }
     impl fmt::Display for DisplayWrapper<'_> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            writeln!(
-                f,
-                "{}: {}",
-                self.report.kind,
-                if self.report.passed { "PASS" } else { "FAIL" }
-            )?;
+            let status = if self.report.passed {
+                "PASS"
+            } else if self.report.inconclusive {
+                "INCONCLUSIVE"
+            } else {
+                "FAIL"
+            };
+            writeln!(f, "{}: {status}", self.report.kind)?;
             let verdicts = comparison_greenlight_verdicts(self.report, self.spelling_sensitive);
             for (entry, (env_label, verdict)) in self.report.env_outcomes.iter().zip(verdicts) {
                 writeln!(f, "- {env_label} [{verdict}]: {:?}", entry.outcome)?;
@@ -392,6 +419,106 @@ mod tests {
                 false,
             ),
             GreenlightVerdict::VerifiedAssuming
+        );
+    }
+
+    #[test]
+    fn format_comparison_text_renders_inconclusive_instead_of_pass() {
+        use dogwood_symcc::QueryDomain;
+
+        let env = RequestEnvSummary {
+            principal: "Demo::Agent".into(),
+            action: r#"Demo::Action::"Transfer""#.into(),
+            resource: "Demo::Account".into(),
+        };
+        let cfg = AnalysisConfig::default();
+
+        let bounded_scope =
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier3BoundedK(4));
+        let bounded_report = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Implies,
+            vec![EnvComparisonOutcome {
+                env: env.clone(),
+                outcome: CheckOutcome::Proved {
+                    scope: bounded_scope,
+                },
+            }],
+        );
+        assert!(!bounded_report.passed);
+        assert!(bounded_report.inconclusive);
+        let bounded_text = format_comparison_text(&bounded_report, false);
+        assert!(
+            bounded_text.contains("INCONCLUSIVE") && !bounded_text.contains(": PASS"),
+            "有界比较结果不得输出 PASS: {bounded_text}"
+        );
+
+        let narrowed_cfg = AnalysisConfig {
+            domain: QueryDomain::RequestDomain,
+            ..AnalysisConfig::default()
+        };
+        let narrowed_scope = ProofScope::from_config(
+            &narrowed_cfg,
+            ProviderModelTier::None,
+            TierLevel::Tier2ExactDecidable,
+        );
+        let narrowed_report = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Equivalent,
+            vec![EnvComparisonOutcome {
+                env: env.clone(),
+                outcome: CheckOutcome::Proved {
+                    scope: narrowed_scope,
+                },
+            }],
+        );
+        assert!(!narrowed_report.passed);
+        assert!(narrowed_report.inconclusive);
+        let narrowed_text = format_comparison_text(&narrowed_report, false);
+        assert!(
+            narrowed_text.contains("INCONCLUSIVE") && !narrowed_text.contains(": PASS"),
+            "域窄化比较结果不得输出 PASS: {narrowed_text}"
+        );
+
+        let global_scope = ProofScope::from_config(
+            &cfg,
+            ProviderModelTier::None,
+            TierLevel::Tier2ExactDecidable,
+        );
+        let global_report = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Implies,
+            vec![EnvComparisonOutcome {
+                env: env.clone(),
+                outcome: CheckOutcome::Proved {
+                    scope: global_scope,
+                },
+            }],
+        );
+        assert!(global_report.passed);
+        assert!(!global_report.inconclusive);
+        let global_text = format_comparison_text(&global_report, false);
+        assert!(global_text.contains(": PASS"), "global_text={global_text}");
+
+        let perim_bounded = PerimeterReport {
+            clean: false,
+            violations: vec![PerimeterViolation {
+                dimension: PerimeterDimension::Flow,
+                env,
+                message: "Inconclusive bounded proof".into(),
+                outcome: CheckOutcome::Proved {
+                    scope: ProofScope::from_config(
+                        &cfg,
+                        ProviderModelTier::None,
+                        TierLevel::Tier3BoundedK(4),
+                    ),
+                },
+            }],
+            dimension_scopes: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        assert!(perim_bounded.all_proved_allowing_bounded());
+        let perim_text = perim_bounded.to_string();
+        assert!(
+            perim_text.starts_with("PerimeterCheck: INCONCLUSIVE"),
+            "perim_text={perim_text}"
         );
     }
 }

@@ -23,13 +23,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::bundle::{CompiledDogwoodBundle, ExecutableTemporalLeaf};
 use crate::config::{AnalysisConfig, ClockDiscipline, EngineMode, MirrorMode, QueryDomain};
-use crate::encoder::tier01::canonical_cond_key;
+use crate::encoder::tier01::{canonical_sum_feature_key, canonical_term_key_with_let_exprs};
 use crate::encoder::{EventSigInfo, EventUniverse, TemporalSort};
 use crate::tier::{
     CheckOutcome, ComparisonKind, MultiplicitySlotSchedule, TierLevel, binder_slot_name,
     concrete_window_u64, match_let_bind, strip_formerly_tp_cow,
 };
-use crate::witness::DeploymentSchedule;
+use crate::witness::{DeploymentSchedule, ProviderModelTier};
 
 type SigKey = (Vec<String>, String, String);
 type FieldCutsMap = BTreeMap<Vec<String>, BTreeSet<String>>;
@@ -315,17 +315,33 @@ enum SumVarBinding {
     Ineligible(&'static str),
 }
 
+const MAX_LET_SUBST_NODES: usize = 4096;
+
+#[derive(Clone, Default)]
+struct ClassifierLetEnv {
+    expr_keys: BTreeMap<String, String>,
+    /// `Some(term)` when `bound_expr` expanded within `MAX_LET_SUBST_NODES`;
+    /// `None` when expansion exceeded the budget (conservatively disables `ConvexBox`).
+    terms: BTreeMap<String, Option<TemporalTerm>>,
+}
+
 struct SumBodyEntry<'a> {
     inner: Cow<'a, Condition>,
     val_var: String,
     binding: SumVarBinding,
+    let_terms: BTreeMap<String, Option<TemporalTerm>>,
+}
+
+struct PlainBodyEntry<'a> {
+    body: Cow<'a, Condition>,
+    let_terms: BTreeMap<String, Option<TemporalTerm>>,
 }
 
 #[derive(Default)]
 struct SumAnalyzerState<'a> {
     sum_bounds_by_key: BTreeMap<String, (i128, i128)>,
     sum_bodies: Vec<SumBodyEntry<'a>>,
-    plain_bodies: Vec<Cow<'a, Condition>>,
+    plain_bodies: Vec<PlainBodyEntry<'a>>,
     box_eligible: bool,
     ineligible_reason: Option<String>,
     distinct_sum_fields: BTreeSet<SumFieldKey>,
@@ -414,29 +430,25 @@ fn derive_sum_bounds_impl(
     // Pass 1: discover all Sum / Count / Formerly single-event bodies, collect
     // underlying summed field paths, detect distinct-value aggregates, and derive
     // positive-conjunction single-event constant bounds (never post-agg thresholds).
+    let empty_let_env = ClassifierLetEnv::default();
     for leaf in leaves {
-        collect_leaf_bodies(&leaf.condition, &mut st);
+        collect_leaf_bodies(&leaf.condition, &empty_let_env, &mut st);
     }
 
     // Pass 2: with the complete set of `distinct_sum_fields` known, decompose every
     // single-event body into non-sum atomic conditions and elementary half-plane atoms.
-    let sum_bodies: Vec<(Cow<'_, Condition>, String, SumVarBinding)> = st
-        .sum_bodies
-        .iter()
-        .map(|entry| {
-            (
-                entry.inner.clone(),
-                entry.val_var.clone(),
-                entry.binding.clone(),
-            )
-        })
-        .collect();
-    for (inner, val_var, binding) in &sum_bodies {
-        match binding {
+    let sum_bodies = std::mem::take(&mut st.sum_bodies);
+    for entry in &sum_bodies {
+        match &entry.binding {
             SumVarBinding::Direct(field_key) => {
                 let mut var_map = BTreeMap::new();
-                var_map.insert(val_var.clone(), (field_key.clone(), 0i128));
-                decompose_single_event_body(inner.as_ref(), &var_map, &mut st);
+                var_map.insert(entry.val_var.clone(), (field_key.clone(), 0i128));
+                decompose_single_event_body(
+                    entry.inner.as_ref(),
+                    &var_map,
+                    &entry.let_terms,
+                    &mut st,
+                );
             }
             SumVarBinding::AffineShift {
                 field_key,
@@ -448,8 +460,13 @@ fn derive_sum_bounds_impl(
                 }
                 let mut var_map = BTreeMap::new();
                 var_map.insert(source_var.clone(), (field_key.clone(), 0i128));
-                var_map.insert(val_var.clone(), (field_key.clone(), *shift));
-                decompose_single_event_body(inner.as_ref(), &var_map, &mut st);
+                var_map.insert(entry.val_var.clone(), (field_key.clone(), *shift));
+                decompose_single_event_body(
+                    entry.inner.as_ref(),
+                    &var_map,
+                    &entry.let_terms,
+                    &mut st,
+                );
             }
             SumVarBinding::Ineligible(reason) => {
                 st.reject_box(*reason);
@@ -457,10 +474,15 @@ fn derive_sum_bounds_impl(
         }
     }
 
-    let plain_bodies: Vec<Cow<'_, Condition>> = st.plain_bodies.clone();
+    let plain_bodies = std::mem::take(&mut st.plain_bodies);
     let empty_var_map = BTreeMap::new();
-    for body in &plain_bodies {
-        decompose_single_event_body(body.as_ref(), &empty_var_map, &mut st);
+    for entry in &plain_bodies {
+        decompose_single_event_body(
+            entry.body.as_ref(),
+            &empty_var_map,
+            &entry.let_terms,
+            &mut st,
+        );
     }
 
     // Incorporate schema sort / requiredness / pin / partition-key facts when available.
@@ -749,31 +771,115 @@ fn sorts_equal_unordered(a: &TemporalSort, b: &TemporalSort) -> bool {
     }
 }
 
-fn collect_leaf_bodies<'a>(cond: &'a Condition, st: &mut SumAnalyzerState<'a>) {
+fn count_term_nodes(term: &TemporalTerm, limit: usize) -> Option<usize> {
+    if limit == 0 {
+        return None;
+    }
+    match term {
+        TemporalTerm::Arith { left, right, .. } => {
+            let l = count_term_nodes(left, limit - 1)?;
+            let r = count_term_nodes(right, limit - 1 - l)?;
+            Some(1 + l + r)
+        }
+        TemporalTerm::Array(items) => {
+            let mut used = 1usize;
+            for item in items {
+                let n = count_term_nodes(item, limit.checked_sub(used)?)?;
+                used = used.checked_add(n)?;
+            }
+            Some(used)
+        }
+        _ => Some(1),
+    }
+}
+
+fn substitute_let_term(
+    term: &TemporalTerm,
+    terms: &BTreeMap<String, Option<TemporalTerm>>,
+    shadowed: &BTreeSet<String>,
+    budget: &mut usize,
+) -> Option<TemporalTerm> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    match term {
+        TemporalTerm::Var(v) => {
+            if !shadowed.contains(v)
+                && let Some(entry) = terms.get(v)
+            {
+                let resolved = entry.as_ref()?;
+                let extra =
+                    count_term_nodes(resolved, (*budget).saturating_add(1))?.saturating_sub(1);
+                *budget = budget.checked_sub(extra)?;
+                Some(resolved.clone())
+            } else {
+                Some(term.clone())
+            }
+        }
+        TemporalTerm::Arith { op, left, right } => Some(TemporalTerm::Arith {
+            op: *op,
+            left: Box::new(substitute_let_term(left, terms, shadowed, budget)?),
+            right: Box::new(substitute_let_term(right, terms, shadowed, budget)?),
+        }),
+        TemporalTerm::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(substitute_let_term(item, terms, shadowed, budget)?);
+            }
+            Some(TemporalTerm::Array(out))
+        }
+        other => Some(other.clone()),
+    }
+}
+
+fn resolve_const_int(
+    term: &TemporalTerm,
+    disallowed_var: &str,
+    let_terms: &BTreeMap<String, Option<TemporalTerm>>,
+) -> Option<i64> {
+    match term {
+        TemporalTerm::Integer(c) => Some(*c),
+        TemporalTerm::Var(v) if v != disallowed_var => match let_terms.get(v) {
+            Some(Some(TemporalTerm::Integer(c))) => Some(*c),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn collect_leaf_bodies<'a>(
+    cond: &'a Condition,
+    let_env: &ClassifierLetEnv,
+    st: &mut SumAnalyzerState<'a>,
+) {
     match &cond.kind {
         ConditionKind::And { left, right } | ConditionKind::Or { left, right } => {
-            collect_leaf_bodies(left, st);
-            collect_leaf_bodies(right, st);
+            collect_leaf_bodies(left, let_env, st);
+            collect_leaf_bodies(right, let_env, st);
         }
         ConditionKind::Not { inner } => {
-            collect_leaf_bodies(inner, st);
+            collect_leaf_bodies(inner, let_env, st);
         }
         ConditionKind::Formerly { within, body } => {
             if concrete_window_u64(within).is_none() {
                 st.reject_box("non-concrete window on formerly");
                 return;
             }
-            st.plain_bodies.push(Cow::Borrowed(body));
+            st.plain_bodies.push(PlainBodyEntry {
+                body: Cow::Borrowed(body),
+                let_terms: let_env.terms.clone(),
+            });
         }
         ConditionKind::Comparison { left, right, .. } => {
             // Post-aggregation thresholds on the outer comparison are deliberately ignored.
-            collect_term_aggs(left, st);
-            collect_term_aggs(right, st);
+            collect_term_aggs(left, let_env, st);
+            collect_term_aggs(right, let_env, st);
         }
         ConditionKind::Predicate(p) => {
             // Evaluated at the fixed current decision event only; check no embedded aggregates.
             for arg in &p.args {
-                collect_term_aggs(&arg.value, st);
+                collect_term_aggs(&arg.value, let_env, st);
             }
         }
         ConditionKind::Exists { var, body } => {
@@ -782,9 +888,21 @@ fn collect_leaf_bodies<'a>(cond: &'a Condition, st: &mut SumAnalyzerState<'a>) {
                 return;
             };
             if let Some((bound_expr, rest)) = match_let_bind(vname, body) {
-                collect_term_aggs(bound_expr, st);
+                collect_term_aggs(bound_expr, let_env, st);
+                let empty_shadow = BTreeSet::new();
+                let expr_key = canonical_term_key_with_let_exprs(
+                    bound_expr,
+                    &let_env.expr_keys,
+                    &empty_shadow,
+                );
+                let mut budget = MAX_LET_SUBST_NODES;
+                let subst_term =
+                    substitute_let_term(bound_expr, &let_env.terms, &empty_shadow, &mut budget);
+                let mut next_env = let_env.clone();
+                next_env.expr_keys.insert(vname.to_string(), expr_key);
+                next_env.terms.insert(vname.to_string(), subst_term);
                 for c in rest {
-                    collect_leaf_bodies(c, st);
+                    collect_leaf_bodies(c, &next_env, st);
                 }
             } else {
                 st.reject_box("non-let exists binder at leaf level");
@@ -801,16 +919,20 @@ fn collect_leaf_bodies<'a>(cond: &'a Condition, st: &mut SumAnalyzerState<'a>) {
     }
 }
 
-fn collect_term_aggs<'a>(term: &'a TemporalTerm, st: &mut SumAnalyzerState<'a>) {
+fn collect_term_aggs<'a>(
+    term: &'a TemporalTerm,
+    let_env: &ClassifierLetEnv,
+    st: &mut SumAnalyzerState<'a>,
+) {
     match term {
-        TemporalTerm::Agg(agg) => collect_agg_body(agg, st),
+        TemporalTerm::Agg(agg) => collect_agg_body(agg, let_env, st),
         TemporalTerm::Arith { left, right, .. } => {
-            collect_term_aggs(left, st);
-            collect_term_aggs(right, st);
+            collect_term_aggs(left, let_env, st);
+            collect_term_aggs(right, let_env, st);
         }
         TemporalTerm::Array(items) => {
             for item in items {
-                collect_term_aggs(item, st);
+                collect_term_aggs(item, let_env, st);
             }
         }
         TemporalTerm::ParamRef(_) | TemporalTerm::BinderRef(_) => {
@@ -828,7 +950,11 @@ fn collect_term_aggs<'a>(term: &'a TemporalTerm, st: &mut SumAnalyzerState<'a>) 
     }
 }
 
-fn collect_agg_body<'a>(agg: &'a AggExpr, st: &mut SumAnalyzerState<'a>) {
+fn collect_agg_body<'a>(
+    agg: &'a AggExpr,
+    let_env: &ClassifierLetEnv,
+    st: &mut SumAnalyzerState<'a>,
+) {
     match &agg.kind {
         AggExprKind::Count { for_vars, body } => {
             if for_vars.len() != 1 || for_vars[0].ty != TemporalType::Timepoint {
@@ -844,7 +970,12 @@ fn collect_agg_body<'a>(agg: &'a AggExpr, st: &mut SumAnalyzerState<'a>) {
                 st.reject_box("count aggregate is not a flat formerly-tp scan");
                 return;
             };
-            st.plain_bodies.push(inner);
+            let mut inner_terms = let_env.terms.clone();
+            inner_terms.remove(tp_name);
+            st.plain_bodies.push(PlainBodyEntry {
+                body: inner,
+                let_terms: inner_terms,
+            });
         }
         AggExprKind::Sum {
             bound_var,
@@ -886,16 +1017,21 @@ fn collect_agg_body<'a>(agg: &'a AggExpr, st: &mut SumAnalyzerState<'a>) {
                 return;
             };
 
-            let fkey = format!(
-                "S|{w}|{}:{bound_name}|{}",
-                bound_name.len(),
-                canonical_cond_key(inner.as_ref(), &BTreeMap::new(), &BTreeSet::new())
+            let fkey = canonical_sum_feature_key(
+                w,
+                bound_name,
+                tp_name,
+                inner.as_ref(),
+                &let_env.expr_keys,
             );
-            let binding = find_sum_var_binding(inner.as_ref(), bound_name);
+            let mut inner_terms = let_env.terms.clone();
+            inner_terms.remove(tp_name);
+            inner_terms.remove(bound_name);
+            let binding = find_sum_var_binding(inner.as_ref(), bound_name, &inner_terms);
             let bounds = match &binding {
                 SumVarBinding::Direct(fk) => {
                     st.record_sum_field(fk);
-                    extract_positive_const_bounds(inner.as_ref(), bound_name)
+                    extract_positive_const_bounds(inner.as_ref(), bound_name, &inner_terms)
                 }
                 SumVarBinding::AffineShift {
                     field_key,
@@ -908,6 +1044,7 @@ fn collect_agg_body<'a>(agg: &'a AggExpr, st: &mut SumAnalyzerState<'a>) {
                         source_var,
                         bound_name,
                         *shift,
+                        &inner_terms,
                     )
                 }
                 SumVarBinding::Ineligible(reason) => {
@@ -929,6 +1066,7 @@ fn collect_agg_body<'a>(agg: &'a AggExpr, st: &mut SumAnalyzerState<'a>) {
                 inner,
                 val_var: bound_name.to_string(),
                 binding,
+                let_terms: inner_terms,
             });
         }
         AggExprKind::Call(_) => {
@@ -945,7 +1083,11 @@ fn record_malformed_sum(st: &mut SumAnalyzerState<'_>, reason: &'static str) {
     st.reject_box(reason);
 }
 
-fn find_sum_var_binding(cond: &Condition, var_name: &str) -> SumVarBinding {
+fn find_sum_var_binding(
+    cond: &Condition,
+    var_name: &str,
+    let_terms: &BTreeMap<String, Option<TemporalTerm>>,
+) -> SumVarBinding {
     if or_branch_mentions_pred_var(cond, var_name) {
         return SumVarBinding::Ineligible("disjunctive predicate binding for summed variable");
     }
@@ -963,7 +1105,7 @@ fn find_sum_var_binding(cond: &Condition, var_name: &str) -> SumVarBinding {
         ),
         _ => {
             // Check for a top-level positive affine alias `var_name == src + c` (or `src - c`).
-            if let Some((src_var, shift)) = find_positive_affine_alias(cond, var_name) {
+            if let Some((src_var, shift)) = find_positive_affine_alias(cond, var_name, let_terms) {
                 if or_branch_mentions_pred_var(cond, &src_var) {
                     return SumVarBinding::Ineligible(
                         "disjunctive predicate binding for affine-shifted summed variable",
@@ -983,7 +1125,7 @@ fn find_sum_var_binding(cond: &Condition, var_name: &str) -> SumVarBinding {
                     }
                     // Verify `src + shift` cannot saturate under `clamp_64`.
                     let (src_lo, src_hi, has_lo, has_hi) =
-                        raw_positive_const_bounds(cond, &src_var);
+                        raw_positive_const_bounds(cond, &src_var, let_terms);
                     if src_lo > src_hi {
                         return SumVarBinding::AffineShift {
                             field_key: fk,
@@ -1065,19 +1207,26 @@ fn subtree_mentions_pred_var(cond: &Condition, var: &str) -> bool {
     }
 }
 
-fn find_positive_affine_alias(cond: &Condition, target: &str) -> Option<(String, i128)> {
+fn find_positive_affine_alias(
+    cond: &Condition,
+    target: &str,
+    let_terms: &BTreeMap<String, Option<TemporalTerm>>,
+) -> Option<(String, i128)> {
     match &cond.kind {
-        ConditionKind::And { left, right } => find_positive_affine_alias(left, target)
-            .or_else(|| find_positive_affine_alias(right, target)),
+        ConditionKind::And { left, right } => find_positive_affine_alias(left, target, let_terms)
+            .or_else(|| find_positive_affine_alias(right, target, let_terms)),
         ConditionKind::Comparison {
             op: CmpOp::Eq,
             left,
             right,
-        } => match (left, right) {
-            (TemporalTerm::Var(v), rhs) if v == target => extract_var_plus_const(rhs, target),
-            (lhs, TemporalTerm::Var(v)) if v == target => extract_var_plus_const(lhs, target),
-            _ => None,
-        },
+        } => {
+            let candidate = match (left, right) {
+                (TemporalTerm::Var(v), rhs) if v == target => extract_var_plus_const(rhs, target),
+                (lhs, TemporalTerm::Var(v)) if v == target => extract_var_plus_const(lhs, target),
+                _ => None,
+            };
+            candidate.filter(|(src, _)| !let_terms.contains_key(src))
+        }
         _ => None,
     }
 }
@@ -1115,18 +1264,31 @@ fn extract_var_plus_const(term: &TemporalTerm, disallow_var: &str) -> Option<(St
 /// Derives raw constant lower/upper bounds on `var_name` from ONLY top-level positive
 /// `And` comparisons against `TemporalTerm::Integer` literals (never crossing `Or`/`Not`,
 /// never using dynamic `context.*` bounds, and never using post-aggregation thresholds).
-fn raw_positive_const_bounds(cond: &Condition, var_name: &str) -> (i128, i128, bool, bool) {
+fn raw_positive_const_bounds(
+    cond: &Condition,
+    var_name: &str,
+    let_terms: &BTreeMap<String, Option<TemporalTerm>>,
+) -> (i128, i128, bool, bool) {
     let mut lo = i128::from(i64::MIN);
     let mut hi = i128::from(i64::MAX);
     let mut has_lo = false;
     let mut has_hi = false;
-    collect_positive_const_bounds_rec(cond, var_name, &mut lo, &mut hi, &mut has_lo, &mut has_hi);
+    collect_positive_const_bounds_rec(
+        cond,
+        var_name,
+        let_terms,
+        &mut lo,
+        &mut hi,
+        &mut has_lo,
+        &mut has_hi,
+    );
     (lo, hi, has_lo, has_hi)
 }
 
 fn collect_positive_const_bounds_rec(
     cond: &Condition,
     var_name: &str,
+    let_terms: &BTreeMap<String, Option<TemporalTerm>>,
     lo: &mut i128,
     hi: &mut i128,
     has_lo: &mut bool,
@@ -1134,16 +1296,17 @@ fn collect_positive_const_bounds_rec(
 ) {
     match &cond.kind {
         ConditionKind::And { left, right } => {
-            collect_positive_const_bounds_rec(left, var_name, lo, hi, has_lo, has_hi);
-            collect_positive_const_bounds_rec(right, var_name, lo, hi, has_lo, has_hi);
+            collect_positive_const_bounds_rec(left, var_name, let_terms, lo, hi, has_lo, has_hi);
+            collect_positive_const_bounds_rec(right, var_name, let_terms, lo, hi, has_lo, has_hi);
         }
         ConditionKind::Comparison { op, left, right } => {
             let normalized = match (left, right) {
-                (TemporalTerm::Var(v), TemporalTerm::Integer(c)) if v == var_name => {
-                    Some((*op, i128::from(*c)))
+                (TemporalTerm::Var(v), rhs) if v == var_name => {
+                    resolve_const_int(rhs, var_name, let_terms).map(|c| (*op, i128::from(c)))
                 }
-                (TemporalTerm::Integer(c), TemporalTerm::Var(v)) if v == var_name => {
-                    Some((flip_cmp_op(*op), i128::from(*c)))
+                (lhs, TemporalTerm::Var(v)) if v == var_name => {
+                    resolve_const_int(lhs, var_name, let_terms)
+                        .map(|c| (flip_cmp_op(*op), i128::from(c)))
                 }
                 _ => None,
             };
@@ -1180,8 +1343,12 @@ fn collect_positive_const_bounds_rec(
     }
 }
 
-fn extract_positive_const_bounds(cond: &Condition, var_name: &str) -> (i128, i128) {
-    let (lo, hi, has_lo, has_hi) = raw_positive_const_bounds(cond, var_name);
+fn extract_positive_const_bounds(
+    cond: &Condition,
+    var_name: &str,
+    let_terms: &BTreeMap<String, Option<TemporalTerm>>,
+) -> (i128, i128) {
+    let (lo, hi, has_lo, has_hi) = raw_positive_const_bounds(cond, var_name, let_terms);
     if lo > hi {
         // Contradictory positive single-event guard: no event matches, contribution is always 0.
         (0, 0)
@@ -1198,9 +1365,10 @@ fn extract_affine_shift_const_bounds(
     source_var: &str,
     bound_var: &str,
     shift: i128,
+    let_terms: &BTreeMap<String, Option<TemporalTerm>>,
 ) -> (i128, i128) {
-    let (slo, shi, shas_lo, shas_hi) = raw_positive_const_bounds(cond, source_var);
-    let (blo, bhi, bhas_lo, bhas_hi) = raw_positive_const_bounds(cond, bound_var);
+    let (slo, shi, shas_lo, shas_hi) = raw_positive_const_bounds(cond, source_var, let_terms);
+    let (blo, bhi, bhas_lo, bhas_hi) = raw_positive_const_bounds(cond, bound_var, let_terms);
     if slo > shi || blo > bhi {
         return (0, 0);
     }
@@ -1247,6 +1415,7 @@ const fn flip_cmp_op(op: CmpOp) -> CmpOp {
 fn decompose_single_event_body(
     cond: &Condition,
     var_map: &BTreeMap<String, (SumFieldKey, i128)>,
+    let_terms: &BTreeMap<String, Option<TemporalTerm>>,
     st: &mut SumAnalyzerState<'_>,
 ) {
     if !st.box_eligible {
@@ -1254,17 +1423,17 @@ fn decompose_single_event_body(
     }
     match &cond.kind {
         ConditionKind::And { left, right } | ConditionKind::Or { left, right } => {
-            decompose_single_event_body(left, var_map, st);
-            decompose_single_event_body(right, var_map, st);
+            decompose_single_event_body(left, var_map, let_terms, st);
+            decompose_single_event_body(right, var_map, let_terms, st);
         }
         ConditionKind::Not { inner } => {
             // Walk under `Not` so every half-plane atom (including under negation) enters
             // `sum_half_plane_atoms`, guaranteeing every truth assignment is convex.
-            decompose_single_event_body(inner, var_map, st);
+            decompose_single_event_body(inner, var_map, let_terms, st);
         }
-        ConditionKind::Predicate(p) => decompose_predicate_atoms(p, var_map, st),
+        ConditionKind::Predicate(p) => decompose_predicate_atoms(p, var_map, let_terms, st),
         ConditionKind::Comparison { op, left, right } => {
-            decompose_comparison_atoms(*op, left, right, var_map, st);
+            decompose_comparison_atoms(*op, left, right, var_map, let_terms, st);
         }
         ConditionKind::Formerly { .. }
         | ConditionKind::Previous { .. }
@@ -1282,9 +1451,15 @@ fn decompose_single_event_body(
 fn decompose_predicate_atoms(
     pred: &Predicate,
     var_map: &BTreeMap<String, (SumFieldKey, i128)>,
+    let_terms: &BTreeMap<String, Option<TemporalTerm>>,
     st: &mut SumAnalyzerState<'_>,
 ) {
     let sig_id = format!("{:?}::{:?}::{:?}", pred.namespace, pred.action, pred.kind);
+    let shadowed: BTreeSet<String> = if let_terms.is_empty() {
+        BTreeSet::new()
+    } else {
+        var_map.keys().cloned().collect()
+    };
     for arg in &pred.args {
         let path = arg.field_path();
         let field_key = SumFieldKey {
@@ -1295,7 +1470,24 @@ fn decompose_predicate_atoms(
         };
         let is_sum_field = st.distinct_sum_fields.contains(&field_key);
 
-        match &arg.value {
+        let resolved: Cow<'_, TemporalTerm> = match &arg.value {
+            TemporalTerm::Var(v) if var_map.contains_key(v) => Cow::Borrowed(&arg.value),
+            other if let_terms.is_empty() => Cow::Borrowed(other),
+            other => {
+                let mut budget = MAX_LET_SUBST_NODES;
+                let Some(subst) = substitute_let_term(other, let_terms, &shadowed, &mut budget)
+                else {
+                    st.reject_box(format!(
+                        "let-binding expansion exceeded budget on predicate field {}",
+                        path.join(".")
+                    ));
+                    return;
+                };
+                Cow::Owned(subst)
+            }
+        };
+
+        match resolved.as_ref() {
             TemporalTerm::Var(v) => {
                 if let Some((bound_fk, shift)) = var_map.get(v) {
                     if *bound_fk != field_key || *shift != 0 {
@@ -1359,8 +1551,27 @@ fn decompose_comparison_atoms(
     left: &TemporalTerm,
     right: &TemporalTerm,
     var_map: &BTreeMap<String, (SumFieldKey, i128)>,
+    let_terms: &BTreeMap<String, Option<TemporalTerm>>,
     st: &mut SumAnalyzerState<'_>,
 ) {
+    let (left_cow, right_cow): (Cow<'_, TemporalTerm>, Cow<'_, TemporalTerm>) =
+        if let_terms.is_empty() {
+            (Cow::Borrowed(left), Cow::Borrowed(right))
+        } else {
+            let shadowed: BTreeSet<String> = var_map.keys().cloned().collect();
+            let mut budget = MAX_LET_SUBST_NODES;
+            let Some(l) = substitute_let_term(left, let_terms, &shadowed, &mut budget) else {
+                st.reject_box("let-binding expansion exceeded budget in single-event comparison");
+                return;
+            };
+            let Some(r) = substitute_let_term(right, let_terms, &shadowed, &mut budget) else {
+                st.reject_box("let-binding expansion exceeded budget in single-event comparison");
+                return;
+            };
+            (Cow::Owned(l), Cow::Owned(r))
+        };
+    let left = left_cow.as_ref();
+    let right = right_cow.as_ref();
     let mut left_vars = Vec::new();
     let mut right_vars = Vec::new();
     if !collect_term_vars_checked(left, &mut left_vars)
@@ -3203,9 +3414,16 @@ pub fn map_to_greenlight_verdict(
             {
                 return GreenlightVerdict::Inconclusive;
             }
+            let effective_assumptions = has_platform_or_domain_assumptions
+                || scope.is_domain_narrowed()
+                || matches!(scope.provider_tier, ProviderModelTier::ContractOverApprox);
             if is_existential_query {
-                GreenlightVerdict::NotVerified
-            } else if has_platform_or_domain_assumptions {
+                if scope.is_domain_narrowed() {
+                    GreenlightVerdict::Inconclusive
+                } else {
+                    GreenlightVerdict::NotVerified
+                }
+            } else if effective_assumptions {
                 GreenlightVerdict::VerifiedAssuming
             } else if spelling_sensitive {
                 GreenlightVerdict::HoldsOnlyForTheseSpellings
@@ -3240,7 +3458,7 @@ mod tests {
     use super::*;
     use crate::bundle::LeafScopeConstraint;
     use crate::tier::ProofScope;
-    use crate::witness::{ProviderModelTier, TraceWitness, WitnessStatus};
+    use crate::witness::{TraceWitness, WitnessStatus};
     use dogwood_language::temporal_ast::{
         BinderSlot, Interval, NamedArg, TimeUnit, TypedBinder, WithinSpec,
     };
@@ -4301,5 +4519,143 @@ mod tests {
         // Transfer: 1 * (1 + 1) = 2; Approve: 2^1 * (0 + 1) = 2 -> total 4 (instead of 6).
         assert_eq!(b_iso.j_box, Some(4));
         Ok(())
+    }
+
+    #[test]
+    fn p0_1_let_env_propagates_across_thirty_three_sum_leaves_and_convex_box()
+    -> std::result::Result<(), String> {
+        let mut leaves = Vec::with_capacity(33);
+        let mut stats = crate::tier::FlatFragmentStats::default();
+        for i in 1..=33 {
+            let cond = parse_condition(&format!(
+                r#"exists (k: Long). (k == {i} && (sum v for (t: Timepoint), (v: Long). where (formerly within 1h (Owl::Action::"Notice"::request{{ input.tag: k, input.amt: v }} && v >= 0 && v <= 1 && tp(t)))) >= 1)"#
+            ))?;
+            assert!(crate::tier::analyze_flat_condition(&cond, &mut stats));
+            leaves.push(make_leaf(&format!("s{i}"), cond));
+        }
+        assert_eq!(stats.sum_features(), 33);
+
+        let analysis = derive_proven_sum_field_bounds(&leaves);
+        assert_eq!(analysis.sum_feature_count, 33);
+        assert_eq!(analysis.proven_sum_bounds.len(), 33);
+        assert!(analysis.proven_sum_bounds.iter().all(|&b| b == (0, 1)));
+        assert!(
+            analysis.box_eligible,
+            "unexpected ConvexBox rejection: {:?}",
+            analysis.ineligible_reason
+        );
+        assert_eq!(analysis.non_sum_atomic_preds.len(), 33);
+
+        let bound = compute_sound_flat_bound(
+            &QueryContributionSpec {
+                bucket_count: 2,
+                exists_count_features: 0,
+                sum_features: stats.sum_features(),
+                side_count: 1,
+                extra_features: 0,
+                distinct_signature_count: 1,
+                has_distinct_value_agg: false,
+                proven_sum_bounds: analysis.proven_sum_bounds.clone(),
+            },
+            &analysis,
+        );
+        assert_eq!(bound.delta_cert, 1);
+        assert!(bound.full_slots_j >= 33);
+
+        // Two-leaf let-bound sum with unbounded `v` keeps active `ConvexBox` compression.
+        let l1 = make_leaf(
+            "l1",
+            parse_condition(
+                r#"exists (k: Long). (k == 1 && (sum v for (t: Timepoint), (v: Long). where (formerly within 1h (Owl::Action::"Notice"::request{ input.tag: k, input.amt: v } && tp(t)))) >= 10)"#,
+            )?,
+        );
+        let l2 = make_leaf(
+            "l2",
+            parse_condition(
+                r#"exists (k: Long). (k == 2 && (sum v for (t: Timepoint), (v: Long). where (formerly within 1h (Owl::Action::"Notice"::request{ input.tag: k, input.amt: v } && tp(t)))) >= 10)"#,
+            )?,
+        );
+        let a2 = derive_proven_sum_field_bounds(&[l1, l2]);
+        assert_eq!(a2.sum_feature_count, 2);
+        assert!(a2.box_eligible);
+        let b2 = compute_sound_flat_bound(
+            &QueryContributionSpec {
+                bucket_count: 2,
+                exists_count_features: 0,
+                sum_features: 2,
+                side_count: 1,
+                extra_features: 0,
+                distinct_signature_count: 1,
+                has_distinct_value_agg: false,
+                proven_sum_bounds: a2.proven_sum_bounds.clone(),
+            },
+            &a2,
+        );
+        assert!(matches!(b2.certificate, BoundCertificate::ConvexBox { .. }));
+
+        // Let-bound upper comparison threshold resolves constant interval `[0, 5]`.
+        let let_bound_leaf = make_leaf(
+            "hi",
+            parse_condition(
+                r#"exists (hi: Long). (hi == 5 && (sum v for (t: Timepoint), (v: Long). where (formerly within 1h (Owl::Action::"Notice"::request{ input.amt: v } && v >= 0 && v <= hi && tp(t)))) >= 1)"#,
+            )?,
+        );
+        let a_hi = derive_proven_sum_field_bounds(&[let_bound_leaf]);
+        assert!(a_hi.box_eligible);
+        assert_eq!(a_hi.proven_sum_bounds, vec![(0, 5)]);
+
+        // Outer `let v` shadowed by inner `sum v` binder deduplicates to 1 feature.
+        let sh1 = make_leaf(
+            "sh1",
+            parse_condition(
+                r#"exists (v: Long). (v == 1 && (sum v for (t: Timepoint), (v: Long). where (formerly within 1h (Owl::Action::"Notice"::request{ input.amt: v } && tp(t)))) >= 1)"#,
+            )?,
+        );
+        let sh2 = make_leaf(
+            "sh2",
+            parse_condition(
+                r#"exists (v: Long). (v == 2 && (sum v for (t: Timepoint), (v: Long). where (formerly within 1h (Owl::Action::"Notice"::request{ input.amt: v } && tp(t)))) >= 1)"#,
+            )?,
+        );
+        let a_sh = derive_proven_sum_field_bounds(&[sh1, sh2]);
+        assert_eq!(a_sh.sum_feature_count, 1);
+        assert!(a_sh.box_eligible);
+        Ok(())
+    }
+
+    #[test]
+    fn p0_8_and_p0_12_greenlight_verdict_respects_domain_narrowing_and_contract_overapprox() {
+        let narrowed_cfg = AnalysisConfig {
+            domain: QueryDomain::RequestDomain,
+            ..AnalysisConfig::default()
+        };
+        let narrowed_proved = CheckOutcome::Proved {
+            scope: ProofScope::from_config(
+                &narrowed_cfg,
+                ProviderModelTier::None,
+                TierLevel::Tier2ExactDecidable,
+            ),
+        };
+        assert_eq!(
+            map_to_greenlight_verdict(&narrowed_proved, false, false, false),
+            GreenlightVerdict::VerifiedAssuming
+        );
+        assert_eq!(
+            map_to_greenlight_verdict(&narrowed_proved, true, false, false),
+            GreenlightVerdict::Inconclusive
+        );
+
+        let cfg = AnalysisConfig::default();
+        let contract_proved = CheckOutcome::Proved {
+            scope: ProofScope::from_config(
+                &cfg,
+                ProviderModelTier::ContractOverApprox,
+                TierLevel::Tier2ExactDecidable,
+            ),
+        };
+        assert_eq!(
+            map_to_greenlight_verdict(&contract_proved, false, false, false),
+            GreenlightVerdict::VerifiedAssuming
+        );
     }
 }

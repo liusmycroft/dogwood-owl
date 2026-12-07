@@ -2,16 +2,16 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
-use cedar_policy_symcc::CedarSymCompiler;
+use cedar_policy::{RequestEnv, Validator};
 use cedar_policy_symcc::op::Op;
 use cedar_policy_symcc::term::Term;
 use cedar_policy_symcc::term_factory;
 use cedar_policy_symcc::term_type::TermType;
 use dogwood_symcc::{
     AnalysisConfig, CheckOutcome, CompiledDogwoodBundle, CompiledEnvBundle, CustomEnvQuery,
-    Cvc5ProcessConfig, DecisionKind, EnvCustomQuerySession, EnvQueryMode, Error, ProofScope,
-    ProviderModelTier, RequestEnvSummary, Result, SessionMetrics, TierLevel, TraceWitness,
-    UnsatCoreStatus, WitnessStatus, solve_env_custom_query_with_session,
+    DecisionKind, EnvCustomQuerySession, EnvQueryMode, Error, ProofScope, ProviderModelTier,
+    RequestEnvSummary, Result, SessionMetrics, TierLevel, TraceWitness, UnsatCoreStatus,
+    WitnessStatus, solve_env_custom_query_with_session,
 };
 
 use super::enhancements::{
@@ -19,7 +19,10 @@ use super::enhancements::{
     build_dim_exclusion_assumptions, compute_deepest_coords,
     compute_dual_mode_cube_exclusivity_term, project_cond_to_may, select_refine_dims_from_core,
 };
+use super::single_parent::{collect_single_parent_axioms_for_envs, validate_single_parent_types};
+#[cfg(test)]
 use super::static_lattice::build_static_env_lattices;
+use super::static_lattice::{build_static_env_lattices_with_validator, collect_bundle_leaf_ids};
 use super::temporal_lattice::build_temporal_lattices;
 use super::types::{
     AccessSummaryBudget, AccessSummaryResult, AxisFamily, BfsStepTrace, CubeStatus, DimensionTrace,
@@ -37,6 +40,7 @@ const MAX_WITNESS_LIFT_CUBES: usize = 64;
 #[derive(Debug)]
 struct EnvSessionEntry {
     session: EnvCustomQuerySession,
+    term_index: Option<BTreeMap<Term, usize>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -147,14 +151,34 @@ fn register_bool_conjuncts(term: &Term, out: &mut Vec<Term>, index: &mut BTreeMa
     }
 }
 
-fn collect_lattice_registration_terms(
-    dims: &[TemporalLattice],
-    extra_terms: &[Term],
-) -> (Vec<Term>, LatticeProbeMap) {
-    let mut registered = Vec::new();
-    let mut index: BTreeMap<Term, usize> = BTreeMap::new();
-    let mut node_slots = Vec::with_capacity(dims.len());
+fn resolve_probe_slot(term: &Term, index: &BTreeMap<Term, usize>) -> Option<NodeProbeSlot> {
+    if *term == Term::from(true) {
+        return Some(NodeProbeSlot::Const(true));
+    }
+    if *term == Term::from(false) {
+        return Some(NodeProbeSlot::Const(false));
+    }
+    if term.type_of() != TermType::Bool {
+        return None;
+    }
+    let (base, negated) = unwrap_leading_nots(term);
+    if *base == Term::from(true) {
+        return Some(NodeProbeSlot::Const(!negated));
+    }
+    if *base == Term::from(false) {
+        return Some(NodeProbeSlot::Const(negated));
+    }
+    index
+        .get(base)
+        .copied()
+        .map(|reg_idx| NodeProbeSlot::Registered { reg_idx, negated })
+}
 
+fn build_probe_map_from_index(
+    dims: &[TemporalLattice],
+    index: &BTreeMap<Term, usize>,
+) -> Option<LatticeProbeMap> {
+    let mut node_slots = Vec::with_capacity(dims.len());
     for dim in dims {
         let mut slots = Vec::with_capacity(dim.nodes.len());
         for node_id in 0..dim.nodes.len() {
@@ -167,28 +191,57 @@ fn collect_lattice_registration_terms(
                 continue;
             };
             let term = &compiled.cedar_or_temporal_term;
-            let slot = register_bool_atom(term, &mut registered, &mut index);
-            if term.type_of() == TermType::Bool {
-                let neg = term_factory::not(term.clone());
-                let (base_pos, _) = unwrap_leading_nots(term);
-                let (base_neg, _) = unwrap_leading_nots(&neg);
-                if base_neg != base_pos {
-                    let _ = register_bool_atom(&neg, &mut registered, &mut index);
-                }
-            }
-            for enf in &compiled.extra_enforce_terms {
-                register_bool_conjuncts(enf, &mut registered, &mut index);
+            let slot = resolve_probe_slot(term, index);
+            if term.type_of() == TermType::Bool && slot.is_none() {
+                return None;
             }
             slots.push(slot);
         }
         node_slots.push(slots);
     }
+    Some(LatticeProbeMap { node_slots })
+}
 
+fn register_lattice_dims(
+    dims: &[TemporalLattice],
+    registered: &mut Vec<Term>,
+    index: &mut BTreeMap<Term, usize>,
+) {
+    for dim in dims {
+        for node_id in 1..dim.nodes.len() {
+            let Some(compiled) = dim.compiled_terms.get(node_id).and_then(Option::as_ref) else {
+                continue;
+            };
+            let term = &compiled.cedar_or_temporal_term;
+            let _ = register_bool_atom(term, registered, index);
+            if term.type_of() == TermType::Bool {
+                let neg = term_factory::not(term.clone());
+                let (base_pos, _) = unwrap_leading_nots(term);
+                let (base_neg, _) = unwrap_leading_nots(&neg);
+                if base_neg != base_pos {
+                    let _ = register_bool_atom(&neg, registered, index);
+                }
+            }
+            for enf in &compiled.extra_enforce_terms {
+                register_bool_conjuncts(enf, registered, index);
+            }
+        }
+    }
+}
+
+fn collect_multi_lattice_registration_terms(
+    dim_sets: &[&[TemporalLattice]],
+    extra_terms: &[Term],
+) -> (Vec<Term>, BTreeMap<Term, usize>) {
+    let mut registered = Vec::new();
+    let mut index: BTreeMap<Term, usize> = BTreeMap::new();
+    for dims in dim_sets {
+        register_lattice_dims(dims, &mut registered, &mut index);
+    }
     for extra in extra_terms {
         register_bool_conjuncts(extra, &mut registered, &mut index);
     }
-
-    (registered, LatticeProbeMap { node_slots })
+    (registered, index)
 }
 
 /// 双轨预言机（对应数学规范 §4.2）。
@@ -246,7 +299,10 @@ impl<'a> DualOracle<'a> {
             EnvCustomQuerySession::new(bundle, env_bundle, registered_bool_terms, config).await?;
         lock_unpoisoned(&oracle.sessions).insert(
             env_bundle.env_summary().clone(),
-            EnvSessionEntry { session },
+            EnvSessionEntry {
+                session,
+                term_index: None,
+            },
         );
         Ok(oracle)
     }
@@ -261,6 +317,10 @@ impl<'a> DualOracle<'a> {
 
     pub fn sigma_kind(&self) -> SigmaKind {
         self.sigma_kind
+    }
+
+    pub(crate) fn set_sigma_kind(&mut self, sigma_kind: SigmaKind) {
+        self.sigma_kind = sigma_kind;
     }
 
     /// 读取指定 `RequestEnv` 累计的增量会话指标（包含已通过 [`Self::shutdown`] 关闭的会话）。
@@ -304,24 +364,28 @@ impl<'a> DualOracle<'a> {
     async fn take_or_init_session(
         &self,
         env_bundle: &CompiledEnvBundle,
-    ) -> Result<EnvCustomQuerySession> {
+    ) -> Result<EnvSessionEntry> {
         let existing = {
             let mut guard = lock_unpoisoned(&self.sessions);
             guard.remove(env_bundle.env_summary())
         };
         match existing {
-            Some(entry) => Ok(entry.session),
-            None => EnvCustomQuerySession::new(self.bundle, env_bundle, &[], self.config).await,
+            Some(entry) => Ok(entry),
+            None => Ok(EnvSessionEntry {
+                session: EnvCustomQuerySession::new(self.bundle, env_bundle, &[], self.config)
+                    .await?,
+                term_index: None,
+            }),
         }
     }
 
-    async fn return_session(&self, env: RequestEnvSummary, session: EnvCustomQuerySession) {
+    async fn return_session(&self, env: RequestEnvSummary, entry: EnvSessionEntry) {
         let displaced = {
             let mut guard = lock_unpoisoned(&self.sessions);
             match guard.entry(env) {
-                Entry::Occupied(occ) => Some((occ.key().clone(), session)),
+                Entry::Occupied(occ) => Some((occ.key().clone(), entry.session)),
                 Entry::Vacant(vac) => {
-                    vac.insert(EnvSessionEntry { session });
+                    vac.insert(entry);
                     None
                 }
             }
@@ -334,19 +398,18 @@ impl<'a> DualOracle<'a> {
         }
     }
 
-    /// 若 `env_bundle` 尚未建立会话，则一次性预注册 `dims` 全部格节点谓词与 `extra_terms`
-    /// 并返回 1-to-1 索引映射 `Some(LatticeProbeMap)`；若已有现成会话则直接复用并返回 `None`。
-    pub(crate) async fn prepare_env_lattice_session(
+    /// 跨多套维度格（如 `Cond` 与 `Zero`/`May` 共享同一环境）一次性预注册全部布尔项并预热单进程会话。
+    pub(crate) async fn prepare_env_lattice_session_multi(
         &self,
         env_bundle: &CompiledEnvBundle,
-        dims: &[TemporalLattice],
+        dim_sets: &[&[TemporalLattice]],
         extra_terms: &[Term],
-    ) -> Result<Option<LatticeProbeMap>> {
+    ) -> Result<()> {
         let key = env_bundle.env_summary();
         if lock_unpoisoned(&self.sessions).contains_key(key) {
-            return Ok(None);
+            return Ok(());
         }
-        let (registered, probe_map) = collect_lattice_registration_terms(dims, extra_terms);
+        let (registered, index) = collect_multi_lattice_registration_terms(dim_sets, extra_terms);
         let session =
             EnvCustomQuerySession::new(self.bundle, env_bundle, &registered, self.config).await?;
         let inserted = {
@@ -354,13 +417,58 @@ impl<'a> DualOracle<'a> {
             match guard.entry(key.clone()) {
                 Entry::Occupied(_) => Err(session),
                 Entry::Vacant(vac) => {
-                    vac.insert(EnvSessionEntry { session });
+                    vac.insert(EnvSessionEntry {
+                        session,
+                        term_index: Some(index),
+                    });
+                    Ok(())
+                }
+            }
+        };
+        if let Err(mut extra) = inserted {
+            extra.shutdown().await;
+            let mut closed = lock_unpoisoned(&self.closed_metrics);
+            let acc = closed.entry(key.clone()).or_default();
+            accumulate_metrics(acc, extra.metrics());
+        }
+        Ok(())
+    }
+
+    /// 若 `env_bundle` 尚未建立会话，则一次性预注册 `dims` 全部格节点谓词与 `extra_terms`
+    /// 并返回 1-to-1 索引映射 `Some(LatticeProbeMap)`；若已有预索引会话且覆盖 `dims` 全部布尔节点，
+    /// 直接复用该持久化会话并重建映射，否则返回 `None`。
+    pub(crate) async fn prepare_env_lattice_session(
+        &self,
+        env_bundle: &CompiledEnvBundle,
+        dims: &[TemporalLattice],
+        extra_terms: &[Term],
+    ) -> Result<Option<LatticeProbeMap>> {
+        let key = env_bundle.env_summary();
+        if let Some(existing) = lock_unpoisoned(&self.sessions).get(key) {
+            return Ok(existing
+                .term_index
+                .as_ref()
+                .and_then(|index| build_probe_map_from_index(dims, index)));
+        }
+        let (registered, index) = collect_multi_lattice_registration_terms(&[dims], extra_terms);
+        let probe_map = build_probe_map_from_index(dims, &index);
+        let session =
+            EnvCustomQuerySession::new(self.bundle, env_bundle, &registered, self.config).await?;
+        let inserted = {
+            let mut guard = lock_unpoisoned(&self.sessions);
+            match guard.entry(key.clone()) {
+                Entry::Occupied(_) => Err(session),
+                Entry::Vacant(vac) => {
+                    vac.insert(EnvSessionEntry {
+                        session,
+                        term_index: Some(index),
+                    });
                     Ok(())
                 }
             }
         };
         match inserted {
-            Ok(()) => Ok(Some(probe_map)),
+            Ok(()) => Ok(probe_map),
             Err(mut extra) => {
                 extra.shutdown().await;
                 let mut closed = lock_unpoisoned(&self.closed_metrics);
@@ -378,12 +486,12 @@ impl<'a> DualOracle<'a> {
         if self.sigma_kind == SigmaKind::Zero || self.bundle.executable_leaves().is_empty() {
             return Ok(true);
         }
-        let session = self.take_or_init_session(env_bundle).await?;
+        let entry = self.take_or_init_session(env_bundle).await?;
         let exact = matches!(
-            session.tier_certificate().tier,
+            entry.session.tier_certificate().tier,
             TierLevel::Tier0ZeroHistory | TierLevel::Tier2ExactDecidable
         );
-        self.return_session(env_bundle.env_summary().clone(), session)
+        self.return_session(env_bundle.env_summary().clone(), entry)
             .await;
         Ok(exact)
     }
@@ -391,14 +499,14 @@ impl<'a> DualOracle<'a> {
     async fn execute_on_session(
         &self,
         env_bundle: &CompiledEnvBundle,
-        mut session: EnvCustomQuerySession,
+        mut entry: EnvSessionEntry,
         base_query: &CustomEnvQuery,
         assumption_terms: &[(String, Term)],
         require_unbounded: bool,
         probe_registered_bools: bool,
     ) -> Result<(ProbeResult, UnsatCoreStatus, Vec<Option<bool>>)> {
         let res = Box::pin(solve_env_custom_query_with_session(
-            &mut session,
+            &mut entry.session,
             self.bundle,
             env_bundle,
             base_query,
@@ -407,7 +515,7 @@ impl<'a> DualOracle<'a> {
             self.config,
         ))
         .await;
-        self.return_session(env_bundle.env_summary().clone(), session)
+        self.return_session(env_bundle.env_summary().clone(), entry)
             .await;
         let out = match res {
             Ok(out) => out,
@@ -601,14 +709,14 @@ impl<'a> DualOracle<'a> {
 
         let expected_leaves = extract_expected_leaves(self.bundle, env_bundle, formula);
         let target_terms = build_target_terms(formula, extra_enforce);
-        let session = self.take_or_init_session(env_bundle).await?;
+        let entry = self.take_or_init_session(env_bundle).await?;
         let (mode, require_unbounded) = if self.sigma_kind == SigmaKind::Zero {
             (EnvQueryMode::ZeroHistory, false)
         } else if self.bundle.executable_leaves().is_empty() {
             (EnvQueryMode::ExactOrBounded, true)
         } else {
             let exact_decidable = matches!(
-                session.tier_certificate().tier,
+                entry.session.tier_certificate().tier,
                 TierLevel::Tier0ZeroHistory | TierLevel::Tier2ExactDecidable
             );
             if want_witness || exact_decidable {
@@ -628,7 +736,7 @@ impl<'a> DualOracle<'a> {
         let (probe, _, probed_bools) = self
             .execute_on_session(
                 env_bundle,
-                session,
+                entry,
                 &query,
                 &[],
                 require_unbounded,
@@ -636,6 +744,69 @@ impl<'a> DualOracle<'a> {
             )
             .await?;
         Ok((probe, probed_bools))
+    }
+
+    /// 复用当前环境的持久化 [`EnvCustomQuerySession`] 复核不含 Provider/时序叶的排他公式在
+    /// pre-Cedar 报错域（不假设 `sess_prov_ok`）上是否仍不可满足，避免每次派生一次性 `cvc5` 子进程。
+    async fn check_raw_cedar_excl_unsat(
+        &self,
+        env_bundle: &CompiledEnvBundle,
+        excl: &Term,
+        extra_enforce: &[Term],
+    ) -> Result<RawCedarCheck> {
+        if *excl == Term::from(false) || extra_enforce.iter().any(|t| *t == Term::from(false)) {
+            return Ok(RawCedarCheck::Unsat);
+        }
+        let mut entry = self.take_or_init_session(env_bundle).await?;
+        if !entry.session.universe().has_decision_sig() {
+            self.return_session(env_bundle.env_summary().clone(), entry)
+                .await;
+            return Ok(RawCedarCheck::Sat);
+        }
+        let target_terms = build_target_terms(excl, extra_enforce);
+        let mode = if self.bundle.executable_leaves().is_empty() {
+            EnvQueryMode::ZeroHistory
+        } else {
+            EnvQueryMode::OverApproxTier1
+        };
+        let query = CustomEnvQuery {
+            target_terms,
+            mode,
+            expected_decision: None,
+            expect_error: true,
+            expected_leaves: BTreeMap::new(),
+        };
+        let res = Box::pin(solve_env_custom_query_with_session(
+            &mut entry.session,
+            self.bundle,
+            env_bundle,
+            &query,
+            &[],
+            false,
+            self.config,
+        ))
+        .await;
+        self.return_session(env_bundle.env_summary().clone(), entry)
+            .await;
+        match res {
+            Ok(out) => match out.outcome {
+                CheckOutcome::Proved { scope }
+                    if scope.provider_tier != ProviderModelTier::ContractOverApprox =>
+                {
+                    Ok(RawCedarCheck::Unsat)
+                }
+                CheckOutcome::Proved { .. } | CheckOutcome::Counterexample { .. } => {
+                    Ok(RawCedarCheck::Sat)
+                }
+                other => match timeout_reason_from_outcome(&other) {
+                    Some(reason) => Ok(RawCedarCheck::Timeout(reason)),
+                    None => Ok(RawCedarCheck::Sat),
+                },
+            },
+            Err(Error::ReplayMismatch { .. }) => Ok(RawCedarCheck::Sat),
+            Err(err) if err.is_solver_unknown() => Ok(RawCedarCheck::Timeout(err.to_string())),
+            Err(err) => Err(err),
+        }
     }
 
     /// 全域上界不可满足检查 `OverUNSAT(Target, psi)`（域为 `Omega_cedar`）：仅全域 UNSAT 返回 `Some(ProofScope)`。
@@ -744,6 +915,7 @@ struct StaticEnvLatticeCache {
 }
 
 impl StaticEnvLatticeCache {
+    #[cfg(test)]
     fn build(
         bundle: &CompiledDogwoodBundle,
         env_bundle: &CompiledEnvBundle,
@@ -751,6 +923,31 @@ impl StaticEnvLatticeCache {
     ) -> Self {
         let (dims, single_parent_axioms, single_parent_axiom_terms, axiom_enforce_terms) =
             build_static_env_lattices(bundle, env_bundle, single_parent_types);
+        Self {
+            dims,
+            single_parent_axioms,
+            single_parent_axiom_terms,
+            axiom_enforce_terms,
+        }
+    }
+
+    fn build_with_validator(
+        bundle: &CompiledDogwoodBundle,
+        env_bundle: &CompiledEnvBundle,
+        validator: &Validator,
+        leaf_ids: &BTreeSet<&str>,
+        single_parent_types: &[String],
+        precomputed_raw_axioms: Option<Vec<String>>,
+    ) -> Self {
+        let (dims, single_parent_axioms, single_parent_axiom_terms, axiom_enforce_terms) =
+            build_static_env_lattices_with_validator(
+                bundle,
+                env_bundle,
+                validator,
+                leaf_ids,
+                single_parent_types,
+                precomputed_raw_axioms,
+            );
         Self {
             dims,
             single_parent_axioms,
@@ -835,6 +1032,7 @@ fn finalize_env_lattice_bundle(
 }
 
 /// 组装单个 `RequestEnv` 的静态与时序维度格束，执行白名单过滤、`max_dims` 优先级截断与字典序稳定排序。
+#[cfg(test)]
 pub(crate) fn build_env_lattice_bundle(
     bundle: &CompiledDogwoodBundle,
     env_bundle: &CompiledEnvBundle,
@@ -891,6 +1089,86 @@ pub async fn summarize_all_tiers_with_trace(
     summarize_all_tiers_inner(bundle, budget, config, true).await
 }
 
+type TierSummaryPair = (AccessSummaryResult, Option<EnvTrace>);
+
+#[allow(clippy::too_many_arguments)]
+async fn summarize_stateful_env_all_tiers(
+    oracle: &mut DualOracle<'_>,
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    static_lat: EnvLatticeBundle,
+    cond_lat: EnvLatticeBundle,
+    budget: &AccessSummaryBudget,
+    config: &AnalysisConfig,
+    record_trace: bool,
+) -> Result<(TierSummaryPair, TierSummaryPair, TierSummaryPair)> {
+    // 预热单一持久化会话并注册 Cond 与 static 两套维度格的并集，跨 Cond / May(回退) / Zero 共享同一 `cvc5` 进程与 `sess_zero_hist`。
+    if budget.max_queries > 0 {
+        let mut extra_terms = Vec::with_capacity(
+            cond_lat.single_parent_axiom_terms.len() + cond_lat.axiom_enforce_terms.len(),
+        );
+        extra_terms.extend(cond_lat.single_parent_axiom_terms.iter().cloned());
+        extra_terms.extend(cond_lat.axiom_enforce_terms.iter().cloned());
+        oracle
+            .prepare_env_lattice_session_multi(
+                env_bundle,
+                &[cond_lat.dims.as_slice(), static_lat.dims.as_slice()],
+                &extra_terms,
+            )
+            .await?;
+    }
+
+    oracle.set_sigma_kind(SigmaKind::Cond);
+    let cond_ctx = EnvSummaryCtx {
+        bundle,
+        env_bundle,
+        sigma_kind: SigmaKind::Cond,
+        budget,
+        config,
+        record_trace,
+        allow_witness_lifting: true,
+    };
+    let (cond_res, cond_trace) =
+        summarize_single_env_with_oracle(oracle, &cond_ctx, cond_lat.clone()).await?;
+
+    let may_pair = match try_zero_query_may_projection(
+        &cond_res,
+        &cond_lat,
+        &static_lat,
+        budget,
+        record_trace,
+    ) {
+        Some(projected) => projected,
+        None => {
+            oracle.set_sigma_kind(SigmaKind::May);
+            let may_ctx = EnvSummaryCtx {
+                bundle,
+                env_bundle,
+                sigma_kind: SigmaKind::May,
+                budget,
+                config,
+                record_trace,
+                allow_witness_lifting: true,
+            };
+            summarize_single_env_with_oracle(oracle, &may_ctx, static_lat.clone()).await?
+        }
+    };
+
+    oracle.set_sigma_kind(SigmaKind::Zero);
+    let zero_ctx = EnvSummaryCtx {
+        bundle,
+        env_bundle,
+        sigma_kind: SigmaKind::Zero,
+        budget,
+        config,
+        record_trace,
+        allow_witness_lifting: true,
+    };
+    let zero_pair = summarize_single_env_with_oracle(oracle, &zero_ctx, static_lat).await?;
+
+    Ok((zero_pair, may_pair, (cond_res, cond_trace)))
+}
+
 async fn summarize_all_tiers_inner(
     bundle: &CompiledDogwoodBundle,
     budget: &AccessSummaryBudget,
@@ -898,8 +1176,36 @@ async fn summarize_all_tiers_inner(
     record_trace: bool,
 ) -> Result<(Vec<AccessSummaryResult>, SaTraceReport)> {
     config.validate()?;
+    validate_single_parent_types(
+        bundle.augmented_schema().as_ref(),
+        &budget.single_parent_types,
+    )?;
     let env_count = bundle.envs().len();
     let is_pure_cedar = bundle.executable_leaves().is_empty();
+    let validator = Validator::new(bundle.augmented_schema().clone());
+    let leaf_ids = collect_bundle_leaf_ids(bundle);
+    let active_envs: Vec<bool> = bundle
+        .envs()
+        .iter()
+        .map(|env_bundle| bundle.env_has_decision_sig(env_bundle))
+        .collect();
+    let active_env_refs: Vec<&RequestEnv> = bundle
+        .envs()
+        .iter()
+        .zip(active_envs.iter())
+        .filter(|(_, active)| **active)
+        .map(|(env_bundle, _)| env_bundle.env())
+        .collect();
+    let mut precomputed_axioms = collect_single_parent_axioms_for_envs(
+        bundle.augmented_schema().as_ref(),
+        &validator,
+        &active_env_refs,
+        &[bundle.lowered().as_cedar()],
+        &budget.single_parent_types,
+        &leaf_ids,
+    )
+    .into_iter();
+
     let mut zero_results = Vec::with_capacity(env_count);
     let mut may_results = Vec::with_capacity(env_count);
     let mut cond_results = Vec::with_capacity(env_count);
@@ -907,8 +1213,8 @@ async fn summarize_all_tiers_inner(
     let mut may_traces = Vec::new();
     let mut cond_traces = Vec::new();
 
-    for env_bundle in bundle.envs() {
-        if !bundle.env_has_decision_sig(env_bundle) {
+    for (env_bundle, has_sig) in bundle.envs().iter().zip(active_envs) {
+        if !has_sig {
             for (kind, out_res, out_trace) in [
                 (SigmaKind::Zero, &mut zero_results, &mut zero_traces),
                 (SigmaKind::May, &mut may_results, &mut may_traces),
@@ -924,9 +1230,15 @@ async fn summarize_all_tiers_inner(
             continue;
         }
 
-        // 每环境仅构造一次静态树格并在 Zero / Cond / May（含投影与回退）间复用。
-        let static_cache =
-            StaticEnvLatticeCache::build(bundle, env_bundle, &budget.single_parent_types);
+        // 每环境仅构造一次静态树格，并复用整包共享 `Validator` 与预校验单亲公理。
+        let static_cache = StaticEnvLatticeCache::build_with_validator(
+            bundle,
+            env_bundle,
+            &validator,
+            &leaf_ids,
+            &budget.single_parent_types,
+            precomputed_axioms.next(),
+        );
 
         if is_pure_cedar {
             let static_lat = static_cache.into_env_lattice_bundle(
@@ -981,60 +1293,29 @@ async fn summarize_all_tiers_inner(
             config,
         );
 
-        let zero_ctx = EnvSummaryCtx {
+        let mut shared_oracle = DualOracle::with_sigma_kind(bundle, config, SigmaKind::Cond);
+        let tier_res = Box::pin(summarize_stateful_env_all_tiers(
+            &mut shared_oracle,
             bundle,
             env_bundle,
-            sigma_kind: SigmaKind::Zero,
+            static_lat,
+            cond_lat,
             budget,
             config,
             record_trace,
-            allow_witness_lifting: true,
-        };
-        let (zero_res, zero_trace) =
-            summarize_single_env_with_lattice(&zero_ctx, static_lat.clone()).await?;
+        ))
+        .await;
+        shared_oracle.shutdown().await;
+        let ((zero_res, zero_trace), (may_res, may_trace), (cond_res, cond_trace)) = tier_res?;
+
         zero_results.push(zero_res);
         if let Some(trace) = zero_trace {
             zero_traces.push(trace);
         }
-
-        let cond_ctx = EnvSummaryCtx {
-            bundle,
-            env_bundle,
-            sigma_kind: SigmaKind::Cond,
-            budget,
-            config,
-            record_trace,
-            allow_witness_lifting: true,
-        };
-        let (cond_res, cond_trace) =
-            summarize_single_env_with_lattice(&cond_ctx, cond_lat.clone()).await?;
-
-        let (may_res, may_trace) = match try_zero_query_may_projection(
-            &cond_res,
-            &cond_lat,
-            &static_lat,
-            budget,
-            record_trace,
-        ) {
-            Some(projected) => projected,
-            None => {
-                let may_ctx = EnvSummaryCtx {
-                    bundle,
-                    env_bundle,
-                    sigma_kind: SigmaKind::May,
-                    budget,
-                    config,
-                    record_trace,
-                    allow_witness_lifting: true,
-                };
-                summarize_single_env_with_lattice(&may_ctx, static_lat).await?
-            }
-        };
         may_results.push(may_res);
         if let Some(trace) = may_trace {
             may_traces.push(trace);
         }
-
         cond_results.push(cond_res);
         if let Some(trace) = cond_trace {
             cond_traces.push(trace);
@@ -1143,7 +1424,35 @@ async fn summarize_access_inner(
     record_trace: bool,
 ) -> Result<(Vec<AccessSummaryResult>, SaTraceReport)> {
     config.validate()?;
+    validate_single_parent_types(
+        bundle.augmented_schema().as_ref(),
+        &budget.single_parent_types,
+    )?;
     let env_count = bundle.envs().len();
+    let validator = Validator::new(bundle.augmented_schema().clone());
+    let leaf_ids = collect_bundle_leaf_ids(bundle);
+    let active_envs: Vec<bool> = bundle
+        .envs()
+        .iter()
+        .map(|env_bundle| bundle.env_has_decision_sig(env_bundle))
+        .collect();
+    let active_env_refs: Vec<&RequestEnv> = bundle
+        .envs()
+        .iter()
+        .zip(active_envs.iter())
+        .filter(|(_, active)| **active)
+        .map(|(env_bundle, _)| env_bundle.env())
+        .collect();
+    let mut precomputed_axioms = collect_single_parent_axioms_for_envs(
+        bundle.augmented_schema().as_ref(),
+        &validator,
+        &active_env_refs,
+        &[bundle.lowered().as_cedar()],
+        &budget.single_parent_types,
+        &leaf_ids,
+    )
+    .into_iter();
+
     let mut results = Vec::with_capacity(env_count);
     let mut env_traces = if record_trace {
         Vec::with_capacity(env_count)
@@ -1151,10 +1460,30 @@ async fn summarize_access_inner(
         Vec::new()
     };
 
-    for env_bundle in bundle.envs() {
-        let (res, trace_opt) =
-            summarize_single_env(bundle, env_bundle, sigma_kind, budget, config, record_trace)
-                .await?;
+    for (env_bundle, has_sig) in bundle.envs().iter().zip(active_envs) {
+        let (res, trace_opt) = if !has_sig {
+            no_decision_sig_summary(env_bundle, sigma_kind, budget, config, record_trace)
+        } else {
+            let env_lat = StaticEnvLatticeCache::build_with_validator(
+                bundle,
+                env_bundle,
+                &validator,
+                &leaf_ids,
+                &budget.single_parent_types,
+                precomputed_axioms.next(),
+            )
+            .into_env_lattice_bundle(bundle, env_bundle, sigma_kind, budget, config);
+            let ctx = EnvSummaryCtx {
+                bundle,
+                env_bundle,
+                sigma_kind,
+                budget,
+                config,
+                record_trace,
+                allow_witness_lifting: true,
+            };
+            summarize_single_env_with_lattice(&ctx, env_lat).await?
+        };
         results.push(res);
         if let Some(trace) = trace_opt {
             env_traces.push(trace);
@@ -1439,39 +1768,6 @@ fn no_decision_sig_summary(
     };
     let env_trace = trace.finish(&result);
     (result, env_trace)
-}
-
-async fn summarize_single_env(
-    bundle: &CompiledDogwoodBundle,
-    env_bundle: &CompiledEnvBundle,
-    sigma_kind: SigmaKind,
-    budget: &AccessSummaryBudget,
-    config: &AnalysisConfig,
-    record_trace: bool,
-) -> Result<(AccessSummaryResult, Option<EnvTrace>)> {
-    // 1. 环境中无决策签名：直接返回空摘要与全局极小性证书。
-    if !bundle.env_has_decision_sig(env_bundle) {
-        return Ok(no_decision_sig_summary(
-            env_bundle,
-            sigma_kind,
-            budget,
-            config,
-            record_trace,
-        ));
-    }
-
-    // 2. 构造环境维度格与单亲互斥公理。
-    let env_lat = build_env_lattice_bundle(bundle, env_bundle, sigma_kind, budget, config);
-    let ctx = EnvSummaryCtx {
-        bundle,
-        env_bundle,
-        sigma_kind,
-        budget,
-        config,
-        record_trace,
-        allow_witness_lifting: true,
-    };
-    summarize_single_env_with_lattice(&ctx, env_lat).await
 }
 
 async fn summarize_single_env_with_lattice(
@@ -1823,6 +2119,12 @@ async fn summarize_single_env_with_oracle(
     }
 
     // 6. 标准 CAV 2020 Fig. 4 FIFO BFS 主循环（若见证抬升已证全覆盖则直接跳过）。
+    let can_use_mask = dims_have_root_top(&dims);
+    let mut accepted_masks: Vec<u128> = if can_use_mask {
+        accepted_coords.iter().map(|c| fixed_dims_mask(c)).collect()
+    } else {
+        Vec::new()
+    };
     let mut wkl: VecDeque<Vec<usize>> = if fully_covered {
         VecDeque::new()
     } else {
@@ -1835,8 +2137,14 @@ async fn summarize_single_env_with_oracle(
     };
 
     while let Some(sigma) = wkl.pop_front() {
-        // 出队包含剪枝。
-        if is_covered(&dims, &sigma, &accepted_coords) {
+        // 出队包含剪枝（先用固定维度 u128 位掩码快速拒绝不可能覆盖的祖先）。
+        if is_covered_with_masks(
+            &dims,
+            &sigma,
+            &accepted_coords,
+            &accepted_masks,
+            can_use_mask,
+        ) {
             if trace.enabled {
                 trace.push_step(
                     "dequeue_pruned",
@@ -1867,6 +2175,9 @@ async fn summarize_single_env_with_oracle(
                 Vec::new(),
                 Some(BUDGET_CAP_NOTE.to_string()),
             );
+            if can_use_mask {
+                accepted_masks.push(fixed_dims_mask(&sigma));
+            }
             accepted_coords.push(sigma.clone());
             accepted.push(AcceptedEntry {
                 coords: sigma,
@@ -1932,6 +2243,8 @@ async fn summarize_single_env_with_oracle(
                 &mut visited,
                 &mut wkl,
                 &accepted_coords,
+                &accepted_masks,
+                can_use_mask,
                 trace.enabled,
             );
             if trace.enabled {
@@ -2040,6 +2353,8 @@ async fn summarize_single_env_with_oracle(
                             &mut visited,
                             &mut wkl,
                             &accepted_coords,
+                            &accepted_masks,
+                            can_use_mask,
                             trace.enabled,
                         );
                         if trace.enabled {
@@ -2059,6 +2374,8 @@ async fn summarize_single_env_with_oracle(
                             &mut visited,
                             &mut wkl,
                             &accepted_coords,
+                            &accepted_masks,
+                            can_use_mask,
                             trace.enabled,
                         );
                         if trace.enabled {
@@ -2089,6 +2406,9 @@ async fn summarize_single_env_with_oracle(
                     vec![witness],
                     None,
                 );
+                if can_use_mask {
+                    accepted_masks.push(fixed_dims_mask(&sigma));
+                }
                 accepted_coords.push(sigma.clone());
                 accepted.push(AcceptedEntry {
                     coords: sigma,
@@ -2114,6 +2434,9 @@ async fn summarize_single_env_with_oracle(
                     Vec::new(),
                     Some(format!("求解器超时，安全过近似保留: {reason}")),
                 );
+                if can_use_mask {
+                    accepted_masks.push(fixed_dims_mask(&sigma));
+                }
                 accepted_coords.push(sigma.clone());
                 accepted.push(AcceptedEntry {
                     coords: sigma,
@@ -2138,6 +2461,9 @@ async fn summarize_single_env_with_oracle(
                     Vec::new(),
                     Some(MAY_GAP_NOTE.to_string()),
                 );
+                if can_use_mask {
+                    accepted_masks.push(fixed_dims_mask(&sigma));
+                }
                 accepted_coords.push(sigma.clone());
                 accepted.push(AcceptedEntry {
                     coords: sigma,
@@ -2450,6 +2776,16 @@ async fn run_witness_lifting_phase(
         }
 
         // 仅用当前已接受集合的极大反链构造阻断公式 `Allow /\ axioms /\ /\_{c} !chi_c`。
+        let can_use_mask = dims_have_root_top(dims);
+        let coord_masks: Vec<u128> = if can_use_mask {
+            progress
+                .accepted_coords
+                .iter()
+                .map(|c| fixed_dims_mask(c))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let maximal_indices: Vec<usize> = (0..progress.accepted_coords.len())
             .filter(|&i| {
                 !progress
@@ -2457,7 +2793,7 @@ async fn run_witness_lifting_phase(
                     .iter()
                     .enumerate()
                     .any(|(j, other)| {
-                        if j == i {
+                        if j == i || (can_use_mask && (coord_masks[j] & !coord_masks[i]) != 0) {
                             false
                         } else if progress.accepted_coords[i] == *other {
                             j < i
@@ -2551,6 +2887,7 @@ fn all_immediate_children(dims: &[TemporalLattice], sigma: &[usize]) -> Vec<Stat
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refine_dims_into_worklist(
     dims: &[TemporalLattice],
     sigma: &[usize],
@@ -2558,6 +2895,8 @@ fn refine_dims_into_worklist(
     visited: &mut HashSet<Vec<usize>>,
     wkl: &mut VecDeque<Vec<usize>>,
     accepted_coords: &[Vec<usize>],
+    accepted_masks: &[u128],
+    can_use_mask: bool,
     record_trace: bool,
 ) -> RefineTrace {
     let mut enqueued = Vec::new();
@@ -2567,7 +2906,15 @@ fn refine_dims_into_worklist(
         for &child_id in dim.idom(sigma[k]) {
             let mut next = sigma.to_vec();
             next[k] = child_id;
-            if dim_selected && !visited.contains(&next) && !is_covered(dims, &next, accepted_coords)
+            if dim_selected
+                && !visited.contains(&next)
+                && !is_covered_with_masks(
+                    dims,
+                    &next,
+                    accepted_coords,
+                    accepted_masks,
+                    can_use_mask,
+                )
             {
                 if record_trace {
                     enqueued.push(state_map(dims, &next));
@@ -2619,15 +2966,21 @@ fn m1_keep_maximal_entries(
         }
     }
 
-    // 2. 过滤结构极大元，严禁折叠非完备兄弟。
+    // 2. 过滤结构极大元，严禁折叠非完备兄弟（先以固定维度 u128 位掩码预过滤）。
     let entries: Vec<AcceptedEntry> = by_coords.into_values().collect();
+    let can_use_mask = dims_have_root_top(dims);
+    let masks: Vec<u128> = if can_use_mask {
+        entries.iter().map(|e| fixed_dims_mask(&e.coords)).collect()
+    } else {
+        Vec::new()
+    };
     let mut absorbed_by: Vec<Option<usize>> = vec![None; entries.len()];
     for (i, ei) in entries.iter().enumerate() {
-        if let Some((j, _)) = entries
-            .iter()
-            .enumerate()
-            .find(|(j, ej)| *j != i && cube_refines(dims, &ei.coords, &ej.coords))
-        {
+        if let Some((j, _)) = entries.iter().enumerate().find(|(j, ej)| {
+            *j != i
+                && (!can_use_mask || (masks[*j] & !masks[i]) == 0)
+                && cube_refines(dims, &ei.coords, &ej.coords)
+        }) {
             absorbed_by[i] = Some(j);
         }
     }
@@ -2882,30 +3235,6 @@ fn term_mentions_providers_or_leaves_rec<'a>(
     }
 }
 
-async fn check_raw_cedar_excl_unsat(
-    env_bundle: &CompiledEnvBundle,
-    excl: &Term,
-    extra_enforce: &[Term],
-    config: &AnalysisConfig,
-) -> Result<RawCedarCheck> {
-    if *excl == Term::from(false) || extra_enforce.iter().any(|t| *t == Term::from(false)) {
-        return Ok(RawCedarCheck::Unsat);
-    }
-    let proc_cfg = Cvc5ProcessConfig::from_analysis_config(config)?;
-    let solver = proc_cfg.spawn_local_solver()?;
-    let mut compiler = CedarSymCompiler::new(solver)?;
-    let target_terms = build_target_terms(excl, extra_enforce);
-    let asserts = env_bundle.build_query_asserts(target_terms);
-    match compiler.check_unsat_raw(asserts, env_bundle.symenv()).await {
-        Ok(true) => Ok(RawCedarCheck::Unsat),
-        Ok(false) => Ok(RawCedarCheck::Sat),
-        Err(cedar_policy_symcc::err::Error::SolverUnknown) => Ok(RawCedarCheck::Timeout(
-            "raw Cedar domain probe returned unknown".to_string(),
-        )),
-        Err(err) => Err(Error::from(err)),
-    }
-}
-
 async fn m2_serial_prune_internal(
     oracle: &DualOracle<'_>,
     env_bundle: &CompiledEnvBundle,
@@ -2953,8 +3282,16 @@ async fn m2_serial_prune_internal(
 
             // 强 M2 残余引理快路径（数学规范 §4.3 L358）：处于反链中且持有经 BFS/抬升核验的自身原生重放残余见证时，
             // 由单维树序三分律有 `T /\ R_c <= T /\ E_c <= E_c`，在 Domain 与 TargetAllow 下均 0 查询通过。
+            let can_use_mask = dims_have_root_top(dims);
+            let cur_mask = if can_use_mask {
+                fixed_dims_mask(&active[idx].coords)
+            } else {
+                0
+            };
             let not_covered_by_other = active.iter().enumerate().all(|(j, other)| {
-                j == idx || !cube_refines(dims, &active[idx].coords, &other.coords)
+                j == idx
+                    || (can_use_mask && (fixed_dims_mask(&other.coords) & !cur_mask) != 0)
+                    || !cube_refines(dims, &active[idx].coords, &other.coords)
             });
             if active[idx].has_residual_witness && has_verified_witness && not_covered_by_other {
                 active[idx].cube.semantically_minimal = true;
@@ -2963,8 +3300,15 @@ async fn m2_serial_prune_internal(
             }
 
             // 结构互斥快路径：仅对内部 BFS 产物启用，与其余活跃立方体两两结构互斥且已有原生重放见证。
+            let exact_mask_width = can_use_mask && dims.len() <= 128;
             let disjoint_from_others = active.iter().enumerate().all(|(j, other)| {
-                j == idx || cubes_structurally_disjoint(dims, &active[idx].coords, &other.coords)
+                if j == idx {
+                    return true;
+                }
+                if exact_mask_width && (fixed_dims_mask(&other.coords) & cur_mask) == 0 {
+                    return false;
+                }
+                cubes_structurally_disjoint(dims, &active[idx].coords, &other.coords)
             });
             if disjoint_from_others && has_verified_witness {
                 active[idx].cube.semantically_minimal = true;
@@ -3066,13 +3410,9 @@ async fn m2_serial_prune_internal(
                         continue;
                     }
                     used += 1;
-                    match check_raw_cedar_excl_unsat(
-                        env_bundle,
-                        &excl,
-                        &extra_enforce,
-                        oracle.config,
-                    )
-                    .await?
+                    match oracle
+                        .check_raw_cedar_excl_unsat(env_bundle, &excl, &extra_enforce)
+                        .await?
                     {
                         RawCedarCheck::Unsat => {
                             ProofScope::merge_into(&mut proof_scope, scope);
@@ -3204,13 +3544,68 @@ pub(crate) fn cube_refines(dims: &[TemporalLattice], child: &[usize], ancestor: 
             .all(|(i, lat)| lat.refines(child[i], ancestor[i]))
 }
 
-/// 判定坐标 `sigma` 是否已被 `accepted` 中任意坐标覆盖。
+/// 检查所有维度格的根节点 `0`（`TOP`）均无父节点，以确保 `node != 0` 位掩码预过滤严格保真。
+#[inline]
+fn dims_have_root_top(dims: &[TemporalLattice]) -> bool {
+    dims.iter()
+        .all(|dim| dim.nodes.first().is_none_or(|n| n.parent.is_none()))
+}
+
+/// 计算前 128 维中非 `TOP`（已固定）维度的 `u128` 位掩码签名。
+///
+/// 对任意满足 `dims_have_root_top(dims)` 的树格，若 `child <= ancestor`，则必有
+/// `(fixed_dims_mask(ancestor) & !fixed_dims_mask(child)) == 0`；反之可 $O(1)$ 安全剪除。
+#[inline]
+fn fixed_dims_mask(coords: &[usize]) -> u128 {
+    let mut mask = 0u128;
+    for (i, &node_id) in coords.iter().enumerate().take(128) {
+        if node_id != 0 {
+            mask |= 1u128 << i;
+        }
+    }
+    mask
+}
+
+/// 判定坐标 `sigma` 是否已被 `accepted` 中任意坐标覆盖（复用预计算的 `accepted_masks` 位掩码）。
+fn is_covered_with_masks(
+    dims: &[TemporalLattice],
+    sigma: &[usize],
+    accepted: &[Vec<usize>],
+    accepted_masks: &[u128],
+    can_use_mask: bool,
+) -> bool {
+    if accepted.is_empty() || sigma.len() != dims.len() {
+        return false;
+    }
+    if can_use_mask && accepted_masks.len() == accepted.len() {
+        let sigma_mask = fixed_dims_mask(sigma);
+        return accepted
+            .iter()
+            .zip(accepted_masks.iter())
+            .any(|(acc, &acc_mask)| {
+                (acc_mask & !sigma_mask) == 0 && cube_refines(dims, sigma, acc)
+            });
+    }
+    accepted.iter().any(|acc| cube_refines(dims, sigma, acc))
+}
+
+/// 判定坐标 `sigma` 是否已被 `accepted` 中任意坐标覆盖（内置 `u128` 固定维度位掩码预过滤）。
 pub(crate) fn is_covered(
     dims: &[TemporalLattice],
     sigma: &[usize],
     accepted: &[Vec<usize>],
 ) -> bool {
-    accepted.iter().any(|acc| cube_refines(dims, sigma, acc))
+    if accepted.is_empty() || sigma.len() != dims.len() {
+        return false;
+    }
+    let can_use_mask = dims_have_root_top(dims);
+    if !can_use_mask {
+        return accepted.iter().any(|acc| cube_refines(dims, sigma, acc));
+    }
+    let sigma_mask = fixed_dims_mask(sigma);
+    accepted
+        .iter()
+        .any(|acc| (fixed_dims_mask(acc) & !sigma_mask) == 0 && cube_refines(dims, sigma, acc))
 }
 
 /// 判定两个坐标是否至少在一个维度上处于不可比的互斥子树中。
@@ -4693,5 +5088,296 @@ mod tests {
                 "reason must map to ProbeResult::Timeout: {timeout_reason}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn p1_2_summarize_rejects_invalid_single_parent_types() {
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace Demo {
+                entity Org;
+                entity User in [Org];
+                entity Doc;
+                action "Read" appliesTo { principal: [User], resource: [Doc] };
+            }
+        "#;
+        let pol_src = r#"
+            permit(principal in Demo::Org::"o-1", action == Demo::Action::"Read", resource);
+        "#;
+        let bundle = compile_simple_bundle(schema_src, pol_src, &cfg);
+
+        for (bad_entry, expected_substr) in [
+            ("Demo::NonExistent", "Demo::NonExistent"),
+            ("Org", "Demo::Org"),
+        ] {
+            let budget = AccessSummaryBudget {
+                single_parent_types: vec![bad_entry.to_string()],
+                ..AccessSummaryBudget::default()
+            };
+            let err_single = summarize_access(&bundle, SigmaKind::Cond, &budget, &cfg)
+                .await
+                .expect_err("summarize_access must reject unknown single_parent_types");
+            assert!(matches!(err_single, Error::InvalidArgs(_)));
+            assert!(err_single.to_string().contains(expected_substr));
+
+            let err_all = summarize_all_tiers(&bundle, &budget, &cfg)
+                .await
+                .expect_err("summarize_all_tiers must reject unknown single_parent_types");
+            assert!(matches!(err_all, Error::InvalidArgs(_)));
+            assert!(err_all.to_string().contains(expected_substr));
+        }
+    }
+
+    #[test]
+    fn p2_7_bitmask_prefilter_matches_naive_is_covered_across_dims_and_cycles() {
+        let make_chain_dim = |key: String| TemporalLattice {
+            key,
+            family: AxisFamily::Context,
+            kind: TemporalLatticeKind::CidrTree,
+            priority: DimPriority::High,
+            nodes: vec![
+                LatticeNode {
+                    id: 0,
+                    label: TOP_LABEL.to_string(),
+                    cedar_expr: None,
+                    parent: None,
+                    children: vec![1, 3],
+                },
+                LatticeNode {
+                    id: 1,
+                    label: "a".to_string(),
+                    cedar_expr: None,
+                    parent: Some(0),
+                    children: vec![2],
+                },
+                LatticeNode {
+                    id: 2,
+                    label: "a_sub".to_string(),
+                    cedar_expr: None,
+                    parent: Some(1),
+                    children: Vec::new(),
+                },
+                LatticeNode {
+                    id: 3,
+                    label: "b".to_string(),
+                    cedar_expr: None,
+                    parent: Some(0),
+                    children: Vec::new(),
+                },
+            ],
+            compiled_terms: vec![None; 4],
+        };
+
+        let naive = |dims: &[TemporalLattice], sigma: &[usize], accepted: &[Vec<usize>]| {
+            accepted.iter().any(|acc| cube_refines(dims, sigma, acc))
+        };
+
+        // D = 0
+        assert!(!is_covered(&[], &[], &[]));
+        assert!(is_covered(&[], &[], &[Vec::new()]));
+
+        // D = 5 exhaustive-style pseudo-random cross-check
+        let dims_5: Vec<TemporalLattice> =
+            (0..5).map(|i| make_chain_dim(format!("d{i}"))).collect();
+        let accepted_5 = vec![
+            vec![1, 0, 0, 3, 0],
+            vec![0, 2, 1, 0, 0],
+            vec![0, 0, 0, 0, 1],
+            vec![3, 1, 0, 0, 0],
+        ];
+        let masks_5: Vec<u128> = accepted_5.iter().map(|c| fixed_dims_mask(c)).collect();
+        for a in 0..4 {
+            for b in 0..4 {
+                for c in 0..4 {
+                    for d in 0..4 {
+                        for e in 0..4 {
+                            let sigma = vec![a, b, c, d, e];
+                            let want = naive(&dims_5, &sigma, &accepted_5);
+                            assert_eq!(is_covered(&dims_5, &sigma, &accepted_5), want);
+                            assert_eq!(
+                                is_covered_with_masks(&dims_5, &sigma, &accepted_5, &masks_5, true),
+                                want
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // D = 128 boundary and D = 140 (> 128 overflow dimensions)
+        for dim_count in [128usize, 140usize] {
+            let dims: Vec<TemporalLattice> = (0..dim_count)
+                .map(|i| make_chain_dim(format!("d{i}")))
+                .collect();
+            let mut acc_last = vec![0usize; dim_count];
+            acc_last[dim_count - 1] = 1;
+            let mut acc_low_high = vec![0usize; dim_count];
+            acc_low_high[0] = 1;
+            acc_low_high[dim_count - 1] = 3;
+            let accepted = vec![acc_last, acc_low_high];
+            let masks: Vec<u128> = accepted.iter().map(|c| fixed_dims_mask(c)).collect();
+
+            let top = vec![0usize; dim_count];
+            let mut match_last = vec![0usize; dim_count];
+            match_last[dim_count - 1] = 2;
+            let mut miss_low = vec![0usize; dim_count];
+            miss_low[dim_count - 1] = 3;
+            let mut match_both = vec![0usize; dim_count];
+            match_both[0] = 2;
+            match_both[dim_count - 1] = 3;
+
+            for sigma in [top, match_last, miss_low, match_both] {
+                let want = naive(&dims, &sigma, &accepted);
+                assert_eq!(is_covered(&dims, &sigma, &accepted), want);
+                assert_eq!(
+                    is_covered_with_masks(&dims, &sigma, &accepted, &masks, true),
+                    want
+                );
+            }
+        }
+
+        // Degenerate cyclic root `0` falls back cleanly without false rejection.
+        let cyclic_dim = TemporalLattice {
+            key: "cyc".to_string(),
+            family: AxisFamily::Context,
+            kind: TemporalLatticeKind::StaticTree,
+            priority: DimPriority::High,
+            nodes: vec![
+                LatticeNode {
+                    id: 0,
+                    label: TOP_LABEL.to_string(),
+                    cedar_expr: None,
+                    parent: Some(1),
+                    children: vec![1],
+                },
+                LatticeNode {
+                    id: 1,
+                    label: "n1".to_string(),
+                    cedar_expr: None,
+                    parent: Some(0),
+                    children: vec![0],
+                },
+            ],
+            compiled_terms: vec![None; 2],
+        };
+        let cyc_dims = vec![cyclic_dim];
+        assert!(!dims_have_root_top(&cyc_dims));
+        assert_eq!(
+            is_covered(&cyc_dims, &[0], &[vec![1]]),
+            naive(&cyc_dims, &[0], &[vec![1]])
+        );
+    }
+
+    #[tokio::test]
+    async fn p2_6_shared_session_reuses_cvc5_across_cond_and_zero_tiers() {
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace Demo {
+                entity Agent;
+                entity Acc;
+                action "Approve" appliesTo { principal: [Agent], resource: [Acc] };
+                action "Transfer" appliesTo { principal: [Agent], resource: [Acc] };
+            }
+        "#;
+        let pol_src = r#"
+            permit(principal, action == Demo::Action::"Transfer", resource)
+            when {
+                temporal { formerly within 30m Demo::Action::"Approve"::request{} }
+            };
+        "#;
+        let bundle = compile_simple_bundle(schema_src, pol_src, &cfg);
+        let transfer_env = bundle
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .expect("Transfer env");
+        let budget = AccessSummaryBudget::default();
+        let static_cache = StaticEnvLatticeCache::build(&bundle, transfer_env, &[]);
+        let static_lat = static_cache.build_static_bundle(&budget);
+        let cond_lat = static_cache.into_env_lattice_bundle(
+            &bundle,
+            transfer_env,
+            SigmaKind::Cond,
+            &budget,
+            &cfg,
+        );
+
+        let mut shared_oracle = DualOracle::with_sigma_kind(&bundle, &cfg, SigmaKind::Cond);
+        shared_oracle
+            .prepare_env_lattice_session_multi(
+                transfer_env,
+                &[cond_lat.dims.as_slice(), static_lat.dims.as_slice()],
+                &[],
+            )
+            .await
+            .expect("prewarm shared session");
+
+        let cond_ctx = EnvSummaryCtx {
+            bundle: &bundle,
+            env_bundle: transfer_env,
+            sigma_kind: SigmaKind::Cond,
+            budget: &budget,
+            config: &cfg,
+            record_trace: false,
+            allow_witness_lifting: true,
+        };
+        let (cond_res, _) =
+            summarize_single_env_with_oracle(&shared_oracle, &cond_ctx, cond_lat.clone())
+                .await
+                .expect("Cond tier succeeds");
+        let spawns_after_cond = shared_oracle
+            .session_metrics(transfer_env.env_summary())
+            .expect("metrics after Cond")
+            .process_spawns;
+
+        shared_oracle.set_sigma_kind(SigmaKind::Zero);
+        let zero_ctx = EnvSummaryCtx {
+            bundle: &bundle,
+            env_bundle: transfer_env,
+            sigma_kind: SigmaKind::Zero,
+            budget: &budget,
+            config: &cfg,
+            record_trace: false,
+            allow_witness_lifting: true,
+        };
+        let (zero_res, _) = summarize_single_env_with_oracle(&shared_oracle, &zero_ctx, static_lat)
+            .await
+            .expect("Zero tier succeeds");
+        let spawns_after_zero = shared_oracle
+            .session_metrics(transfer_env.env_summary())
+            .expect("metrics after Zero")
+            .process_spawns;
+        shared_oracle.shutdown().await;
+
+        assert_eq!(
+            spawns_after_zero, spawns_after_cond,
+            "Zero tier must reuse Cond's persistent EnvCustomQuerySession without spawning a new cvc5 process"
+        );
+        assert!(
+            zero_res.cubes.is_empty(),
+            "Transfer denied at empty history"
+        );
+        assert_eq!(cond_res.cubes.len(), 1);
+        assert!(!cond_res.cubes[0].temporal_predicates.is_empty());
+
+        // Cross-check `summarize_all_tiers` preserves [Zero, May, Cond] ordering and results.
+        let all = summarize_all_tiers(&bundle, &budget, &cfg)
+            .await
+            .expect("summarize_all_tiers succeeds");
+        let all_zero = all
+            .iter()
+            .find(|r| r.sigma_kind == SigmaKind::Zero && r.env == *transfer_env.env_summary())
+            .expect("Zero Transfer");
+        let all_may = all
+            .iter()
+            .find(|r| r.sigma_kind == SigmaKind::May && r.env == *transfer_env.env_summary())
+            .expect("May Transfer");
+        let all_cond = all
+            .iter()
+            .find(|r| r.sigma_kind == SigmaKind::Cond && r.env == *transfer_env.env_summary())
+            .expect("Cond Transfer");
+        assert!(all_zero.cubes.is_empty());
+        assert_eq!(all_may.cubes.len(), 1);
+        assert_eq!(all_cond.cubes.len(), 1);
     }
 }

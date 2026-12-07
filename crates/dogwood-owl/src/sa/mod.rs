@@ -5,7 +5,7 @@
 //! - 时序轴树格（多级嵌套 `WindowChain`、极性感知非穷举 `IntegerIntervalTree`、单子节点 `ShannonBranch`，含 α-归一化与 `Arrival` 乱序护栏）；
 //! - CAV 2020 Fig. 4 广度优先搜索引擎（`Reduce` 隐式残余、多轴逐点 `Refine`、`is_covered` 出队与入队覆盖剪枝、双轨预言机 `DualOracle`、`SaTraceReport` 追踪、超预算 `BudgetCappedOverApprox` 安全过近似）；
 //! - M1 结构极大反链归约与 M2 串行语义冗余消除（含强引理零查询快路径与禁止盲目迁移见证保护）；
-//! - 标准 Cedar `permit` 红线策略导出（`export_ceiling`、`export_ceiling_with_schema`、`export_static_projection_ceiling` 与 `export_static_projection_ceiling_with_schema`）。
+//! - 标准 Cedar `permit` 红线策略导出（`CeilingExportOptions`、`export_ceiling`、`export_ceiling_with_options`、`export_ceiling_with_schema`、`export_static_projection_ceiling` 与 `export_static_projection_ceiling_with_schema`）。
 
 mod ceiling;
 mod cidr;
@@ -17,8 +17,8 @@ mod temporal_lattice;
 mod types;
 
 pub use ceiling::{
-    export_ceiling, export_ceiling_with_schema, export_static_projection_ceiling,
-    export_static_projection_ceiling_with_schema,
+    CeilingExportOptions, export_ceiling, export_ceiling_with_options, export_ceiling_with_schema,
+    export_static_projection_ceiling, export_static_projection_ceiling_with_schema,
 };
 pub use engine::{
     DualOracle, m1_keep_maximal_antichain, m2_serial_prune_redundant, m2_serial_prune_with_bundle,

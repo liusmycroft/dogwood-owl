@@ -19,8 +19,8 @@ use crate::report::{
     ValidateReport, format_comparison_text,
 };
 use crate::sa::{
-    AccessSummaryBudget, AccessSummaryResult, CubeStatus, MinimalityMode, SaTraceReport, SigmaKind,
-    export_ceiling_with_schema, export_static_projection_ceiling_with_schema, summarize_access,
+    AccessSummaryBudget, AccessSummaryResult, CeilingExportOptions, CubeStatus, MinimalityMode,
+    SaTraceReport, SigmaKind, export_ceiling_with_options, summarize_access,
     summarize_access_with_trace, summarize_all_tiers, summarize_all_tiers_with_trace,
 };
 
@@ -286,6 +286,14 @@ pub struct AnalyzeArgs {
     /// 禁用 Sigma_cond -> Sigma_may 零查询静态投影。
     #[arg(long)]
     pub no_may_projection: bool,
+
+    /// 允许导出依赖 `--single-parent` 单亲层级前提假设的 Cedar 红线策略（默认拒绝）。
+    #[arg(long)]
+    pub allow_single_parent_assumptions: bool,
+
+    /// 允许周界检查在无域窄化、非 `ContractOverApprox` 的有界 `Tier3BoundedK` 证明下返回退出码 0（默认返回 `EXIT_FINDING`）。
+    #[arg(long)]
+    pub allow_bounded_bmc: bool,
 }
 
 #[derive(Debug, Args)]
@@ -316,16 +324,20 @@ pub struct CheckNoNewAccessArgs {
     /// `update_mode = live` 时的热更新切换索引。
     #[arg(long, default_value_t = 0)]
     pub switch_at: usize,
+
+    /// 允许在无域窄化、非 `ContractOverApprox` 的有界 `Tier3BoundedK` 证明下返回退出码 0（默认返回 `EXIT_FINDING`）。
+    #[arg(long)]
+    pub allow_bounded_bmc: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct CheckEquivalentArgs {
-    /// 左侧策略文件（.dw）。
-    #[arg(long)]
+    /// 左侧策略文件（.dw）；在 `--update-mode live` 下作为切换后新策略（校验 `(right -> left) == right`）。
+    #[arg(long, visible_alias = "new")]
     pub left: PathBuf,
 
-    /// 右侧策略文件（.dw）。
-    #[arg(long)]
+    /// 右侧策略文件（.dw）；在 `--update-mode live` 下作为切换前旧策略与基线对照策略（校验 `(right -> left) == right`）。
+    #[arg(long, visible_alias = "old")]
     pub right: PathBuf,
 
     /// 双历史部署日程（cold 或 live）。
@@ -335,6 +347,10 @@ pub struct CheckEquivalentArgs {
     /// `update_mode = live` 时的热更新切换索引。
     #[arg(long, default_value_t = 0)]
     pub switch_at: usize,
+
+    /// 允许在无域窄化、非 `ContractOverApprox` 的有界 `Tier3BoundedK` 证明下返回退出码 0（默认返回 `EXIT_FINDING`）。
+    #[arg(long)]
+    pub allow_bounded_bmc: bool,
 }
 
 #[derive(Debug, Args)]
@@ -347,13 +363,17 @@ pub struct CheckDisjointArgs {
     #[arg(long)]
     pub access: PathBuf,
 
-    /// 双历史部署日程（cold 或 live）。
+    /// 双历史部署日程（仅支持 cold；live 模式会误将禁止规约 `--access` 当作切换前旧策略，已禁用）。
     #[arg(long, value_enum, default_value_t = UpdateModeArg::Cold)]
     pub update_mode: UpdateModeArg,
 
-    /// `update_mode = live` 时的热更新切换索引。
+    /// 保留参数（仅 `cold` 模式有效）。
     #[arg(long, default_value_t = 0)]
     pub switch_at: usize,
+
+    /// 允许在无域窄化、非 `ContractOverApprox` 的有界 `Tier3BoundedK` 证明下返回退出码 0（默认返回 `EXIT_FINDING`）。
+    #[arg(long)]
+    pub allow_bounded_bmc: bool,
 }
 
 impl Cli {
@@ -465,8 +485,31 @@ fn format_comparison_report(
     }
 }
 
+fn is_non_error_unknown(outcome: &CheckOutcome) -> bool {
+    if outcome.is_conservative_unknown() {
+        return true;
+    }
+    match outcome {
+        CheckOutcome::Unknown { reason } => {
+            let lower = reason.to_ascii_lowercase();
+            let is_timeout_or_resource = lower.contains("timeout")
+                || lower.contains("tlimit")
+                || lower.contains("resourceout")
+                || lower.contains("memout")
+                || reason.contains("超时");
+            !is_timeout_or_resource && (lower.contains("incomplete") || reason.contains("理论未决"))
+        }
+        _ => false,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn comparison_exit_code(report: &ComparisonReport) -> i32 {
-    if report.passed {
+    comparison_exit_code_with_options(report, false)
+}
+
+fn comparison_exit_code_with_options(report: &ComparisonReport, allow_bounded_bmc: bool) -> i32 {
+    if report.passed || (allow_bounded_bmc && report.all_proved_allowing_bounded()) {
         EXIT_OK
     } else if report.env_outcomes.iter().any(|e| {
         matches!(
@@ -476,7 +519,7 @@ fn comparison_exit_code(report: &ComparisonReport) -> i32 {
     }) {
         EXIT_FINDING
     } else if report.env_outcomes.iter().any(|e| {
-        matches!(e.outcome, CheckOutcome::Unknown { .. }) && !e.outcome.is_conservative_unknown()
+        matches!(e.outcome, CheckOutcome::Unknown { .. }) && !is_non_error_unknown(&e.outcome)
     }) {
         EXIT_ERROR
     } else {
@@ -484,11 +527,19 @@ fn comparison_exit_code(report: &ComparisonReport) -> i32 {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn perimeter_exit_code(perimeter: Option<&PerimeterReport>) -> i32 {
+    perimeter_exit_code_with_options(perimeter, false)
+}
+
+fn perimeter_exit_code_with_options(
+    perimeter: Option<&PerimeterReport>,
+    allow_bounded_bmc: bool,
+) -> i32 {
     let Some(report) = perimeter else {
         return EXIT_OK;
     };
-    if report.clean {
+    if report.clean || (allow_bounded_bmc && report.all_proved_allowing_bounded()) {
         EXIT_OK
     } else if report.violations.iter().any(|v| {
         matches!(
@@ -498,7 +549,7 @@ fn perimeter_exit_code(perimeter: Option<&PerimeterReport>) -> i32 {
     }) {
         EXIT_FINDING
     } else if report.violations.iter().any(|v| {
-        matches!(v.outcome, CheckOutcome::Unknown { .. }) && !v.outcome.is_conservative_unknown()
+        matches!(v.outcome, CheckOutcome::Unknown { .. }) && !is_non_error_unknown(&v.outcome)
     }) {
         EXIT_ERROR
     } else {
@@ -656,6 +707,13 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
             Ok((code, format_report(&report, cli.format)?))
         }
         Command::Analyze(args) => {
+            if args.summary_mode == SummaryModeArg::Zero
+                && (args.export_ceiling.is_some() || args.export_static_ceiling.is_some())
+            {
+                return Err(Error::InvalidArgs(
+                    "禁止将 `--summary-mode zero` 与 `--export-ceiling` / `--export-static-ceiling` 组合使用：SigmaKind::Zero 仅摘要空历史（长度 0），不满足全历史过近似定理 Allow(P) => Allow(ceiling)；请改用 `--summary-mode may`、`--summary-mode cond`（配合 `--export-static-ceiling`）或 `--summary-mode all`".into(),
+                ));
+            }
             let src = read_text(&args.policy)?;
             let perimeter_cfg = load_perimeter_config(args.perimeter.as_deref())?;
             let bundle =
@@ -723,7 +781,14 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
                 } else {
                     summaries.clone()
                 };
-                let ceiling_text = export_ceiling_with_schema(&target, bundle.augmented_schema())?;
+                let ceiling_text = export_ceiling_with_options(
+                    &target,
+                    Some(bundle.augmented_schema()),
+                    CeilingExportOptions {
+                        project_temporal: false,
+                        allow_single_parent_axioms: args.allow_single_parent_assumptions,
+                    },
+                )?;
                 fs::write(path, ceiling_text).map_err(|source| Error::Io {
                     path: path.to_path_buf(),
                     source,
@@ -739,9 +804,13 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
                 } else {
                     summaries.clone()
                 };
-                let ceiling_text = export_static_projection_ceiling_with_schema(
+                let ceiling_text = export_ceiling_with_options(
                     &target,
-                    bundle.augmented_schema(),
+                    Some(bundle.augmented_schema()),
+                    CeilingExportOptions {
+                        project_temporal: true,
+                        allow_single_parent_axioms: args.allow_single_parent_assumptions,
+                    },
                 )?;
                 fs::write(path, ceiling_text).map_err(|source| Error::Io {
                     path: path.to_path_buf(),
@@ -770,7 +839,7 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
             if let Some(ref p) = perimeter {
                 warnings.extend(p.warnings.iter().cloned());
             }
-            let code = perimeter_exit_code(perimeter.as_ref());
+            let code = perimeter_exit_code_with_options(perimeter.as_ref(), args.allow_bounded_bmc);
             let report = AnalyzeReport {
                 summaries,
                 perimeter,
@@ -798,7 +867,7 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
             let spelling_sensitive = detect_policy_spelling_sensitivity(&new)
                 || detect_policy_spelling_sensitivity(&existing);
             Ok((
-                comparison_exit_code(&report),
+                comparison_exit_code_with_options(&report, args.allow_bounded_bmc),
                 format_comparison_report(&report, spelling_sensitive, cli.format)?,
             ))
         }
@@ -822,11 +891,16 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
             let spelling_sensitive = detect_policy_spelling_sensitivity(&left)
                 || detect_policy_spelling_sensitivity(&right);
             Ok((
-                comparison_exit_code(&report),
+                comparison_exit_code_with_options(&report, args.allow_bounded_bmc),
                 format_comparison_report(&report, spelling_sensitive, cli.format)?,
             ))
         }
         Command::CheckDisjoint(args) => {
+            if args.update_mode == UpdateModeArg::Live {
+                return Err(Error::InvalidArgs(
+                    "`check-disjoint` 不支持 `--update-mode live`：双包热更新日程会将禁止访问规约 `--access` 当作切换前线上旧策略运行；请改用 `--update-mode cold`，分别对切换前旧策略与切换后新策略执行 `check-disjoint`".into(),
+                ));
+            }
             let policy_src = read_text(&args.policy)?;
             let access_src = read_text(&args.access)?;
             let policy = CompiledDogwoodBundle::from_source(
@@ -846,7 +920,7 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
             let spelling_sensitive = detect_policy_spelling_sensitivity(&policy)
                 || detect_policy_spelling_sensitivity(&access);
             Ok((
-                comparison_exit_code(&report),
+                comparison_exit_code_with_options(&report, args.allow_bounded_bmc),
                 format_comparison_report(&report, spelling_sensitive, cli.format)?,
             ))
         }
@@ -1707,5 +1781,269 @@ mod tests {
             ],
         );
         assert_eq!(comparison_exit_code(&proved_and_conservative), EXIT_FINDING);
+    }
+
+    #[tokio::test]
+    async fn p0_8_p0_12_p0_2_p0_4_cli_exit_codes_and_guards() {
+        use std::collections::BTreeMap;
+
+        use dogwood_symcc::{
+            ComparisonKind, EnvComparisonOutcome, ProofScope, ProviderModelTier, RequestEnvSummary,
+            TierLevel,
+        };
+
+        use crate::report::{PerimeterDimension, PerimeterViolation};
+
+        let env = RequestEnvSummary {
+            principal: "Demo::Agent".into(),
+            action: r#"Demo::Action::"Transfer""#.into(),
+            resource: "Demo::Account".into(),
+        };
+        let cfg = AnalysisConfig::default();
+
+        // 1. 有界 Tier3BoundedK：默认 EXIT_FINDING，启用 --allow-bounded-bmc 后返回 EXIT_OK。
+        let bounded_scope =
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier3BoundedK(2));
+        let bounded_report = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Implies,
+            vec![EnvComparisonOutcome {
+                env: env.clone(),
+                outcome: CheckOutcome::Proved {
+                    scope: bounded_scope.clone(),
+                },
+            }],
+        );
+        assert!(!bounded_report.passed);
+        assert!(bounded_report.inconclusive);
+        assert_eq!(
+            comparison_exit_code_with_options(&bounded_report, false),
+            EXIT_FINDING
+        );
+        assert_eq!(
+            comparison_exit_code_with_options(&bounded_report, true),
+            EXIT_OK
+        );
+
+        let bounded_perim = PerimeterReport {
+            clean: false,
+            violations: vec![PerimeterViolation {
+                dimension: PerimeterDimension::Flow,
+                env: env.clone(),
+                message: "Inconclusive bounded proof".into(),
+                outcome: CheckOutcome::Proved {
+                    scope: bounded_scope,
+                },
+            }],
+            dimension_scopes: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        assert_eq!(
+            perimeter_exit_code_with_options(Some(&bounded_perim), false),
+            EXIT_FINDING
+        );
+        assert_eq!(
+            perimeter_exit_code_with_options(Some(&bounded_perim), true),
+            EXIT_OK
+        );
+
+        // 2. 域窄化（RequestDomain）与 ContractOverApprox：即便启用 --allow-bounded-bmc 仍返回 EXIT_FINDING。
+        let narrowed_cfg = AnalysisConfig {
+            domain: QueryDomain::RequestDomain,
+            ..AnalysisConfig::default()
+        };
+        let narrowed_scope = ProofScope::from_config(
+            &narrowed_cfg,
+            ProviderModelTier::None,
+            TierLevel::Tier2ExactDecidable,
+        );
+        let narrowed_report = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Equivalent,
+            vec![EnvComparisonOutcome {
+                env: env.clone(),
+                outcome: CheckOutcome::Proved {
+                    scope: narrowed_scope.clone(),
+                },
+            }],
+        );
+        assert_eq!(
+            comparison_exit_code_with_options(&narrowed_report, false),
+            EXIT_FINDING
+        );
+        assert_eq!(
+            comparison_exit_code_with_options(&narrowed_report, true),
+            EXIT_FINDING
+        );
+
+        let narrowed_perim = PerimeterReport {
+            clean: false,
+            violations: vec![PerimeterViolation {
+                dimension: PerimeterDimension::Identity,
+                env: env.clone(),
+                message: "Inconclusive narrowed domain".into(),
+                outcome: CheckOutcome::Proved {
+                    scope: narrowed_scope,
+                },
+            }],
+            dimension_scopes: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        assert_eq!(
+            perimeter_exit_code_with_options(Some(&narrowed_perim), true),
+            EXIT_FINDING
+        );
+
+        let contract_scope = ProofScope::from_config(
+            &cfg,
+            ProviderModelTier::ContractOverApprox,
+            TierLevel::Tier2ExactDecidable,
+        );
+        let contract_report = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Disjoint,
+            vec![EnvComparisonOutcome {
+                env: env.clone(),
+                outcome: CheckOutcome::Proved {
+                    scope: contract_scope,
+                },
+            }],
+        );
+        assert_eq!(
+            comparison_exit_code_with_options(&contract_report, false),
+            EXIT_FINDING
+        );
+        assert_eq!(
+            comparison_exit_code_with_options(&contract_report, true),
+            EXIT_FINDING
+        );
+
+        // 3. P4-5：理论未决 incomplete 映射为 EXIT_FINDING；timeout / resourceout 保持 EXIT_ERROR。
+        let incomplete_report = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Implies,
+            vec![EnvComparisonOutcome {
+                env: env.clone(),
+                outcome: CheckOutcome::Unknown {
+                    reason: "cvc5 returned unknown (:reason-unknown incomplete)".into(),
+                },
+            }],
+        );
+        assert_eq!(comparison_exit_code(&incomplete_report), EXIT_FINDING);
+
+        let resourceout_report = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Implies,
+            vec![EnvComparisonOutcome {
+                env,
+                outcome: CheckOutcome::Unknown {
+                    reason: "cvc5 返回 unknown（:reason-unknown = resourceout，可能触发 --tlimit-per 超时）".into(),
+                },
+            }],
+        );
+        assert_eq!(comparison_exit_code(&resourceout_report), EXIT_ERROR);
+
+        // 4. 新 CLI 选项与别名解析检查。
+        let parsed_eq = Cli::try_parse_from([
+            "dogwood-owl",
+            "--schema",
+            "s.cedarschema",
+            "check-equivalent",
+            "--new",
+            "new.dw",
+            "--old",
+            "old.dw",
+            "--update-mode",
+            "live",
+            "--allow-bounded-bmc",
+        ])
+        .expect("check-equivalent --new/--old/--allow-bounded-bmc");
+        assert!(matches!(
+            parsed_eq.command,
+            Command::CheckEquivalent(CheckEquivalentArgs {
+                allow_bounded_bmc: true,
+                update_mode: UpdateModeArg::Live,
+                ..
+            })
+        ));
+
+        let parsed_analyze = Cli::try_parse_from([
+            "dogwood-owl",
+            "--schema",
+            "s.cedarschema",
+            "analyze",
+            "--policy",
+            "p.dw",
+            "--allow-single-parent-assumptions",
+            "--allow-bounded-bmc",
+        ])
+        .expect("analyze new flags");
+        assert!(matches!(
+            parsed_analyze.command,
+            Command::Analyze(AnalyzeArgs {
+                allow_single_parent_assumptions: true,
+                allow_bounded_bmc: true,
+                ..
+            })
+        ));
+
+        // 5. P0-2：拒绝 --summary-mode zero 搭配 --export-ceiling / --export-static-ceiling。
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let f01 = fixtures.join("01_zero_history_cold_start");
+        let schema_str = f01
+            .join("actions.cedarschema")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let events_str = f01.join("events.dwschema").to_str().unwrap().to_string();
+        let policy_str = f01.join("policies.dw").to_str().unwrap().to_string();
+        let dummy_out = std::env::temp_dir()
+            .join(format!("dw_owl_zero_ceiling_{}.cedar", std::process::id()))
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        for flag in ["--export-ceiling", "--export-static-ceiling"] {
+            let cli_zero = Cli::try_parse_from([
+                "dogwood-owl",
+                "--schema",
+                &schema_str,
+                "--event-schema",
+                &events_str,
+                "analyze",
+                "--policy",
+                &policy_str,
+                "--summary-mode",
+                "zero",
+                flag,
+                &dummy_out,
+            ])
+            .expect("parse zero ceiling");
+            let err = execute(cli_zero)
+                .await
+                .expect_err("zero summary mode must reject ceiling export");
+            assert!(
+                matches!(err, Error::InvalidArgs(_)),
+                "expected InvalidArgs for {flag}, got: {err:?}"
+            );
+        }
+
+        // 6. P0-4：check-disjoint 拒绝 --update-mode live，防止将 --access 作为切换前旧策略运行。
+        let cli_disjoint_live = Cli::try_parse_from([
+            "dogwood-owl",
+            "--schema",
+            &schema_str,
+            "--event-schema",
+            &events_str,
+            "check-disjoint",
+            "--policy",
+            &policy_str,
+            "--access",
+            &policy_str,
+            "--update-mode",
+            "live",
+            "--switch-at",
+            "1",
+        ])
+        .expect("parse check-disjoint live");
+        let err = execute(cli_disjoint_live)
+            .await
+            .expect_err("check-disjoint --update-mode live must be rejected");
+        assert!(matches!(err, Error::InvalidArgs(_)), "got: {err:?}");
     }
 }

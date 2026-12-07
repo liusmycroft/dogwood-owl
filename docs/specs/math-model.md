@@ -1,8 +1,8 @@
 # Dogwood-Owl 统一数学规范
 
-Phase 1 · Round 2B · Professor Agent 与 Associate Professor Agent 合著
+Phase 1–5 · Round 2B + arXiv/CAV 终审同步版（对齐 `7299c15` 及 `P-A`..`P-F` 加固） · Professor Agent 与 Associate Professor Agent 合著
 
-本规范定义 Phase 2–4 共用的决策语义、查询证书、求解接口与摘要规则。运行基准为 Dogwood 1.2.0（`c7124710`）、Cedar 4.14.0、`cedar-policy-symcc = 0.8.0`。符号查询和反例重放使用同一版本的输入、录入规则、引擎形态与裁决口径。本文吸收两份独立建模稿与交叉评议，正文中的定义和前置条件优先。 [Professor 提案](draft-professor-math.md) · [Associate Professor 提案](draft-assoc-prof-math.md) · [交叉评议](critique-assoc-prof.md)
+本规范定义 `dogwood-symcc` 与 `dogwood-owl` 共用的决策语义、查询域、分级可判定定理（定理 1–8 与命题 1–4）、求解接口、分层抽象与红线导出契约。运行基准为 Dogwood 1.2.0（`c7124710`）、Cedar 4.14.0、`cedar-policy-symcc = 0.8.0`、`rhai 1.27.0` 与 `cvc5 1.4.2`。符号查询和反例重放使用同一版本的输入、录入规则、引擎形态与裁决口径。 [Professor 提案](draft-professor-math.md) · [Associate Professor 提案](draft-assoc-prof-math.md) · [交叉评议](critique-assoc-prof.md)
 
 ## 1. 形式化状态空间与精确操作语义
 
@@ -12,7 +12,17 @@ Phase 1 · Round 2B · Professor Agent 与 Associate Professor Agent 合著
 
 版本 $v$ 由动作 schema、事件 schema、宏库、Provider 声明、代码版本及 feature 决定。复用 Dogwood 的解析、宏展开、lowering 和 `Validator::validate`。展开处理默认宏覆盖、实参种类与元数、卫生绑定名、字段精化和节点预算。规范化保留策略 ID、叶 ID、绑定身份和源 Span。出错的前端输入返回 `ValidationError`。lowering 产出 Cedar 策略与增广 schema、时序叶、Provider 调用链、派生事件签名和分区键。`DecisionLeafMap::needed_for(&Event)` 是可选优化。未知时求值全部叶，替换不可读取叶为假须有该读取契约。 [Dogwood lowering](../../../dogwood/dogwood-language/src/api.rs) · [公开策略产物](../../../dogwood/dogwood-language/src/policy_set.rs) · [叶读取映射](../../../dogwood/dogwood-language/src/leaf_map.rs#L82)
 
-查询域 $\Omega$ 是原始输入及所选宿主契约的集合。`SubmitDomain` 容纳按部署分类的最终决策提交，包括因坏数据触发 Deny 的提交。`RequestDomain` 另要求当前事件、scope、未提升请求和原生实体构建通过检查。`TypedImageDomain` 还要求转换后的 Cedar 请求与实体处在符号编译的良构像内。Provider 和 Cedar 规则错误在其可观察的域中保留。原语的全域证书始终指向已声明的 $\Omega$。分析不得用 `TypedImageDomain` 的证明替代 `SubmitDomain` 的证明。
+查询域 $\Omega$ 是原始输入及所选宿主契约的集合，构成严格包含层次 `TypedImageDomain` $\subsetneq$ `RequestDomain` $\subsetneq$ `SubmitDomain`（对应枚举 `QueryDomain`）：
+
+| 查询域 | 精确定义与实体存储前提 | 典型边界现象 |
+|---|---|---|
+| `TypedImageDomain`（默认） | 转换后的 Cedar 请求与实体存储满足 Cedar Schema 实体一致性，处于 `cedar-policy-symcc` 的良构全函数像内；所有在作用域中声明了必填属性的实体均已在 `event.entities` 中提供完整属性记录（对应生产网关开启实体存储 Schema 校验的部署前提）。 | 必填实体属性恒存在且无 `Option` 包装；`String` 长度在 Cedar 域无 $64\text{ KiB}$ 限制（Rhai 沙箱限制见定理 6）。 |
+| `RequestDomain` | 当前事件、scope、未提升请求与原生实体构建（`EventConformance::check` / `request_nonconformance` / `build_entities_cached`）通过检查的完整原生请求域。 | 包含经 `store.add_entities(bare, None)` 注入的**裸作用域实体**（`Entity::with_uid(uid)`，绕过 Cedar Schema 实体一致性校验，零属性、零父边）：Cedar 侧 `principal has attr` 为 `false` 且 `principal.attr` 抛缺属性错误（`HostStrict` 下 fail-closed `Deny`，`CedarRaw` 下跳过报错规则）；Provider 侧 `resolve_scope_path` 返回 `Value::Null` 并转为 Rhai `Dynamic::UNIT` `()`；时序侧 `ScopeField` 为缺席 `None`。亦包含 `__extn` 形状转换导致的 Cedar 读取错误。 |
+| `SubmitDomain` | 容纳按部署分类的全部最终决策提交，包括因坏数据、签名不符、缺 scope 等外层阶段触发提交拒绝或 fail-closed `Deny` 的提交。 | 含双侧签名演化时一侧拒收、另一侧已录入的历史投影分歧。 |
+
+**诚实域收窄门禁（`P0-12`）。** 当前符号后端在未显式编码外层坏数据与裸作用域存在位前，实际求解域由 `effective_symbolic_domain` 锁定为 `QueryDomain::TypedImageDomain`；当调用方请求 `RequestDomain` 或 `SubmitDomain` 时，`domain_was_narrowed` 为真，`ProofScope::requested_domain` 记录原始请求域，`ProofScope::is_domain_narrowed(&self) -> bool` 返回 `true`。`ProofScope::is_unbounded_global_proof(&self) -> bool` 仅在无界层级、无界 `BoundCertificate`、`!is_domain_narrowed()` 且非 `ContractOverApprox` 时成立。`ComparisonReport`、四维周界检查与 CLI 退出码均不得将收窄至 `TypedImageDomain` 的证明静默放行作 `RequestDomain` / `SubmitDomain` 的无条件全局通过。
+
+**上游 Cedar v4 `tags` 零标签边界（`P0-10`）。** 上游 `dogwood-language` v1.2.0 的 `EntityRecord` 结构体不含 Cedar v4 `tags` 字段，`build_entity` 恒调用 `cedar_policy::Entity::new(uid, attrs, parents)` 构造零标签实体，运行时一切 `hasTag` 恒为 `false`。在 `RequestDomain` 与 `SubmitDomain` 下，符号编码对带 `SymTags` 的实体类型施加零标签公理（`(forall ((e E)) (= (keys e) (as set.empty (Set String))))`）或记入不支持项降级为 `Unknown`，防止自由 `SymTags` 产生不可重放的伪 SAT 模型。Provider 和 Cedar 规则错误在其可观察的域中保留。原语的全域证书始终指向已声明的 $\Omega$。
 
 默认网关分析配置取 `Nondecreasing`、`MirrorRule::Strict`、`HostStrict`。引擎默认分析 Global，调用方可显式选择原生 Partitioned。`Arrival` 按接收次序保留时间戳，原生 `Authorizer` 支持该模式。`Nondecreasing` 允许同秒多点。`StrictTicks` 要求相邻已录入点至少差一个整数 tick。`LiveAuthorizer` 的时间检查是宿主行为。在采用 Lean 的摄取时钟时，已接受点的 stamp 用 $\max(\mathrm{read},s_{\rm last}+1)$，按 `TickRate` 换算窗口。同一原始读数在两个录入掩码下可得到不同 stamp。Lean 另有 scope 实体供给检查和越界读法。Rust 重放按实测运行形态选取语义。 [原生提交](../../../dogwood/dogwood-language/src/authorize/mod.rs#L430) · [宿主时钟](../../../dogwood/dogwood-ops/src/live.rs#L467) · [Lean 摄取](../../../dogwood/dogwood-lean/Dogwood/Spec/Ingest.lean)
 
@@ -71,13 +81,44 @@ $$
 \Theta_{\Omega}(X)\land A_{\mathrm{new}}\big(X,\Pi_{\rm hist}^{(\mathrm{new})}(X)\big)
                          \land\neg A_{\mathrm{old}}\big(X,\Pi_{\rm hist}^{(\mathrm{old})}(X)\big).
 $$
-该式使用同一原始提交顺序，不把历史轨迹交给两侧独立选择。一侧拒收签名、另一侧已录入而改变授权的情形在 SubmitDomain 保留。若选择双方准入交集，证书标明交集范围。
+该式使用同一原始提交顺序，不把历史轨迹交给两侧独立选择。一侧拒收签名、另一侧已录入而改变授权的情形在 `SubmitDomain` 保留。若选择双方准入交集，证书标明交集范围。
+
+#### 1.4.1 `LiveUpdate { switch_at }` 精确热更新语义（`P0-4`）
+
+对应 `DeploymentSchedule::LiveUpdate { switch_at: t }`：热更新流（`lhs` / `live`）在步索引 $0 \le j < t$ 执行旧策略 `old`（`rhs`），在步索引 $j = t$ 之前原地调用 `update_policies` 切换至新策略 `new`（`lhs`）并在 $j \ge t$ 执行 `new`；基线对照流全程执行 `old`。精确语义满足三条强制不变式：
+
+1. **短迹禁止提前切换。** 设提交序列总长度为 $L = |\text{events}|$（终端步索引 $n = L - 1$），回放器切换点为 `(t < L).then_some(t)`，严禁截断为 `t.min(L - 1)`。当 $L \le t$ 时不发生策略切换，两流在全部步骤上均运行 `old`。
+2. **切换后前缀长度约束（`Implies` / `Equivalent`）。** 当 $t \ge 1$ 时，任意切换前步 $0 \le m < t$ 满足 $A_{\mathrm{live}}(m) \equiv A_{\mathrm{old}}(m)$，不可能产生蕴含或等价分歧。因此分歧搜索必在切换后 $m \ge t$ 进行，要求活跃历史槽数 $k_{\mathrm{act}} \ge t$：Tier-3 编码在紧凑前缀单调公理 $h_{j+1} \Rightarrow h_j$ 下断言 `slots[t - 1].active_var = true`，拦截 `history_k < t`，并禁用 $t \ge 1$ 下的单步 `Tier0ZeroHistory` 直通与 `Tier1` 单步 SAT 捷径（仅保留 `Tier1` UNSAT 剪枝）。
+3. **切换前 `Disjoint` 覆盖。** 当 $t \ge 1$ 且查询为 `ComparisonKind::Disjoint` 时，在切换前步 $0 \le m < t$ 两流同运行 `old`，联合允许条件退化为 $A_{\mathrm{live}}(m) \land A_{\mathrm{old}}(m) \equiv A_{\mathrm{old}}(m)$。因此完整 `Disjoint` 坏状态为切换前旧策略可满足性与切换后双侧联合可满足性的析取：
+$$
+\Big(\bigvee_{0 \le m < t} \Theta_\Omega(X_{\le m}) \land A_{\mathrm{old}}(X_{\le m})\Big)
+\ \lor\
+\Big(\Theta_\Omega(X_{\le n}) \land [n \ge t] \land A_{\mathrm{live}}(X_{\le n}) \land A_{\mathrm{old}}(X_{\le n})\Big),
+$$
+覆盖仅存在于旧策略包的 `(None, Some(re))` 单侧 `RequestEnv`，且单侧环境见证统一经双侧 `ReplayVerifier` 核验。
+
+#### 1.4.2 宿主平台事件录入契约 `PlatformContractConfig`
+
+对应 `session::PlatformContractConfig` 与 `emit_platform_contract_axioms`，对活跃步序列上的生命周期变量 $(\mathrm{act}_i, \mathrm{req}_i, \mathrm{resp}_i, \mathrm{err}_i, \mathrm{allow}_i, \mathrm{key}_i)$ 与成对输入相等谓词 $\mathrm{InputEq}(i,j)$ 提供三项可选平台不变量公理：
+
+1. **`require_response_after_allowed_request`（请求-响应/错误先序配对与前置授权）：**
+$$
+\begin{aligned}
+(\mathrm{act}_j \land \mathrm{resp}_j) &\Rightarrow \bigvee_{0 \le i < j} \big(\mathrm{act}_i \land \mathrm{req}_i \land \mathrm{allow}_i \land \mathrm{key}_i = \mathrm{key}_j \land \mathrm{InputEq}(i,j)\big),\\
+(\mathrm{act}_j \land \mathrm{err}_j) &\Rightarrow \bigvee_{0 \le i < j} \big(\mathrm{act}_i \land \mathrm{req}_i \land \mathrm{key}_i = \mathrm{key}_j\big).
+\end{aligned}
+$$
+其中成功 `response` 须跟随更早且获准（$\mathrm{allow}_i$）的同键同输入 `request`；`error` 须跟随更早的同键 `request`（允许或拒绝均可）。
+2. **`require_at_most_one_outcome_per_request`（单结果约束）：** 任意两不同活跃步 $i < j$ 若同为结果事件（$\mathrm{resp} \lor \mathrm{err}$），则 $\mathrm{key}_i \ne \mathrm{key}_j$。
+3. **`require_unique_request_key`（唯一请求键约束）：** 任意两不同活跃请求步 $i < j$（$\mathrm{act}_i \land \mathrm{req}_i \land \mathrm{act}_j \land \mathrm{req}_j$）满足 $\mathrm{key}_i \ne \mathrm{key}_j$。
+
+启用任意一项契约公理时，配置完整记录于 `ProofScope::platform_contract`，对应全称证明在六值裁决中映射为带前提假设的 `GreenlightVerdict::VerifiedAssuming`。
 
 ### 1.5 分区保义的成立条件与反例
 
 Global 用所有录入点与 `temporal_fields()`。当 $\mathcal K_v\ne()$ 时，相对化守卫 $\mu_v(j)$ 要求历史事件头属于**当前版本**的派生签名，并匹配当前请求的普遍 pin 值。Partitioned 用 $V_j$ 选中的子迹，求值注入 pin 后的未相对化叶。公开 `nonrelativized_temporal_fields()` 给出作者树，须按原生内部执行树同步 `unorder_timepoints` 规范化。空键时默认走 Global。 [相对化](../../../dogwood/dogwood-language/src/event_schema/relativize.rs) · [叶选择源码](../../../dogwood/dogwood-language/src/authorize/mod.rs#L705) · [时点规范化](../../../dogwood/dogwood-language/src/extension/temporal/timepoints.rs)
 
-**定理 1（局部化的充分条件）**。对通过验证的叶，若整个保留前缀在当前签名和严格镜像下满足 $\mu_v(j)\iff \operatorname{key}(u_j)=\operatorname{key}(u_n)$，时间非递减，且时点重编号保持所有值操作，则 Global 相对化与 Partitioned Local 的叶值相同。证明按布尔与绑定行语义同时归纳。窗内锚到当前点之间的所有位置都在窗内，故相对化的前驱阻挡检查与局部直接前驱一致。一般 `since` 的相对化计数等式恰好覆盖局部的每个连续位置。负左部快捷形式经 $\mu$ 守卫的正体在外键点为假。子迹上的 `tp` 经保序重编号，投影去重与求和保持。合成的 count 与 rank 还须在原生可表示范围内。Lean 前端定理以严格递增、类型安全和长度为假设。这里的非递减情形使用上述窗内连续性论证。 [Lean 相对化定理](../../../dogwood/dogwood-lean/Dogwood/Thm/Frontend/Relativization.lean#L56) · [Lean 分区定理](../../../dogwood/dogwood-lean/Dogwood/Thm/Partitioned.lean#L382)
+**命题 1（局部化的充分条件）**。对通过验证的叶，若整个保留前缀在当前签名和严格镜像下满足 $\mu_v(j)\iff \operatorname{key}(u_j)=\operatorname{key}(u_n)$，时间非递减，且时点重编号保持所有值操作，则 Global 相对化与 Partitioned Local 的叶值相同。证明按布尔与绑定行语义同时归纳。窗内锚到当前点之间的所有位置都在窗内，故相对化的前驱阻挡检查与局部直接前驱一致。一般 `since` 的相对化计数等式恰好覆盖局部的每个连续位置。负左部快捷形式经 $\mu$ 守卫的正体在外键点为假。子迹上的 `tp` 经保序重编号，投影去重与求和保持。合成的 count 与 rank 还须在原生可表示范围内。Lean 前端定理以严格递增、类型安全和长度为假设。这里的非递减情形使用上述窗内连续性论证。 [Lean 相对化定理](../../../dogwood/dogwood-lean/Dogwood/Thm/Frontend/Relativization.lean#L56) · [Lean 分区定理](../../../dogwood/dogwood-lean/Dogwood/Thm/Partitioned.lean#L382)
 
 固定同 key、相同子式值及未发生计数回绕时，`Arrival` 下的相对化差异可直接读出。
 
@@ -100,25 +141,43 @@ Global 用所有录入点与 `temporal_fields()`。当 $\mathcal K_v\ne()$ 时�
 | Tier-2 | 有证书的扁平重数、命题自动机或时钟密度完备片段 | 在该片段及声明的数据、部署域上完备 | 精确符号模型，物化重放后发布反例 |
 | Tier-3 | 最多 $K$ 个历史槽，精确守卫行与惰性假设核 | 证明 $\Omega_K$，已获得完备界时可升格 | 成功重放给出 $\Omega$ 中反例 |
 
-`ProofScope` 记录查询域、头部和值域覆盖证书、时钟、引擎、观察口径、Provider 契约及长度边界。建议状态为 `Proved(scope)`、`Counterexample(w)`、`SymbolicSat(scope, size, reason)`、`Unknown(reason)`。最后两类不当成重放结果。`ProvedWithin(K)` 是显式有限域的 `Proved`。全域均指 $\Omega$，包含所声明的部署约束。
+`ProofScope` 记录实际编码域 `domain`、可选原始请求域 `requested_domain`、时钟、镜像、裁决口径、引擎形态、`provider_tier`、`tier_used`、长度边界 `history_bound`、物理历史长度上限 `max_phys_history`、部署日程 `schedule`、完备性证书 `bound_certificate: Option<BoundCertificate>` 及平台契约 `platform_contract: PlatformContractConfig`。`CheckOutcome` 包含 `Proved { scope }`、`Counterexample { witness }`、`SymbolicSat { scope, required_len, ... }` 与 `Unknown { reason }`，后两类不视作已重放反例。
+
+**`BoundCertificate` 完备性证书。** 枚举涵盖 `ZeroHistory`、`ExistsCountFinite`、`ConvexBox`、`IntegerCone`、`SmallTraceMem0`、`ClockMonitorDta`、`BapaDistinct`、`ParikhTerminal`、`HorizonDensity`（上述九项 `is_unbounded_complete() == true`）以及 `BoundedFallback { max_history_k }`（`is_unbounded_complete() == false`）。
+
+**六值裁决分类 `GreenlightVerdict`。** 函数 `map_to_greenlight_verdict` 按查询极性（全称安全查询 vs 存在可达查询）、是否带平台/域/外部 Provider 前提假设以及字符串字面量拼写敏感性（`detect_policy_spelling_sensitivity`）将 `CheckOutcome` 映射至六个状态：
+
+| `CheckOutcome` | 全称查询（如 `implies` / `always_denies`） | 存在/可达查询 |
+|---|---|---|
+| `Proved { scope }`（有界 `Tier3BoundedK` 或 `!is_unbounded_complete()`） | `Inconclusive` | `Inconclusive` |
+| `Proved { scope }`（无界完备） | 带假设 $\to$ `VerifiedAssuming`；拼写敏感 $\to$ `HoldsOnlyForTheseSpellings`；否则 `Verified` | `NotVerified` |
+| `Counterexample { witness }`（已重放 `VerifiedReplay`） | `NotVerified` | 带假设 $\to$ `VerifiedAssuming`；否则 `Verified` |
+| `SymbolicSat`（超重放预算或外部 Provider 不可本地回放） | `Inconclusive` | `VerifiedNotReplayed` |
+| `Unknown` | `Inconclusive` | `Inconclusive` |
+
+**`ComparisonReport` 全局门禁（`P0-8` / `P0-12`）。** `ComparisonReport` 包含 `kind`、`passed: bool`、`inconclusive: bool` 与 `env_outcomes`。仅当 `env_outcomes` 非空且每个环境均为满足 `scope.is_unbounded_global_proof()` 的 `CheckOutcome::Proved { scope }` 时置 `passed = true, inconclusive = false`；若无反例存在 `Tier3BoundedK`、域收窄（`scope.is_domain_narrowed()`）或 `ContractOverApprox` 等非全局证明，则置 `passed = false, inconclusive = true`（CLI 返回非零 `EXIT_FINDING = 1`，除非显式传入 `--allow-bounded-bmc`）。`all_proved_allowing_bounded(&self) -> bool` 用于区分“全部环境在各自（含有限 $K$）范围内 UNSAT”与存在真实反例/`Unknown`。
 
 **Tier-0**。若录入当前点，将通用编码限制为位置 0。$\mathcal Z(\texttt{previous}\,\phi)=\bot$，$\mathcal Z(\texttt{formerly}\,\phi)=\mathcal Z(\phi)$，$\mathcal Z(L\,\texttt{since}\,R)=\mathcal Z(R)$，因为连续区间 $(0,0]$ 为空。`tp` 的 rank 为 0。谓词仍测试当前事件头和 logged 字段。量词、比较、连接与聚合执行单点行规则。单时点 `count_within` 在其谓词匹配当前点时等于 1。归约后的条件可依赖当前 logged 值和 Provider，纯 Cedar 条件缺少表达时保留符号桥接。若当前事件未录入，按第 1 节取外层响应。
 
 **Tier-1**。抽象把每个可观察提升时序槽换成自由布尔，把 Provider 换成类型、失败位及已证同余。可用的轻量引理包括固定主体与可见域上的 `formerly` 窗口包含、原生固定前驱或原生 `since` 的同体窗口包含、同一聚合结果的比较区间包含及互斥。空历史归约只在空历史前提下加入。同一关系中较粗投影的去重基数不超过较细投影的基数。按事件数与按字段值的比较要先证匹配关系相同且每点至多产出一个值。只有贡献非负且聚合前行集随窗扩展包含时，才用 sum 的窗口单调性。Global 重写后的 `Arrival` 引理须另证。时序叶的同名或同动作不建立这些前提。
 
-对每个具体坏状态，抽象需要存在保留策略、错误和掩码观察的符号取值。某个原生构造阶段会出错时，Tier-1 必须覆盖该错误分支。若缺裸 scope 属性、`__extn` 变换、Cedar 域约束或外层阶段会破坏该映射，扩大抽象或缩小并标注证明域。单纯 `as_cedar()` 的结果只覆盖其请求像。自由布尔可选到 `formerly(1s,A)` 真而 `formerly(2s,A)` 假，或同一计数同时大于等于 500 且小于等于 499。这样的 SAT 不提供历史存在性。
+**定理 1（Tier-1 布尔松弛剪枝健全性，`tier01.rs`）**。设 $\Phi_{\mathrm{bad}}(X)$ 为声明域 $\Omega$ 上的坏状态公式，$\Phi_{\mathrm{bad}}^{\sharp}(u_n, E, \vec b, \vec p)$ 为将全部可观察提升时序叶替换为自由布尔变量 $\vec b$、将未静态编译 Provider 替换为满足类型/失败位与已证同余的自由变量 $\vec p$，并仅附加在 $\Omega$ 上全域有效的单调蕴含与区间互斥引理 $\Lambda_{\mathrm{sound}}$ 所得的抽象公式。则对任意有限历史长度 $n \ge 0$ 与合法查询点 $X = (U, u_n, \Pi) \in \Omega$，若 $\Phi_{\mathrm{bad}}(X)$ 成立，令 $b_\ell = B_n(\phi_\ell, \rho_0)$、$p_j = F_{I_j}(\operatorname{Args}_j(u_n))$，必有 $\Phi_{\mathrm{bad}}^{\sharp}(u_n, E, \vec b, \vec p)$ 成立。由此 $\Phi_{\mathrm{bad}}^{\sharp}$ 不可满足（UNSAT）蕴含 $\Phi_{\mathrm{bad}}$ 在任意有限历史迹上无界不可满足。
+
+**Tier-2 五路由调度顺序（`tier.rs`）。** 除 `Tier0ZeroHistory` 与 `Tier1AbstractOver` 剪枝外，自动分类器按以下确定性顺序尝试无界完备路由（`classify_bundle` 自动构建 `EventUniverse` 透传全部路由）：**Route A** `FlatMultiplicity`（§2.3） $\to$ **Route B** `BapaDistinct`（§2.4） $\to$ **Route C** `SmallTraceMem0`（§2.5） $\to$ **Route D** `PropositionalClockMonitor`（§2.6）；**Route E** `ParikhTerminal`（§2.7）当前为独立核心代数库，尚未接入自动 AST 路由；其余公式安全回退至 `Tier3BoundedK(K)`（§2.8）。
+
+对每个具体坏状态，抽象需要存在保留策略、错误和掩码观察的符号取值。某个原生构造阶段会出错时，Tier-1 必须覆盖该错误分支。自由布尔可选到 `formerly(1s,A)` 真而 `formerly(2s,A)` 假，或同一计数同时大于等于 500 且小于等于 499。这样的 SAT 不提供历史存在性。
 
 ### 2.2 裁剪、密度与一般片段的界
 
 对有效执行树定义地平线 $h$。谓词、`tp` 与普通项取 0，否定和绑定沿用子式，合取、析取、比较与算术取子式最大值，聚合取其 where 子式的值。`formerly`、`previous` 取 $w+h(\phi)$，`since` 取 $w+\max(h(L),h(R))$。schema 的 `max_window` 校验单窗，`max_horizon` 校验作者树的嵌套地平线，未设二者时默认单窗 24h。运行端没有据此自动删除历史。计算优化界时用被求值的实际树。若 Rust 窗允许 `i64::MAX`，其有效正 reach 为 $2^{64}-1$，因为正向差值饱和为上限。嵌套相加用数学整数，最后限于可表达时间戳总跨度。 [窗口配置](../../../dogwood/dogwood-language/src/event_schema/ast.rs) · [地平线证明](../../../dogwood/dogwood-lean/Dogwood/Thm/Horizon.lean#L477)
 
-**定理 2（裁剪和密度）**。对非递减的观测序列，若仅观察时点身份和顺序，且宿主及历史投影对该裁剪封闭，则保留 $s_j\ge s_n-H$ 的后缀足以求出地平线至多 $H$ 的查询。窗内的锚和 `since` 全部中间位置仍保留。被删的唯一前驱原本也不落窗。对树归纳，依赖的其余位置均在各子式的剩余 reach 中。删去前缀后保序重编号，父子绑定及聚合投影保持。混用裸 rank 与普通数字时需要保义证明或保留原偏移。乱序模式禁用这个裁剪。
+**命题 2（裁剪和密度）**。对非递减的观测序列，若仅观察时点身份和顺序，且宿主及历史投影对该裁剪封闭，则保留 $s_j\ge s_n-H$ 的后缀足以求出地平线至多 $H$ 的查询。窗内的锚和 `since` 全部中间位置仍保留。被删的唯一前驱原本也不落窗。对树归纳，依赖的其余位置均在各子式的剩余 reach 中。删去前缀后保序重编号，父子绑定及聚合投影保持。混用裸 rank 与普通数字时需要保义证明或保留原偏移。乱序模式禁用这个裁剪。
 
 在每 tick 最多 $d_0$ 个**录入事件**的契约下，单条已含当前点的迹有至多 $d_0(H+1)$ 个保留点。故完备历史界为 $K_{\rm complete}=d_0(H+1)-1$，`StrictTicks` 取 $d_0=1$。每分区密度只界定该分区，当前调用限额也不自动界定全部历史事件种类。双历史查询需覆盖两个所需后缀的原始提交并集，在可删除双侧不可观察提交且时间与日程保持时可用两边的历史界之和。涉及历史裁决的工作流还要为各被读前缀分别证明裁剪闭包。只能在给定 $K$ 解出的查询属于 Tier-3。
 
-**命题自动机（Tier-2）**。对无数据绑定、无 `tp` 观察且无聚合的有限命题时序树，把每点标为可见位、原子真值向量和有限时间标签。固定当前请求环境。在非递减整数时钟上先裁至 $H$，标签用 $0,\dots,H$ 的相对 age。逐子式保存有限状态。`formerly` 保存其子式的见证 age 位集，按增量平移并丢弃超窗位，再添当前匹配。`since` 维护右锚 age 位集，左部为假时清除旧锚，再加入当前右锚。`previous` 先读取最近可见点的子式值与时差，再更新。验证时钟序、末点唯一与必要的有限宿主状态。在原始 `i64` 乱序模型的命题片段可用绝对时间位集保存所有仍合乎顺序的锚，按窗测试输出，无 age 淘汰。构造有限自动机 $Q$ 后，最短接受路径无重复状态，事件数至多 $|Q|-1$。保留原可实现原子字母，消环须符合宿主契约。建议 Phase 3 将此界用于逐事件求解，状态数可接受时再直接构造自动机。
+**命题自动机与单锚时钟商（见 §2.6）。** 对无数据绑定、无 `tp` 观察的有限命题度量过去时序树，朴素 `0..H` 逐秒 age 位集会导致状态宽度随地平线 $H$ 线性膨胀（24h 达 $86400$ 位）。实际实现采用 Route D `PropositionalClockMonitor`（§2.6 定理 5），以离散二元窗口过期 DBM 商、$K$-LRU 去数队列与 Frobenius 环加速实现 $O(m \log H)$ 位宽与大窗口尺度无关的无界判定。
 
-**定理 3（一般无界片段不存在可计算的完备迹长界）**。在可同 tick 放置任意多事件、数据 ID 域无限的数学模型中，良构数据绑定加窗已能编码一阶有限模型满足性。把域元素记录为 `Domain::data{x}`，二元关系事实记录为 `Rel::data{x,y}`，当前使用独立事件头。翻译 $D^*(x)=F_{1s}\texttt{Domain}\{x\}$、$R^*(x,y)=F_{1s}\texttt{Rel}\{x,y\}$、$(\exists x.\psi)^*=\texttt{exists}\,(x:\text{String}).(D^*(x)\land\psi^*)$。用否定表示全称和析取，另要求域非空。所有事件置于同一秒，正守卫提供有限绑定。反向从当前窗取域与该域上的关系，公式按结构保义。若存在可计算的完备长度界，固定长度后只需枚举事件头和字符串位置的相等划分即可判定有限模型满足性，违背 Trakhtenbrot 定理。这个无界结论与机器资源上限和已给定的宿主界分开。 [有限模型满足性定理](https://arxiv.org/abs/2104.14445)
+**命题 3（一般无界片段不存在可计算的完备迹长界）**。在可同 tick 放置任意多事件、数据 ID 域无限的数学模型中，良构数据绑定加窗已能编码一阶有限模型满足性。把域元素记录为 `Domain::data{x}`，二元关系事实记录为 `Rel::data{x,y}`，当前使用独立事件头。翻译 $D^*(x)=F_{1s}\texttt{Domain}\{x\}$、$R^*(x,y)=F_{1s}\texttt{Rel}\{x,y\}$、$(\exists x.\psi)^*=\texttt{exists}\,(x:\text{String}).(D^*(x)\land\psi^*)$。用否定表示全称和析取，另要求域非空。所有事件置于同一秒，正守卫提供有限绑定。反向从当前窗取域与该域上的关系，公式按结构保义。若存在可计算的完备长度界，固定长度后只需枚举事件头和字符串位置的相等划分即可判定有限模型满足性，违背 Trakhtenbrot 定理。这个无界结论与机器资源上限和已给定的宿主界分开。 [有限模型满足性定理](https://arxiv.org/abs/2104.14445)
 
 ### 2.3 扁平重数及整数锥槽界（Tier-2）
 
@@ -144,17 +203,97 @@ m x=\sum_{t=0}^{62}2^t\operatorname{ite}(d_t,m,0)
        -2^{63}\operatorname{ite}(d_{63},m,0).
 $$
 
-**定理 4（有符号联合槽界）**。固定当前环境。每种合法历史事件定义整数贡献列 $g\in\mathbb Z^d$，分量包括 1、桶或各可重放容量组的计入位、全部局部出现与计数位、全部整数贡献。记 $\Delta\ge\max_g\|g\|_\infty$，$\Delta\ge1$。在符合提取条件的片段，联合公式可精确限制为
+**定理 2（`FlatMultiplicity` 扁平重数小模型上界：`IntegerCone`、`ConvexBox` 与 `ExistsCountFinite`，`classifier.rs` / `tier2.rs`）**。固定当前请求环境，设年龄桶数为 $B = |\{I_b\}| \ge 1$，策略边数为 $e_s \in \{1, 2\}$，边可见性维数为 $d_{\mathrm{vis}} = e_s \cdot \mathbf{1}[e_s > 1]$，去重后的存在/计数特征数为 $f_{\mathrm{leaf}}$、求和特征数为 $f_{\mathrm{sum}}$、额外查询特征数为 $f_{\mathrm{extra}}$，联合贡献向量维度为
 $$
-J=2d\left\lceil\log_2(4d\Delta)\right\rceil
+d = 1 + B + e_s (f_{\mathrm{leaf}} + f_{\mathrm{sum}}) + f_{\mathrm{extra}} + d_{\mathrm{vis}} .
 $$
-个非负整数重数槽。保留常数 1 分量使总长度和 $M_{\rm phys}$ 检查保持，保留容量分量使跨窗的合规时间分配保持。
+每种合法历史事件定义整数贡献列 $g \in \mathbb{Z}^d$（含常数 $1$ 分量以保持总长度与 $M_{\mathrm{phys}}$ 约束、桶容量分量、各边局部出现/计数位与求和贡献）。记 $\Delta_{\mathrm{cert}} \ge \max_g \|g\|_\infty$（$\Delta_{\mathrm{cert}} \ge 1$），严格由可证明的单事件求和区间 $[L_j, U_j]$（与 $\{0\}$ 取并）导出；任一求和特征缺乏静态区间证明时回退至精确 `i64::MIN` 幅值 `I64_MIN_ABS_U64` $= 2^{63}$（聚合后比较阈值永不用于收缩 $\Delta_{\mathrm{cert}}$，旧配置开关 `shrink_delta_from_literals` 仅为 JSON 兼容保留且不再生效）。在符合扁平提取条件的片段上，以下三个完备槽位上界均与无界有限历史迹等可满足：
 
-证明取保持总贡献向量的最小支持集。若有 $s$ 个正列，其 $2^s$ 个子集和最多占 $(2s\Delta+1)^d$ 个整数点。发生碰撞时，消去交集后得到两个和相等的非空不交子集，非空由 1 分量保证。从一侧减去其最小正系数，把同量加到另一侧，保持总向量并缩小支持。故 $2^{s/d}\le 2s\Delta+1$。令 $L=\lceil\log_2(4d\Delta)\rceil$，在 $s=2dL$ 时指数已超过右侧，随后两侧的比值递增。反向从每个正槽复制合法代表，按照容量分配时间，构造相同的全部聚合输入。由此两方向成立。 [整数锥 Carathéodory 界](https://www.sciencedirect.com/science/article/pii/S016763770500115X)
+1. **有符号整数锥界（`BoundCertificate::IntegerCone`）：**
+   $$
+   J_{\mathrm{cone}} = 2d\left\lceil\log_2(4d\Delta_{\mathrm{cert}})\right\rceil .
+   $$
+   证明取保持总贡献向量的最小支持集。若有 $s$ 个正列，其 $2^s$ 个子集和最多占 $(2s\Delta_{\mathrm{cert}}+1)^d$ 个整数点。发生碰撞时消去交集得两个和相等的非空不交子集（非空由常数 $1$ 分量保证），从一侧减去最小正系数并加至另一侧可保持总向量并缩小支持。故 $2^{s/d}\le 2s\Delta_{\mathrm{cert}}+1$；令 $L=\lceil\log_2(4d\Delta_{\mathrm{cert}})\rceil$，在 $s=2dL$ 时左侧已严格超过右侧。反向复制各正槽代表并按桶容量分配时间戳即恢复全部聚合输入。 [整数锥 Carathéodory 界](https://www.sciencedirect.com/science/article/pii/S016763770500115X)
 
-只含存在与计数时，最多 $|\{I_b\}|2^q$ 个槽即可，其中 $q$ 为局部匹配位数。仅比较字面阈值时，令 $B=1+\max(\{0\}\cup\{\text{阈值}\})$，每格重数截为 $\min(m,B)$。受截断的指标在截前、截后均至少为 $B$，故保持全部比较，得到完备历史界 $\min(M_{\rm phys},B|\{I_b\}|2^q)$。若全部事件按互斥谓词分组，且每个组与桶的**完整贡献列恒定**，则每个非空组桶一槽。动作互斥本身不能推出恒定 sum 贡献。例如同一谓词允许值 2 或 3，求和恰为 5 需要两类代表。计数 500 在典型单桶固定贡献组只用一个槽。一般摘要规模为 $\mathcal O(64Jd)$ 加代表事件约束。若数据域可判定，可在 SAT 模型的总重数上界内二分求最短迹，得到当前公式的可计算完备界。求解域上限与重放上限仍独立。
+2. **凸盒分解界（`BoundCertificate::ConvexBox`，消除对 $\Delta_{\mathrm{cert}}$ 的依赖）：**
+   当 $f_{\mathrm{sum}} > 0$、`!has_distinct_value_agg`、$f_{\mathrm{extra}} = 0$，且 `ConvexBoxAnalysis::box_eligible == true`（全部单事件体中的求和字段仅以单调一维半平面原子 $f(v) \ge t$ / $f(v) \le t$ 出现，无乘法 `Mul`、无多变量/对角线比较，单签名原语总数 $q_\sigma = |\mathrm{Pred}_{\neg\mathrm{sum}}(\sigma)| + |\mathrm{Opt}(\sigma)| + \sum_f k_{\sigma,f} \le \text{MAX\_CONVEX\_BOX\_Q\_CELL} = 16$）时，将全部合法历史事件按年龄桶 $I_b$、事件签名 $\sigma$、非空双边可见性状态 $v_\sigma$、非求和原子真值指派以及各求和字段 $f$ 的一维单调切分点（$k_{\sigma,f}$ 个切分产生至多 $k_{\sigma,f}+1$ 个非空凸整数区间；可选字段另加 $1$ 个缺席态）划分为有限个可实现等价单元 $\mathcal{C}_{\mathrm{real}}$。对每个单元 $C \in \mathcal{C}_{\mathrm{real}}$，设其所在签名包含 $s_C = |F_{\mathrm{sum}}(\sigma_C)|$ 个底层求和字段（同一字段跨多窗口或仿射平移共用同一 `SumFieldKey`），则 $C$ 上合法事件在求和字段上的值域为轴对齐凸整数盒 $\prod_{r=1}^{s_C} ([L_r(C), U_r(C)] \cap \mathbb{Z})$。任意 $m$ 个落入 $C$ 的事件之和 $(m, S_1, \dots, S_{s_C}) \in \{m\} \times \prod_{r=1}^{s_C} [m L_r(C), m U_r(C)]$ 均可由该盒内至多 $s_C + 1$ 个整数代表点带非负整数重数精确表出（与 $\Delta_{\mathrm{cert}}$ 完全无关），从而给出总槽位上界：
+   $$
+   J_{\mathrm{box}} = \sum_{C \in \mathcal{C}_{\mathrm{real}}} (s_C + 1) .
+   $$
+   实现由 `Tier2Config::enable_convex_box_bound` 控制（默认 `true`），最终取 `full_slots_j = min(J_box, J_cone)`（`J_box < J_cone` 时签发 `ConvexBox`，否则签发 `IntegerCone`）。对单边、固定非求和谓词、每单元 $s_C \ge 1$ 的典型场景，每单元槽数 $s_C + 1 \le 2 s_C$，在大额预算阈值 $\Delta = 10^6$ 或无界 `i64`（$\Delta = 2^{63}$）上较 $J_{\mathrm{cone}}$ 实现数量级压缩。
 
-### 2.4 有界精化（Tier-3）
+3. **存在与计数有限商界（`BoundCertificate::ExistsCountFinite`）：**
+   当 $f_{\mathrm{sum}} = 0$（纯 0/1 存在与计数特征）时，令 $f_{\mathrm{ec}} = f_{\mathrm{leaf}} + f_{\mathrm{extra}} + d_{\mathrm{vis}}$。当 $f_{\mathrm{ec}} \le \text{MAX\_EXISTS\_COUNT\_TIGHTEN\_FEATURES} = 10$ 且 $B \cdot 2^{f_{\mathrm{ec}}} < J_{\mathrm{cone}}$ 时，同一 `(bucket, feature-bits, side-vis-bits)` 具有完全相同的贡献列，最多需要
+   $$
+   J_{\mathrm{ec}} = B \cdot 2^{f_{\mathrm{ec}}}
+   $$
+   个重数槽。若仅比较字面阈值，令 $T_{\max} = 1 + \max(\{0\} \cup \{\text{阈值}\})$，将每格重数截为 $\min(m, T_{\max})$ 仍保持全部比较结果。
+
+**单射规范 `let` 特征键不变式（`P0-1`）。** 对 `exists (x: T). (x == bound_expr && body)` 等 `let` 绑定形式，跨叶去重集合 `exists_count_keys` 与 `sum_feature_keys` 严禁使用逐叶归零的局部占位编号 `let#id`。`analyze_flat_condition` 与 `classifier.rs` 将每个受绑变量 `x` 映射为外层绑定环境下的单射规范项键 `(let-val <canonical_term_key(bound_expr)>)`，并在 `collect_agg_body` 与 `decompose_predicate_atoms` 中完整传递与代入 `let_env`，确保语义不同的带 `let` 时序叶永不坍缩为同一特征（防止 $f_{\mathrm{ec}}$ 或 $f_{\mathrm{sum}}$ 被低估而签发伪无界 `Proved`）。求解时默认启用惰性槽位加宽 `lazy_slot_widening`（按 $1 \to d \to \mathrm{full\_slots\_j}$ 阶梯递增，SAT 即早停）。
+
+### 2.4 BAPA 匿名键池去数可判定归约（Route B：`BapaDistinct`）
+
+针对扁平大阈值 `count_distinct_within`（可与同片扁平 `formerly` / `count_within` 共存，`bapa_distinct.rs`，由 `Tier2Config::enable_bapa_distinct` 控制），按共享键域 `BapaKeySort`（`String`、`Int` 或 `Entity(ty)`）将每个可观察历史事件划分为有限个**基本事件类**：
+$$
+e = (\mathrm{bucket\_idx},\ \mathrm{sig\_idx},\ \mathrm{non\_key\_pred\_bits},\ \mathrm{has\_key\_field}) \in \mathcal{E}_{\mathrm{basic}},
+\qquad
+|\mathcal{E}_{\mathrm{basic}}| \le \text{MAX\_BAPA\_BASIC\_CLASSES} = 6 .
+$$
+将所有在等式约束中与去数变量比较或直接出现在键字段上的常量与终端请求表达式收集为**具名锚定键**集合 $\mathcal{K}_{\mathrm{named}}$（`BapaNamedKey`：字面量、`ContextPath`、`ScopePath`），在符号别名相等下通过规范代表守卫精确去重。将所有与在场具名键互异的**匿名键**按其在带键基本类子集 $\mathcal{E}_{\mathrm{key}} = \{e \in \mathcal{E}_{\mathrm{basic}} : e.\mathrm{has\_key\_field}\}$ 上的出现剖面（非空 Venn 区域 $M \subseteq \mathcal{E}_{\mathrm{key}}$，$M \ne \emptyset$，至多 $2^{|\mathcal{E}_{\mathrm{key}}|} - 1 \le 63$ 个剖面）分组，为每个区域引入非负整数基数池变量 $n_{A,M} \ge 0$（代码中对单锚键池简记为 $n_M \ge 0$），并为每个 $(M, e)$（$e \in M$）引入事件重数变量 $m_{M,e} \ge 0$，施加事件可具体化约束：
+$$
+m_{M,e} \ge n_{A,M}, \qquad (n_{A,M} = 0) \Rightarrow (m_{M,e} = 0), \qquad
+\sum_{e \in \mathcal{E}_{\mathrm{key}},\, M \ni e} m_{M,e} + \sum_{k \in \mathcal{K}_{\mathrm{named}},\, e} m_{k,e} + \sum_{e \notin \mathcal{E}_{\mathrm{key}}} m_{\varnothing, e} \le M_{\mathrm{phys}} .
+$$
+对任意含去数窗 $W$ 与过滤类集 $S \subseteq \mathcal{E}_{\mathrm{key}}$ 的 `count_distinct_within`，其值精确编码为当前点贡献、在场具名键规范代表指示和以及 $\sum_{M \cap S \ne \emptyset} n_{A,M}$ 的纯 `QF_LIA` 线性组合；无键基本类（`!has_key_field`）仅贡献 `count` / `exists` 与桶容量。
+
+**定理 3（`BapaDistinct` Venn 区域等可满足性定理，`bapa_distinct.rs`）**。设查询满足下列三项前置条件：
+1. $|\mathcal{E}_{\mathrm{basic}}| \le \text{MAX\_BAPA\_BASIC\_CLASSES} = 6$（入口强制断言防止位掩码溢出）；
+2. **模板槽按 `has_key_field` 隔离（`P0-6` / `BAPA-2`）：** `template_slots` 以三元组 `(sig_idx, non_key_pred_bits, has_key_field)` 独立建立 `SymEventSlot`，对 `has_key_field == true` 断言 `active => kpres`，对 `has_key_field == false` 断言 `active => (not kpres)`，并经 `emit_slot_event_conformance` 统一施加必填字段、直接 `pin` 与传递严格镜像一致性约束；
+3. **`MirrorMode::Strict` 同源镜像前置条件（`P0-6` / `BAPA-1`）：** 在 `MirrorMode::Strict` 下，去数键路径 `kpath` 不得与分区键或同签名其它受限字段共享同一个 `EffectiveMirrorSource`（若共享，则分区/约束下该键在原生语义中至多取单一锚定值，拒绝进入自由匿名池或精确坍缩为锚定键）。
+
+则原含 `count_distinct_within`、`count_within`、`formerly` 的无序窗口公式（支持单边与双边同步比较）与上述具名键加至多 $2^m$ 个 Venn 区域非负基数变量的 Presburger（`QF_LIA`）公式等可满足，且编码规模关于去数阈值 $N$ 为 $O(1)$。若匿名键池分配的总事件数超过 `replay_budget.max_replay_events`，返回诚实的 `CheckOutcome::SymbolicSat`（给出精确 `required_len`），否则以保留前缀 `__dw_bapa_` 物化互异键并经原生 `ReplayVerifier` 核验。
+
+### 2.5 无记忆左部短迹完备性（Route C：`SmallTraceMem0`）
+
+针对单调时钟（`Nondecreasing`、`StrictTicks`）下不含聚合且 `since` 左部为无记忆单事件谓词的顺序护栏片段 $\mathcal{F}_{\mathrm{mem0}}$（`classifier.rs`），`scan_bundle_leaf_polarities` / `scan_comparison_leaf_polarities` 按策略效果（`Permit` 正、`Forbid` 负）与比较查询极性（`Implies`: 左正右负；`Equivalent`: 双侧双极 `Both`；`Disjoint`: 双侧正）计算每条提升叶的 `LeafPolarity`。对每条叶子按极性展开 AST 递归计算所需见证历史点数 $m$（严格按树展开出现次数求和，不在 DAG 共享子式间错误去重），并加上部署日程固定前缀偏移 $s$（`LiveUpdate { switch_at }` 取 $s = \mathrm{switch\_at}$，`ColdStart` 取 $s = 0$）。
+
+**定理 4（`SmallTraceMem0` 有限迹充分长度定理，`classifier.rs`）**。在单调时钟下，若查询属于 $\mathcal{F}_{\mathrm{mem0}}$（不含全称历史锁定与聚合算子，且正极性 `since` 左部均为无记忆单事件谓词）并存在任意有限长度的满足迹，则通过保留每个正极性过去算子的见证点与前缀切换边界点并删除其余冗余中间事件（单调时钟下保留点间年龄差不变且无记忆 `since` 左部在子序列上保持），必存在历史长度不超过
+$$
+K_{\mathrm{complete}} = m + s
+$$
+（含终端步总迹长至多 $m + s + 1$）的合法满足迹。当 $K_{\mathrm{complete}} \le \text{Tier2Config::mem0\_complete\_k\_cap}$（代码常量 `DEFAULT_MEM0_COMPLETE_K_CAP = 64`，可按需配置为更紧上限如 `12` 或置 `0` 关闭该路由）时，Tier-3 展开至 $K_{\mathrm{complete}}$ 步即升格签发无界完备证书 `BoundCertificate::SmallTraceMem0`。
+
+### 2.6 单锚时钟监视器、$K$-LRU 与 Frobenius 环加速（Route D：`PropositionalClockMonitor`）
+
+针对单调时钟下的命题参数化度量过去时序片段 `MTL[0, W]`（允许嵌套 `since within W`、`previous within W`、`formerly within W`、小常数阈值 `b`-近因计数 / 非负截断求和以及 `b`-LRU 去数寄存器，上限 `MAX_NESTED_THRESHOLD_B = 8`，`clock_monitor.rs`），由 `Tier2Config::enable_clock_monitor` 控制，核心数据结构为：
+
+1. **单锚时钟 IR：** 每个 `formerly`/`since` 锚点分配 $1$ 个整数时钟，每条可见流共享 $1$ 个直接前驱时钟，每个嵌套小常数计数器/LRU 寄存器分配至多 $b+1$ 个槽时钟，状态位宽严格为 $O(m \log H)$（不分配逐秒 `0..H` 位集）。
+2. **离散二元窗口过期 DBM 商：** 在整数差分界矩阵 `IntDbm` 区域 $(q, D)$ 上执行前向符号可达性搜索，对任意已超过其最大相关窗口上界 $W_c$ 的时钟执行精确过期提升（将时钟折叠为二元“已过期”状态），形成有限状态商空间并辅以反链包含剪枝。
+3. **容量 $K$ 的 LRU 去数队列（$b$-LRU）：** 对每个 `count_distinct_within(k, W, inner)`（阈值 $\le 8$，同签名无重叠共享键冲突），维护按最近出现时间排序的至多 $K = b+1$ 个互异键时钟槽；重复键命中时刷新对应槽位并前移，新异键 `LruDistinct` 挤出最旧槽位，超窗槽位随 DBM 过期淘汰。
+4. **未追踪分区键的隐式严格镜像锚点（`P0-7` / `CM-1`）：** 在 `EngineMode::Partitioned`（及满足局部化条件的 `Global`）与 `MirrorMode::Strict` 下，构建 `same_mirror_source_groups` 时将全部属于 `side_partition_keys` 的未追踪字段视为已固定绑定到请求域参数的隐式锚点 `EqParam(FixedParamRef)`，禁止同镜像源组内的兄弟字段选择 `LruDistinct` 或冲突 `EqLiteral`；当追踪字面量穷尽同组未追踪窄封闭枚举字段时，经 `sorts_have_common_value_outside` 同步禁止 `OtherPresent`（R4 备注 3）。
+5. **受守卫 Frobenius 环加速 $T_{\mathrm{accel}}$：** 在 `MonitorSearchConfig { max_zones, enable_loop_acceleration, verify_unsat_invariant }` 控制下，检测控制态不变的自环步进序列，利用 Frobenius 连续可达阈值求解大步长宏转移 $T_{\mathrm{accel}}$（一步跨越如 $24\text{h} = 86400$ 步心跳链），并在 `Unreachable` 时执行独立归纳不变式复核（`inductive_verified: bool`）。
+
+**定理 5（`PropositionalClockMonitor` 二元窗口商、$K$-LRU 精确性与健全 Frobenius 加速，`clock_monitor.rs`）**。在单调时钟 `{Nondecreasing, StrictTicks}`、满足 `ClockMonitorReject` 准入条件与 `Strict` 同源镜像锚点不变式下：（a）离散整数时间上的二元窗口过期 DBM 商与容量 $K$ 的 $b$-LRU 前缀队列与原生 `dogwood-language` 过去时序语义构成精确互模拟；（b）经归纳不变式校验（`verify_unsat_invariant = true`）的 Frobenius 宏步加速转移 $T_{\mathrm{accel}}$ 保持可达性健全与不可达性完备，使求解深度与时间窗口尺度 $W$ 解耦。若可达见证展开总事件数超出 `max_replay_events`，返回精确 `required_len` 的 `SymbolicSat`（`ExpandedPath::OverBudget`）。
+
+### 2.7 `ParikhTerminal` 核心代数引擎与诚实实现状态（`P1-1`）
+
+**实现状态声明：** [parikh.rs](../../crates/dogwood-symcc/src/encoder/parikh.rs) 是仓库内**已独立实现并通过单元测试与 `cvc5` 集成验收的核心代数库，目前尚未接入自动 AST 分类与验证路由**。`DecidableFragment::ParikhTerminal` 与 `BoundCertificate::ParikhTerminal` 在生产分类器中尚无自动构造点，凡同时含 `since` 与有符号 `sum` 的策略当前均诚实回退至 `Tier3BoundedK(K)`。
+
+**已验证的核心代数机制（`parikh.rs`）：**
+- **无界整数边流求和：** 按 `buckets`（按 `min_age` 严格升序排列，`buckets[0]` 最新、`buckets[r-1]` 最旧）分层展开乘积自动机 `stratify_by_buckets`，单调时钟下历史迹按非递增桶下标 $b_1 \ge b_2 \ge \dots \ge b_k$ 穿越；边流加权和 $\sum_e w_e \cdot f_e$ 在精确 SMT `Int` 域累加并在末端执行单次 `clamp_i64`，与原生 `dogwood-language` `i128` 累加后单次裁剪等价。
+- **Verma–Seidl–Schwentick Eulerian 连通性：** 每个活跃桶内施加 Kirchhoff 流量守恒 $\mathrm{in}(q) + \mathbf{1}[q = q_{\mathrm{in}}] = \mathrm{out}(q) + \mathbf{1}[q = q_{\mathrm{out}}]$ 与残差流生成树距离见证 $d_q \in [0, |Q|-1]$，消除孤立幻影环，并由 Hierholzer 重构器 `reconstruct_eulerian_trail` 提取确定性有向迹（库内已修复首事件 `max_step_delay`、`buckets` 单调不交校验等缺陷 `PARIKH-1..3`）。
+
+**待补齐的 4 项工程桥接：** （1）带分区可见性与严格镜像过滤的过去时序公式到乘积 DFA 编译器；（2）从常数边权 `Vec<i64>` 到符号区间边权 $L_e f_e \le S_e \le U_e f_e$ 的松弛编码器；（3）Observe-Before-Decide 终端决策步转移绑定；（4）从抽象字母序列到具体 `dogwood_language::Event` 迹的物化器。
+
+**可判定片段 $\mathcal{F}_{\mathrm{Parikh}}$ 的四条充要语法约束：**
+1. 时钟纪律属于单调时钟 `{Nondecreasing, StrictTicks}`，部署日程为 `ColdStart`（或切换点对齐前缀桶边界的 `LiveUpdate`），不含 `count_distinct`、`max`、`min`；
+2. 序贯主干仅含无度量窗口的过去 LTL 算子（`since`、`previous`、`formerly`）及锚定于终端时刻 $s_n$ 的**非嵌套顶层窗口谓词**（子式不再内嵌度量窗口）；
+3. 乘积 DFA 状态数满足有限上界 $|Q_{\mathrm{DFA}}| \le 64$；
+4. 聚合为任意 Presburger 线性组合的 `count` 与**有界区间权重有符号 `sum`**（每个被求和字段在过滤条件内具有静态有限上下界 $[L_e, U_e] \subseteq [\mathrm{i64::MIN}, \mathrm{i64::MAX}]$ 或取自有限字面量集）。
+
+**明确排除边界：** **嵌套滑动度量窗口**（如 `formerly within W1 (A since within W2 B)` 或 `count(... where (A since within W B))`）**严格位于 $\mathcal{F}_{\mathrm{Parikh}}$ 之外**，因为年龄桶仅记录事件相对终端时刻 $s_n$ 的年龄 $s_n - t_i$，无法保留同桶内历史事件对之间的相对时间差 $t_j - t_i \le W_2$。
+
+### 2.8 有界精化（Tier-3）
 
 下界令 $|\tau|\le K$ 并用第 3 节逐事件编译，可按证书提高 $K$。设 $Q(\vec b)$ 是坏状态的布尔主问题，$\Theta(X,\vec b)$ 包含共同原始请求、实体、阶段、两侧历史投影与时序位定义。对主赋值 $\beta$，子问题为
 $$
@@ -247,13 +386,27 @@ $$
 
 Cedar 的布尔编译保持 `Option<Bool>`。`&&` 在左 false 时跳过右项，左错则错误，左真时取右项。`||` 与条件表达式保留相应短路。Cedar 64 位算术溢出返回错误，Dogwood 时序算术按本表裁剪。若有 $p$ 个独立时间点选择，行数最坏为 $(K+1)^p$ 级，通用投影比较为 $\mathcal O(M^2d)$，$M$ 是候选行数。选择扁平链接、冻结当前请求和复用无自由绑定的子式 DAG 可避免不必要的扫描。 [Rust 求值器](../../../dogwood/dogwood-language/src/interpreter/eval.rs) · [绑定安全](../../../dogwood/dogwood-language/src/extension/temporal/check.rs) · [时序 AST](../../../dogwood/dogwood-language/src/extension/temporal/ast.rs)
 
-### 3.5 Provider 三层模型
+### 3.5 三层 Rhai Provider 语义与静态 SMT 编译
 
-对每个提升字段 $j$ 记录实际实现身份 $I_j$，包括声明、resolver、脚本、方法链、类型和 feature 的可影响部分。对调用参数保存原生可观察的表示，包括 Null、数组次序及可观察的文本。方程 $F_{I_j}(\operatorname{Args}_j(e))=(\operatorname{status}_j,\operatorname{value}_j)$ 同时连接外层错误、类型校验和 Cedar 槽。方法链的参数与输出均按真实类型转换。
+在 `dogwood-language` 运行时（`decide_at`），**每个决策事件上都会按提升字段顺序无条件求值全部已声明的 Provider**，即便当前动作的 `context` 未引用 `context.providers.<id>`。首个执行错误中止并触发宿主 fail-closed `Deny`；因此符号编码在无 `providers` 槽的兄弟动作上同样检查所有声明 Provider 的潜在失败位 `err`。
 
-1. **精确已知模型。** 常量实参、固定具体请求或已验证的有限表／电路使用真实函数值。常量实参仍需确认实现与执行环境固定且无隐藏输入。当前 Provider 执行器在 Dogwood 私有模块下。工程可用原生 Authorizer 与委托式引擎捕获当前请求输出或阶段错误，或采用已经证明的模型。不得依赖未导出的 Rhai 调用入口。
-2. **契约上界。** 对已证明确定性的实现，以打包实参的一元 UF 或 Ackermann 同余关系表达相同 $I_j$ 与等价实参得到同一结果。输出类型和可能失败位服从已知契约。跨版本不会仅凭同名 Provider 共享结果。行为随外部状态改变时，将状态／快照纳入输入，或对各次使用独立自由输出。该层的 SAT 只给候选，UNSAT 的域为该契约覆盖的全部实现。
-3. **点级精化。** 以具体实参在同版运行环境观测值或失败。确定性得到保证时，加入 $\operatorname{Args}=\vec a_0\Rightarrow F_{I_j}(\vec a_0)=r_0$，不得阻断其他实参。外部服务无法重放时保留未知，或在经声明的响应快照域内重放。重放均核验外层错误和最终裁决。 [Provider 字段](../../../dogwood/dogwood-language/src/api.rs#L424) · [ProviderResolver 契约](../../../dogwood/dogwood-language/src/engine.rs#L829)
+对每个提升字段 $j$，方程 $F_{I_j}(\operatorname{Args}_j(e)) = (\mathrm{val}_j, \mathrm{err}_j)$ 同时连接外层错误、输出类型检查与 `context.providers.<id>` 槽位。系统在枚举 `ProviderModelTier` 上实现以下分层建模（不含 Provider 时为 `None`）：
+
+1. **纯 Rhai 静态 SMT 编译（`PureCompiledSmt`，代码映射为 `ProviderModelTier::ExactKnown`，编译器版本 `RHAI_SMT_COMPILER_VERSION = "rhai-smt-v2"`，`Tier2Config::compile_pure_rhai = true`）。**
+   针对无循环、无递归的纯 Rhai 1.27.0 子集（支持 `integer`/`long`、`bool`/`boolean`、`string` 及嵌套 `record` 参数与标量输出，节点上限 `MAX_COMPILED_EXPR_NODES = 4096`，跨 Profile 统一安全解析深度上限 `MAX_PARSE_DEPTH` 防御 `rhai` 调试/发布深度差异 `P4-7`，远低于沙箱配额 `MAX_OPERATIONS = 1_000_000`、`MAX_CALL_LEVELS = 64`、`MAX_ARRAY_SIZE = 4_096`、`MAX_MAP_SIZE = 4_096`），`rhai_compiler.rs` 将每个表达式编译为二元组 `(val_smt, err_smt)`：
+   - 受检 64 位补码算术（`+`, `-`, `*`, `/`, `%`, 一元 `-`），其中 `/` 与 `%` **向零截断**（`i64::MIN` 取反与 `i64::MIN / -1`、除零均置 `err = true`）；
+   - 短路 `&&`、`||` 与未执行的 `if`/`else` 分支严格隔离错误，不向外传播；
+   - 字符串 `.len()` 按 Unicode 标量码点计数（`chars().count()` 截断至 `i64::MAX`，对应 SMT-LIB 2.7 `str.len`）；禁用字符串 `+` 拼接；
+   - **字符串 $64\text{ KiB}$ UTF-8 上限与 `rhai 1.27.0` 只读 `StrMethod` 实证边界（`P0-11`）：** 上游沙箱配置 `engine.set_max_string_size(65_536)`（按 UTF-8 字节计量），解析期对脚本字符串字面量强制拒绝 $> 65536$ UTF-8 字节（`rhai_compiler.rs` 的 `RHAI_MAX_STRING_SIZE = 65_536` 同步拦截）。针对 `rhai 1.27.0`（`features = ["decimal", "sync"]`，未启用 `grain` VM）全部四个只读字符串方法（`len`、`contains`、`starts_with`、`ends_with`，`string_more.rs:191,536,567,596`），源码与原生 `Authorizer` 差分测试实证表明其首参均为不可变 `string: &str`（`is_method_call() == false`），调用前 `func_call.rs:580-585` 通过 `ArgBackup` 将 `args[0]` 切换为克隆副本，随后 `rhai_codegen 3.3.0`（`function.rs:749`）执行 `core::mem::take(args[0]).into_immutable_string()` 将 `*args[0]` 清空为 `Dynamic::UNIT`，因此 `func_call.rs:655` 的 `check_data_size(&*args[0], pos)` 实测检查的是零字节 `Dynamic::UNIT`，在 $> 65536$ UTF-8 字节的 ASCII、CJK 与 Emoji 输入上均**不会**抛出 `ErrorDataTooLarge`；该前提已由 F7 差分回归测试锁定以防未来升级 `rhai` 版本引入语义漂移。同时 `MAX_PARSE_DEPTH = 16` 跨 debug/release 构建统一（`P4-7`），消除按包 `debug-assertions` 差异。
+
+2. **有界逐点 CEGAR 精化（`ProviderModelTier::PointRefined`）。**
+   对未能静态编译的确定性 Rhai Provider（含循环、`Decimal` 返回/参数等），求解器在原生重放观测到具体实参 $\vec a_0$ 的真实输出或错误 $r_0$ 后，向 `PointwiseProviderCache` 注入逐点公理 $\operatorname{Args} = \vec a_0 \Rightarrow F_{I_j}(\vec a_0) = r_0$，最多迭代 `Tier2Config::provider_cegar_max_rounds` 轮（默认 `4` 轮，置 `0` 退化为单次复核）。支持 `Bool`、`i64`（`bv64`）、`String` 以及 **`Decimal`**（按 $10^4$ 定点标量映射至 `(_ bv<scaled> 64)`）。
+
+3. **未解释函数同余（`ProviderModelTier::UninterpretedCongruence`）与外部契约上界（`ProviderModelTier::ContractOverApprox`，更正版 `P0-5`）。**
+   - 对含内联或已解析 Rhai 脚本的未编译确定性调用，按带字节长度前缀的规范身份 `provider_impl_identity` 施加 Ackermann EUF 同余公理 `args_eq => out_i = out_j`。规范身份**仅编码解析后的脚本正文 `rhai_script()`**、主调用与每级链式方法名及参数元数/类型签名，**忽略 `script_file` 路径、`annotations` 与未调用的 `methods` 声明**（避免跨版本移动 `.rhai` 文件路径导致同余失效）。
+   - 对声明为 **`implementation: None`** 的外部宿主提供者（运行时由 `ProviderResolver` 注入实现），`ProofScope::provider_tier` 诚实标记为 **`ContractOverApprox`**，在六值裁决中映射为带前提假设的 **`GreenlightVerdict::VerifiedAssuming`**（而非无条件 `Verified`），并阻断 `is_unbounded_global_proof()`；当此类查询得到 `SAT` 且因本地无 `resolver` 无法重放时，诚实返回 `SymbolicSat`（`VerifiedNotReplayed`）或带明确原因的 `Unknown`，不伪报 `ReplayMismatch` 崩溃。
+
+**定理 6（三层 Rhai Provider 语义健全性与纯 Rhai 静态编译等价性，`rhai_compiler.rs` / `encoder/mod.rs`）**。在沙箱预算上限、统一解析深度 `MAX_PARSE_DEPTH = 16` 与 `rhai 1.27.0`（`features = ["decimal", "sync"]`）运行时语义下：（a）对任意通过静态编译的无循环纯 Rhai 表达式，`(val_smt, err_smt)` 与 `dogwood-language` 内嵌 `rhai 1.27.0` 运行时在受检 64 位算术、向零截断除模、短路错误隔离、Unicode 码点长度及脚本字面量 $65536$ UTF-8 字节上限上逐位等价（只读 `&str` 方法 `len`/`contains`/`starts_with`/`ends_with` 因 `ArgBackup` 与 `core::mem::take(args[0])` 对任意长度输入字符串均无 `ErrorDataTooLarge` 异常）。（b）`PointRefined` 与 `UninterpretedCongruence` 仅添加确定性函数的真实观测点与同脚本正文同余公理，均为过近似。（c）`ContractOverApprox` 将外部 `implementation: None` 提供者显式记为假设前提。 [Provider 字段](../../../dogwood/dogwood-language/src/api.rs#L424) · [ProviderResolver 契约](../../../dogwood/dogwood-language/src/engine.rs#L829)
 
 ### 3.6 具体化与验真
 
@@ -265,7 +418,7 @@ Cedar 的布尔编译保持 `Option<Bool>`。`&&` 在左 false 时跳过右项�
 4. 给每侧启动原生 `Authorizer`，应用相同 mirror、partition、feature、Provider 和版本日程，按索引调 `submit`。核验事件实际入库与对应时钟。检查错误拒收的提交、保留历史、所有目标前缀和最终裁决。只在叶验证需要时记录内置 TemporalEngine 的真实槽值，记录器逐项委托其 API。比较判定采用 $A^{\rm raw}$ 或将原生输出按 $A^{\rm strict}$ 包装。再以相同数据求出被检验的语义谓词，包括摘要区域、隔离关系与工作流条件。
 5. 仅对通过这些验证的候选输出 `Counterexample` 或 `VerifiedWitness`。无法重放是模型、配置或资源证据，返回 `EncodingMismatch`／`Unknown` 或保留数学域内的 `SymbolicSat`。同一模型在各边的实体及请求投影不一致也触发核验失败。
 
-**定理 5（验真的健全性）**。固定版本、$\Omega$ 和语义口径，每个被签发见证都在原生重放中满足其报告的公式。逐事件精确模型直接保持槽值。重数精确模型按定理 4 保持全部贡献和时钟容量。语义保义还需通过原生头部构建与阶段核验。已签发结果的正确性依赖重放检查，求解器 SAT 单独不提供原生结论。 [事件构建 API](../../../dogwood/dogwood-language/src/interpreter/value.rs#L531) · [公开决策请求构造](../../../dogwood/dogwood-language/src/policy_set.rs#L1152)
+**命题 4（验真的健全性）**。固定版本、$\Omega$ 和语义口径，每个被签发 `WitnessStatus::VerifiedReplay` 见证都在原生重放中满足其报告的公式，并强制通过时钟纪律检查（`Nondecreasing` 要求 $s_0 \le \dots \le s_n$，`StrictTicks` 要求严格递增，`P0-10`）。实体解码复现 `Extractor.lean` 足迹祖先无环裁剪并支持 ADT 选择器投影与 `distinct` 求值（`P0-9`），`HostStrict` 报错时同步清空 `determining_rules`（对齐 `dogwood_ops::fail_closed`）。逐事件精确模型直接保持槽值；重数精确模型按定理 2、BAPA 按定理 3、短迹按定理 4、时钟监视器按定理 5 保持全部贡献与时钟容量。超码点 `U+2FFFF` 的 Cedar 字符串编码失败优雅降级为 `CheckOutcome::Unknown`。已签发结果的正确性依赖重放检查，求解器 SAT 单独不提供原生结论。 [事件构建 API](../../../dogwood/dogwood-language/src/interpreter/value.rs#L531) · [公开决策请求构造](../../../dogwood/dogwood-language/src/policy_set.rs#L1152)
 
 ### 3.7 高层验证 API 矩阵
 
@@ -369,7 +522,36 @@ $$
 | $\Sigma_{\rm may}$ | 对 $\pi_S(T)$ 使用静态四族坐标。每个静态区域查询都对所有共享历史作存在求解。 |
 | $\Sigma_{\rm cond}$ | 对 $T$ 使用完整五族坐标。报告项写成 $(c_S\mid c_T)$，携带见证及结论范围。 |
 
-具体允许投影满足 $\pi_S(T\cap\Omega_0)\subseteq\pi_S(T\cap\Omega_K)\subseteq\pi_S(T)\subseteq\pi_S(T^\sharp)$，其中 $T^\sharp$ 是已证的上界像。独立生成的摘要本身是覆盖，并不由此获得彼此间的集合包含。零历史直通标签要求有 $T\cap\Omega_0\cap\gamma(c)$ 的原生见证。证明该集合为空且有非零历史允许见证时，可标注该区域需要历史。一个时序标签属于摘要的观察条件。要声称必须具备某个审批、声明或护栏，再证明 $T\cap\gamma(c)\cap\neg\mathrm{Required}$ 为空。未知保留，几何上与零历史域相交不能确证零历史允许。
+具体允许投影满足 $\pi_S(T\cap\Omega_0)\subseteq\pi_S(T\cap\Omega_K)\subseteq\pi_S(T)\subseteq\pi_S(T^\sharp)$，其中 $T^\sharp$ 是已证的上界像。独立生成的摘要本身是覆盖，并不由此获得彼此间的集合包含。零历史直通标签要求有 $T\cap\Omega_0\cap\gamma(c)$ 的原生见证。证明该集合为空且有非零历史允许见证时，可标注该区域需要历史。一个时序标签属于摘要的观察条件。要声称必须具备某个审批、声明或护栏，再证明 $T\cap\gamma(c)\cap\neg\mathrm{Required}$ 为空。未知保留，几何上与零历史域相交不能确证零历史允许。在 `summarize_all_tiers`（默认 `AccessSummaryBudget::enable_zero_query_may_projection = true`）下，无需为 $\Sigma_{\mathrm{may}}$ 独立启动第三轮 `DualOracle` 搜索，直接由下述定理 7 从 $\Sigma_{\mathrm{cond}}$ 零查询投影导出。
+
+### 4.5 零查询存在投影与 Cedar 红线导出健全性
+
+设五维乘积格分解为 $\mathcal{L} = \mathcal{L}_S \times \mathcal{L}_T$，其中 $\pi_S : \mathcal{L} \to \mathcal{L}_S$ 丢弃全部时序坐标 $c_T$ 仅保留静态四族坐标 $c_S$。对任意条件立方体 $c = (c_S, c_T)$，其隐式残余满足正交分解
+$$
+\mathsf{R}_c = \mathsf{R}_{\pi_S(c)} \land \mathsf{R}_{c_T} .
+$$
+
+**定理 7（零 SMT 查询存在量词消元投影 $\Sigma_{\mathrm{cond}} \implies \Sigma_{\mathrm{may}}$，`sa/enhancements.rs`）**。因为 $\pi_S$ 保序，对任意向下闭或有限目标覆盖集 $D \subseteq \mathcal{L}$，极大元算子满足 $\max \pi_S(\max D) = \max \pi_S(D)$。设 `cond: &AccessSummaryResult` 满足：（1）`cond.sigma_kind == SigmaKind::Cond`；（2）`!cond.truncated` 且 `cond.proof_scope` 为无界全局证明；（3）每条立方体均为 `CubeStatus::VerifiedIrreducible` 且携带有效 `VerifiedReplay` 允许见证 $w \in \llbracket \mathsf{R}_c \rrbracket_\Omega \cap T$；（4）静态维度树 `static_dims` 无重复键、无时序轴、兄弟两两互斥且 `cond` 的静态谓词无损映射至 `static_dims`。则 `project_cond_to_may(cond, static_dims)` 剔除全部纯时序合取因子并执行 M1 极大反链归约所得的静态立方体集与独立求解的 $\Sigma_{\mathrm{may}}$ 语义等价，每个幸存立方体的原见证 $w$ 自动满足静态残余 $\mathsf{R}_{\pi_S(c)} \cap T$（同时认证不可约性与反链独占性），**所需额外 SMT 查询次数恒为 $0$**（`ProjectionReport::exact_zero_query == true`）。输出 `MinimalityCertificate` 保守继承 `cond.minimality_cert`，永不将弱极小性模式升级为 `DomainUnionPreserved`。任一前提不满足时，对应立方体保留为 `May`（或由 `summarize_all_tiers` 回退独立求解 `SigmaKind::May`），保持零漏报覆盖。
+
+**Cedar 红线导出前置门禁（`P0-2`，`sa/ceiling.rs`）。** 四个默认公开接口 `export_ceiling`、`export_ceiling_with_schema`、`export_static_projection_ceiling`、`export_static_projection_ceiling_with_schema` 强制校验：
+1. **严格排除 `SigmaKind::Zero`：** 仅接受 `SigmaKind::Cond` 与 `SigmaKind::May`（`export_ceiling*` 非静态投影接口同时拒绝含非空 `temporal_predicates` 的立方体）；CLI 拦截 `--summary-mode zero` 与 `--export-ceiling` / `--export-static-ceiling` 的组合；
+2. **严格排除有界与域收窄摘要：** 拒绝任意 `proof_scope` 为 `Tier3BoundedK(_)`、`BoundedFallback` 或 `is_domain_narrowed() == true` 的摘要，以及存在 `unknown_envs` 的结果；
+3. **单父公理显式授权：** 当 `single_parent_axioms` 非空时默认返回 `Err`（防止静默丢弃单父层级前提），仅当调用方通过 `CeilingExportOptions` 与 `export_ceiling_with_options` 显式选择带假设导出时方允许输出并在策略头部注释/元数据中声明。
+
+`truncated == true` 与 `CubeStatus::BudgetCappedOverApprox` 将未拆细的父立方体（含 `TOP`）保守并入输出，天然保持过近似方向。
+
+**极性敏感 `has` 守卫合成（`P0-3`）。** 针对分层抽象在 `TypedImageDomain` 下省略的实体必填属性读取，红线导出按语法树否定嵌套奇偶性递归合成 `has` 守卫：
+- **正极性（偶数层否定）：** 发射 `(base has attr) && P(base.attr)`；
+- **负极性（奇数层否定）：** 将存在性守卫包裹在否定内侧，发射 `!(base has attr && P(base.attr))`（而非错误的 `(base has attr) && !(P(base.attr))`），使缺失实体（如 `Entities::empty()`）上否定守卫安全放宽为 `true` 且不抛 `EntityDoesNotExist` / 缺属性错误。无法通过 `has` 消除运行时错误的合取因子被安全省略（放宽 `permit`）并附注释。
+
+**定理 8（导出 Cedar 红线策略的全历史健全性，`sa/ceiling.rs`）**。设 $P_{\mathrm{ceil}}$ 为经上述门禁检验的无界完备 `SigmaKind::Cond`（静态投影）或 `SigmaKind::May` 摘要导出的标准 Cedar `permit` 策略集（若含 `single_parent_axioms`，限定于满足对应单父层级公理的实体存储）。则：
+1. 对任意合法事件流 $\tau$ 与任意满足 Cedar Schema 实体一致性的良型实体存储 $\mathcal{E}$（即 `TypedImageDomain`），恒有
+   $$
+   \mathrm{Allow}_{\mathrm{Dogwood}}(P, \tau, \mathcal{E}) \implies \mathrm{Allow}_{\mathrm{Cedar}}\big(P_{\mathrm{ceil}}, \mathrm{req}(\tau), \mathcal{E}\big)
+   $$
+   且 $P_{\mathrm{ceil}}$ 求值不产生属性缺失运行时错误；
+2. 在 **`DecisionMode::HostStrict`** 下，上述蕴含与零缺属性错误性质同样保持于**部分缺失实体存储与空实体存储 $\mathcal{E} = \texttt{Entities::empty()}$**（因为原策略中未受 `has` 守卫的必填属性读取在 `HostStrict` 下 fail-closed 为 `Deny`，而受 `has` 守卫的否定 `forbid` 如 `forbid when { principal has is_banned && principal.is_banned }` 经负极性守卫 `!(principal has is_banned && principal.is_banned)` 在缺失实体上放宽为 `true`）；
+3. **域边界声明：** 在 `DecisionMode::CedarRaw` 下若输入含未受 `has` 守卫的裸作用域实体（属于 `RequestDomain` / `SubmitDomain`，如 `forbid when { principal.clearance > 5 }; permit;` 跳过报错 `forbid` 而 `Allow`），则超出 `TypedImageDomain` 覆盖范围，不适用该无条件导出保证。
 
 ## 5. Agentic Data Perimeter 与静态缺陷
 
@@ -415,7 +597,7 @@ $$
    X,X'\in\Omega\land u_n=u'_n\land E=E'\land\Pi=\Pi'
    \land\tau(X)|_J=\tau(X')|_J\land(A_P(X)\oplus A_P(X')) .
    $$
-   两侧原生结果不同才确证。声明键少于预期可用于候选排序，也要覆盖声明键存在但形态或录入语义使隔离失效的情况。若实际观察子迹由 $\tau|_J$ 与共同头部完全决定，且处理过程符合定理 1 或直接使用等价的物理分区，可排除该差分。
+   两侧原生结果不同才确证。声明键少于预期可用于候选排序，也要覆盖声明键存在但形态或录入语义使隔离失效的情况。若实际观察子迹由 $\tau|_J$ 与共同头部完全决定，且处理过程符合命题 1 或直接使用等价的物理分区，可排除该差分。
 4. **`UnconditionalPermitBypassingTemporalGuard`。** 取具备声明的 $S_g(X)$ 静态前提和 $H_g(X)$ 联合时序前置的允许规则 $r_g$。静态因素来自已验证的分解 $M_g=S_g\land H_g$ 或显式边界契约。查询
    $$
    \Theta_\Omega\land S_g\land\neg H_g\land A_P
@@ -444,6 +626,24 @@ $$
 - **Phase 4 摘要与诊断。** 实现五族树、双轨预言机与 M1/M2。摘要保留数据域和未知范围。六类诊断接入共享重放与各自的 scope/Target 公式。工作流信誉、隔离键与配额来自显式部署契约。
 - **替代路径。** 单版同 sort 直接使用公开 Term API 的代码最少。代理扩大到 LIA、增量核心和见证投影时，额外维护协议和解码。若需要 0.9.1 或改用不同 Cedar 版本，走第二个独立 Cargo 解析图和 JSON 边界。$K$、$M_{\rm replay}$、具体化字节预算与何时使用自动机由工程基准确定，结果记录所用值。
 
-### 验收用例
+### 验收用例与定理-代码对照索引
 
-本轮隔离的 Rust 和 cvc5 探针核对了 0.8.0 的公开代理接口、选择器编号、零元与一元模型条目、二元及大整数拒绝、恒真短路、raw 类型锚、增量取值、重数回绕以及乱序与热更新分歧。分层抽象的小域枚举复现了结构反链冗余，并验证了独占区域删减保持指称。实施阶段以这些行为作为回归夹具，另覆盖两侧历史签名演化、预算内外的重数重放、动态值到 Cedar 的形状变化、互相关联轴、Tier-3 有界不可剪枝，以及前缀 Deny 能入库但不形成在途调用。
+本轮隔离的 Rust 和 cvc5 探针核对了 0.8.0 的公开代理接口、选择器编号、零元与一元模型条目、二元及大整数拒绝、恒真短路、raw 类型锚、增量取值、重数回绕、乱序与热更新分歧、`let` 单射键、Rhai $64\text{ KiB}$ 只读字符串方法上限、裸作用域实体与负极性 `has` 守卫。下表列出本规范全部核心定理、命题与关键机制到源码的精确映射：
+
+| 编号 / 组件 | 名称 | 核心 Rust 模块与类型 | 自动路由状态 |
+|---|---|---|---|
+| **命题 1** | 分区局部化充分条件 | `bundle.rs` / `tier.rs`（`EngineMode::Partitioned`, `MirrorMode::Strict`） | 已启用 |
+| **命题 2** | 单调地平线裁剪与密度界 | `bundle.rs::compute_horizon_secs`, `BoundCertificate::HorizonDensity` | 已启用 |
+| **命题 3** | 一般无界片段不可判定性（Trakhtenbrot） | 理论边界（回退 `Tier3BoundedK(K)`） | — |
+| **命题 4** | 原生重放验真健全性（含时钟/无环足迹/选择器） | `witness.rs::ReplayVerifier`（`WitnessStatus::VerifiedReplay`） | 已启用 |
+| **定理 1** | Tier-1 布尔松弛剪枝健全性 | `encoder/tier01.rs`（`TierLevel::Tier1AbstractOver`） | 已启用 |
+| **定理 2** | `FlatMultiplicity`（`IntegerCone` / `ConvexBox` / `ExistsCountFinite` + `let` 单射键） | `classifier.rs`, `encoder/tier2.rs`, `tier.rs` | 已启用（Route A） |
+| **定理 3** | `BapaDistinct` Venn 区域等可满足性 | `encoder/bapa_distinct.rs`（`DecidableFragment::BapaDistinct`） | 已启用（Route B） |
+| **定理 4** | `SmallTraceMem0` 有限迹充分长度（$m + s$） | `classifier.rs`（`DEFAULT_MEM0_COMPLETE_K_CAP = 64`） | 已启用（Route C） |
+| **定理 5** | `PropositionalClockMonitor`（DBM 商 + $K$-LRU + Frobenius 加速） | `encoder/clock_monitor.rs`（`MonitorSearchConfig`） | 已启用（Route D） |
+| **§2.7** | `ParikhTerminal` 有符号加权求和与 Eulerian 连通性 | `encoder/parikh.rs`（`ParikhAutomaton`） | **独立库，未自动路由** |
+| **定理 6** | 三层 Rhai 语义与 `rhai-smt-v2` 编译（含 `rhai 1.27.0` $64\text{ KiB}$ 边界与 `MAX_PARSE_DEPTH = 16`） | `encoder/rhai_compiler.rs`, `encoder/mod.rs`, `verifier.rs` | 已启用 |
+| **§1.4.1** | `LiveUpdate { switch_at }` 精确热更新与切换前 `Disjoint` | `witness.rs`, `encoder/tier3.rs`, `tier.rs`, `verifier.rs` | 已启用 |
+| **§1.4.2** | `PlatformContractConfig` 平台录入契约公理 | `session.rs::PlatformContractConfig`, `emit_platform_contract_axioms` | 可选启用 |
+| **定理 7** | 零 SMT 查询投影 $\Sigma_{\mathrm{cond}} \implies \Sigma_{\mathrm{may}}$ | `sa/enhancements.rs::project_cond_to_may`, `sa/engine.rs::summarize_all_tiers` | 已启用 |
+| **定理 8** | 导出 Cedar 红线全历史健全性（排除 $\Sigma_{\mathrm{zero}}$ + 极性 `has` 守卫） | `sa/ceiling.rs::export_ceiling*`, `CeilingExportOptions` | 已启用 |

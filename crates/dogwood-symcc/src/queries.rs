@@ -15,7 +15,8 @@ use crate::bundle::{
 };
 use crate::classifier::{BoundCertificate, all_leaves_bipolar, scan_bundle_leaf_polarities};
 use crate::config::{
-    AnalysisConfig, ClockDiscipline, EngineMode, Error, MirrorMode, QueryDomain, Result,
+    AnalysisConfig, ClockDiscipline, DecisionMode, EngineMode, Error, MirrorMode, QueryDomain,
+    Result,
 };
 use crate::encoder::tier2::{
     Tier2Bucket, Tier2EncodedMeta, Tier2SideCx, Tier2SlotVars, build_age_buckets,
@@ -46,7 +47,8 @@ use crate::tier::{
     compute_extended_flat_schedule,
 };
 use crate::verifier::{
-    add_root_value_queries, collect_pin_context_paths, env_provider_tier, render_items,
+    add_root_value_queries, collect_pin_context_paths, env_provider_tier,
+    external_provider_symbolic_sat, is_clock_discipline_mismatch, render_items,
     tier2_total_history, values_to_map,
 };
 use crate::witness::{
@@ -212,6 +214,12 @@ pub async fn solve_cross_partition_bleed(
         env_bundle.symenv(),
     )
     .await?;
+    if let Some(reason) = lhs_cap
+        .short_circuited_unsupported
+        .or(rhs_cap.short_circuited_unsupported)
+    {
+        return Ok(CheckOutcome::Unknown { reason });
+    }
     if lhs_cap.short_circuited_unsat || rhs_cap.short_circuited_unsat {
         return Ok(CheckOutcome::Proved {
             scope: ProofScope::from_config(config, provider_tier, TierLevel::Tier0ZeroHistory),
@@ -1040,6 +1048,19 @@ fn replay_bleed_trace(
     let run_iso = verifier.verify_sides(&[spec_iso], DeploymentSchedule::ColdStart, &iso_events)?;
     let d_full = run_full.witness.verdicts[0].decision;
     let d_iso = run_iso.witness.verdicts[0].decision;
+    if provider_tier == ProviderModelTier::ContractOverApprox {
+        return Ok(external_provider_symbolic_sat(
+            config,
+            provider_tier,
+            TierLevel::Tier3BoundedK(events.len().saturating_sub(1)),
+            DeploymentSchedule::ColdStart,
+            None,
+            events.len() as u128,
+            &format!(
+                "跨分区状态泄漏重放缺少外部 ProviderResolver（resolver = None，d_full={d_full}, d_iso={d_iso}），不可标为 VerifiedReplay"
+            ),
+        ));
+    }
     if d_full == d_iso {
         if provider_tier == ProviderModelTier::UninterpretedCongruence {
             return Ok(CheckOutcome::Unknown {
@@ -1110,6 +1131,7 @@ struct ApprovalSlotCache<'a> {
     per_slot: Vec<SlotApprovalBlocks<'a>>,
     appended_any: bool,
     compiled: Option<CompiledBaseScript>,
+    unsupported_reason: Option<String>,
 }
 
 struct SigApprovalMirrors {
@@ -1235,6 +1257,9 @@ pub async fn solve_flow_perimeter_query(
     let asserts = env_bundle.build_query_asserts(all_extra);
 
     let captured = capture_cedar_block(asserts, env_bundle.symenv()).await?;
+    if let Some(reason) = captured.short_circuited_unsupported {
+        return Ok(CheckOutcome::Unknown { reason });
+    }
     if captured.short_circuited_unsat {
         return Ok(CheckOutcome::Proved {
             scope: ProofScope::from_config(config, provider_tier, TierLevel::Tier0ZeroHistory),
@@ -1506,6 +1531,7 @@ impl<'a> ApprovalSlotCache<'a> {
             per_slot: Vec::new(),
             appended_any: false,
             compiled: None,
+            unsupported_reason: None,
         }
     }
 
@@ -1553,6 +1579,10 @@ impl<'a> ApprovalSlotCache<'a> {
                         ap_env.symenv(),
                     )
                     .await?;
+                    if let Some(reason) = cap.short_circuited_unsupported {
+                        self.unsupported_reason = Some(reason);
+                        return Ok(());
+                    }
                     if cap.short_circuited_unsat {
                         entries.push(ApprovalEnvTemplateEntry::ShortCircuitedUnsat);
                         continue;
@@ -2804,6 +2834,9 @@ async fn solve_flow_tier2(
                 config,
             )
             .await?;
+        if let Some(reason) = ap_cache.unsupported_reason.clone() {
+            return Ok(CheckOutcome::Unknown { reason });
+        }
         let active_base = ap_cache.compiled.as_ref().unwrap_or(base_compiled);
         let ap_blocks = &ap_cache.per_slot[..num_slots];
         let all_literals = &ap_cache.all_literals;
@@ -3059,6 +3092,9 @@ async fn solve_flow_tier2_tainted(
                 config,
             )
             .await?;
+        if let Some(reason) = ap_cache.unsupported_reason.clone() {
+            return Ok(CheckOutcome::Unknown { reason });
+        }
         let active_base = ap_cache.compiled.as_ref().unwrap_or(base_compiled);
         let ap_blocks = &ap_cache.per_slot[..num_slots];
         let all_literals = &ap_cache.all_literals;
@@ -3489,6 +3525,9 @@ async fn solve_flow_tier3(
                 config,
             )
             .await?;
+        if let Some(reason) = ap_cache.unsupported_reason.clone() {
+            return Ok(CheckOutcome::Unknown { reason });
+        }
         let active_base = ap_cache.compiled.as_ref().unwrap_or(base_compiled);
         let ap_blocks = &ap_cache.per_slot[..k];
         let all_literals = &ap_cache.all_literals;
@@ -3790,7 +3829,35 @@ fn replay_and_verify_flow(
             Ok(run.witness)
         });
     match res {
-        Ok(witness) => Ok(CheckOutcome::Counterexample { witness }),
+        Ok(witness) => {
+            if provider_tier == ProviderModelTier::ContractOverApprox {
+                Ok(external_provider_symbolic_sat(
+                    config,
+                    provider_tier,
+                    TierLevel::Tier3BoundedK(events.len().saturating_sub(1)),
+                    DeploymentSchedule::ColdStart,
+                    None,
+                    events.len() as u128,
+                    "流周界重放缺少外部 ProviderResolver（resolver = None），缺失实现触发的 fail-closed Deny/报错不可标为 VerifiedReplay",
+                ))
+            } else {
+                Ok(CheckOutcome::Counterexample { witness })
+            }
+        }
+        Err(Error::ReplayMismatch { detail, .. })
+            if provider_tier == ProviderModelTier::ContractOverApprox
+                && !is_clock_discipline_mismatch(&detail) =>
+        {
+            Ok(external_provider_symbolic_sat(
+                config,
+                provider_tier,
+                TierLevel::Tier3BoundedK(events.len().saturating_sub(1)),
+                DeploymentSchedule::ColdStart,
+                None,
+                events.len() as u128,
+                &detail,
+            ))
+        }
         Err(Error::ReplayMismatch { detail, .. })
             if provider_tier == ProviderModelTier::UninterpretedCongruence
                 || has_uncomp_approval_provider =>
@@ -4468,13 +4535,24 @@ async fn solve_quota_race_with_proxy(
 
     // 1. 小配额计数规则优先尝试纯并发在途 burst（0 闭合 + C+1 并发在途，精确产出最短反例）。
     if spec.weight_field.is_none() && spec.intended_limit <= 3 {
-        let Some(prep) =
-            prepare_quota_hybrid_blocks(bundle, env_bundle, universe, spec, false, config).await?
-        else {
-            return Ok(CheckOutcome::Proved {
-                scope: ProofScope::from_config(config, provider_tier, TierLevel::Tier0ZeroHistory),
-            });
-        };
+        let prep =
+            match prepare_quota_hybrid_blocks(bundle, env_bundle, universe, spec, false, config)
+                .await?
+            {
+                PreparedQuotaHybrid::Ready(p) => *p,
+                PreparedQuotaHybrid::ShortCircuitedUnsat => {
+                    return Ok(CheckOutcome::Proved {
+                        scope: ProofScope::from_config(
+                            config,
+                            provider_tier,
+                            TierLevel::Tier0ZeroHistory,
+                        ),
+                    });
+                }
+                PreparedQuotaHybrid::Unsupported(reason) => {
+                    return Ok(CheckOutcome::Unknown { reason });
+                }
+            };
         let first_hist = *hist_stages.first().unwrap_or(&0);
         if first_hist <= MAX_QUOTA_HYBRID_HIST_SLOTS {
             match run_quota_hybrid_tier2(
@@ -4507,15 +4585,23 @@ async fn solve_quota_race_with_proxy(
     let prep_main = if !want_closed && let Some(existing) = prep_open.take() {
         existing
     } else {
-        let Some(prep) =
-            prepare_quota_hybrid_blocks(bundle, env_bundle, universe, spec, want_closed, config)
-                .await?
-        else {
-            return Ok(CheckOutcome::Proved {
-                scope: ProofScope::from_config(config, provider_tier, TierLevel::Tier0ZeroHistory),
-            });
-        };
-        prep
+        match prepare_quota_hybrid_blocks(bundle, env_bundle, universe, spec, want_closed, config)
+            .await?
+        {
+            PreparedQuotaHybrid::Ready(p) => *p,
+            PreparedQuotaHybrid::ShortCircuitedUnsat => {
+                return Ok(CheckOutcome::Proved {
+                    scope: ProofScope::from_config(
+                        config,
+                        provider_tier,
+                        TierLevel::Tier0ZeroHistory,
+                    ),
+                });
+            }
+            PreparedQuotaHybrid::Unsupported(reason) => {
+                return Ok(CheckOutcome::Unknown { reason });
+            }
+        }
     };
 
     for (stage_idx, &num_hist) in hist_stages.iter().enumerate() {
@@ -4579,6 +4665,12 @@ async fn solve_quota_race_with_proxy(
     }
 }
 
+enum PreparedQuotaHybrid {
+    Ready(Box<PreparedQuotaHybridBlocks>),
+    ShortCircuitedUnsat,
+    Unsupported(String),
+}
+
 async fn prepare_quota_hybrid_blocks(
     bundle: &CompiledDogwoodBundle,
     env_bundle: &CompiledEnvBundle,
@@ -4586,7 +4678,7 @@ async fn prepare_quota_hybrid_blocks(
     spec: &QuotaRaceQuerySpec,
     use_closed: bool,
     config: &AnalysisConfig,
-) -> Result<Option<PreparedQuotaHybridBlocks>> {
+) -> Result<PreparedQuotaHybrid> {
     let mut extra_ctx = collect_pin_context_paths(universe);
     let mut input_mirror_paths: Vec<Vec<String>> = Vec::new();
     for path in universe.tracked_fields.keys() {
@@ -4637,8 +4729,11 @@ async fn prepare_quota_hybrid_blocks(
             env_bundle.symenv(),
         )
         .await?;
+        if let Some(reason) = cap.short_circuited_unsupported {
+            return Ok(PreparedQuotaHybrid::Unsupported(reason));
+        }
         if cap.short_circuited_unsat {
-            return Ok(None);
+            return Ok(PreparedQuotaHybrid::ShortCircuitedUnsat);
         }
         let items = rename_cedar_block(&cap.items, block_prefix, &mut builtins);
         let idx = index_cedar_items_with_schema(&items, schema);
@@ -4658,16 +4753,18 @@ async fn prepare_quota_hybrid_blocks(
     let buckets = build_age_buckets(&windows, config.clock);
     let compiled_base = CompiledBaseScript::compile(&combined_prefix)?;
 
-    Ok(Some(PreparedQuotaHybridBlocks {
-        use_closed,
-        input_mirror_paths,
-        plans,
-        indices,
-        dec_ids,
-        literal_entities,
-        compiled_base,
-        buckets,
-    }))
+    Ok(PreparedQuotaHybrid::Ready(Box::new(
+        PreparedQuotaHybridBlocks {
+            use_closed,
+            input_mirror_paths,
+            plans,
+            indices,
+            dec_ids,
+            literal_entities,
+            compiled_base,
+            buckets,
+        },
+    )))
 }
 
 fn select_expr_by_bucket(
@@ -5138,6 +5235,9 @@ async fn try_prove_quota_race_free_heterogeneous(
         env_bundle.symenv(),
     )
     .await?;
+    if let Some(reason) = captured.short_circuited_unsupported {
+        return Ok(Ok(CheckOutcome::Unknown { reason }));
+    }
     if captured.short_circuited_unsat {
         return Ok(Ok(CheckOutcome::Proved {
             scope: ProofScope::from_config(config, provider_tier, TierLevel::Tier0ZeroHistory)
@@ -7160,6 +7260,17 @@ fn materialize_and_replay_quota_race(
                 let sk = step_kinds[idx];
                 if sk != QuotaStepKind::NonQuota {
                     if dec != DecisionKind::Allow {
+                        if provider_tier == ProviderModelTier::ContractOverApprox {
+                            return Ok(external_provider_symbolic_sat(
+                                config,
+                                provider_tier,
+                                TierLevel::Tier2ExactDecidable,
+                                DeploymentSchedule::ColdStart,
+                                None,
+                                events.len() as u128,
+                                &format!("配额竞态第 {idx} 步请求期望 Allow，实际为 {dec}"),
+                            ));
+                        }
                         if provider_tier == ProviderModelTier::UninterpretedCongruence {
                             return Ok(CheckOutcome::Unknown {
                                 reason: "ProviderModelTier::UninterpretedCongruence 单次复核配额请求被拒".into(),
@@ -7203,16 +7314,34 @@ fn materialize_and_replay_quota_race(
                     }
                 }
                 last_verdict = dec;
-                last_rules = resp
-                    .diagnostics()
-                    .reason()
-                    .map(|r| r.cedar_policy_id.clone())
-                    .collect();
+                last_rules = if config.decision_mode == DecisionMode::HostStrict && !errs.is_empty()
+                {
+                    Vec::new()
+                } else {
+                    resp.diagnostics()
+                        .reason()
+                        .map(|r| r.cedar_policy_id.clone())
+                        .collect()
+                };
                 last_errors = errs;
             }
         }
     }
 
+    if provider_tier == ProviderModelTier::ContractOverApprox {
+        return Ok(external_provider_symbolic_sat(
+            config,
+            provider_tier,
+            TierLevel::Tier2ExactDecidable,
+            DeploymentSchedule::ColdStart,
+            None,
+            events.len() as u128,
+            &format!(
+                "配额竞态重放缺少外部 ProviderResolver（resolver = None，admitted_total={admitted_total}, limit={}），不可标为 VerifiedReplay",
+                spec.intended_limit
+            ),
+        ));
+    }
     if admitted_total <= i128::from(spec.intended_limit) {
         return Err(Error::ReplayMismatch {
             step: events.len().saturating_sub(1),

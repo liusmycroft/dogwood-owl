@@ -93,6 +93,22 @@ pub fn encode_tier3_bounded(
         ));
     }
 
+    // 2b. `LiveUpdate { switch_at }`（switch_at >= 1）双侧切换后搜索要求活跃历史长度 k_act >= switch_at。
+    // 配合前缀紧凑单调公理 `h_{j+1} => h_j`，断言 `slots[switch_at - 1].active_var` 为真即可确保
+    // 槽 `0..switch_at` 全部激活，杜绝短迹提前切换伪反例。
+    if sides.len() == 2
+        && let DeploymentSchedule::LiveUpdate { switch_at } = schedule
+        && switch_at >= 1
+    {
+        if switch_at <= n && switch_at - 1 < slots.len() {
+            em.assert(slots[switch_at - 1].active_var.clone());
+        } else {
+            em.note_unsupported(format!(
+                "LiveUpdate(switch_at={switch_at}) 要求历史槽数 history_k >= {switch_at}，当前为 {n}"
+            ));
+        }
+    }
+
     // 3. 时钟纪律约束（Nondecreasing / StrictTicks / Arrival）。
     match config.clock {
         ClockDiscipline::Nondecreasing => {

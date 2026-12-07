@@ -1247,6 +1247,7 @@ pub fn compile_conditions_to_monitor_with_partition_keys(
     let builder = ClockMonitorBuilder::new(num_streams, config.clock)?;
     let mut cx = AstCompilerCx {
         universe,
+        engine_mode: config.engine_mode,
         mirror: config.mirror,
         builder,
         atoms: Vec::new(),
@@ -1351,6 +1352,7 @@ type SigFieldChoices = Vec<(Vec<String>, Vec<FieldChoice>)>;
 
 struct AstCompilerCx<'u> {
     universe: &'u EventUniverse,
+    engine_mode: EngineMode,
     mirror: MirrorMode,
     builder: ClockMonitorBuilder,
     atoms: Vec<CompiledAtomDesc>,
@@ -2243,7 +2245,7 @@ impl<'u> AstCompilerCx<'u> {
             }
             let term_mask = terminal_vis_mask_for_sig(sig, num_streams);
 
-            self.check_same_mirror_source_compatibility(sig, num_streams)?;
+            self.check_same_mirror_source_compatibility(sig, num_streams, side_has_partition_keys)?;
 
             let field_choices =
                 self.build_field_choices_for_sig(sig, num_streams, side_has_partition_keys);
@@ -2299,6 +2301,7 @@ impl<'u> AstCompilerCx<'u> {
                                 s,
                                 &field_choices,
                                 &combo,
+                                side_has_partition_keys,
                             ) && combo_respects_side_required_fields(
                                 sig,
                                 s,
@@ -2339,6 +2342,7 @@ impl<'u> AstCompilerCx<'u> {
                                     s,
                                     &field_choices,
                                     &combo,
+                                    side_has_partition_keys,
                                 ) && combo_respects_side_required_fields(
                                     sig,
                                     s,
@@ -2692,52 +2696,145 @@ impl<'u> AstCompilerCx<'u> {
         true
     }
 
+    fn implicit_partition_anchor(
+        &self,
+        sig: &EventSigInfo,
+        side: usize,
+        path: &[String],
+        src: &EffectiveMirrorSource,
+        side_has_partition_keys: &[bool],
+    ) -> Option<ImplicitPartitionAnchor> {
+        if self.engine_mode != EngineMode::Partitioned || self.mirror != MirrorMode::Strict {
+            return None;
+        }
+        if !sig.side_valid.get(side).copied().unwrap_or(false)
+            || self
+                .universe
+                .side_unlogged_isolation
+                .get(side)
+                .copied()
+                .unwrap_or(false)
+        {
+            return None;
+        }
+        let param = mirror_source_to_fixed_param(src);
+        if self.is_mirrored_partition_key_on_side(sig, side, path, &param, side_has_partition_keys)
+        {
+            return Some(ImplicitPartitionAnchor::Param(param));
+        }
+        let is_explicit_pk = self
+            .universe
+            .side_partition_keys
+            .get(side)
+            .is_some_and(|pks| pks.iter().any(|pk| pk.as_slice() == path));
+        if is_explicit_pk {
+            Some(ImplicitPartitionAnchor::Opaque)
+        } else {
+            None
+        }
+    }
+
     fn check_same_mirror_source_compatibility(
         &self,
         sig: &EventSigInfo,
         num_streams: usize,
+        side_has_partition_keys: &[bool],
     ) -> std::result::Result<(), ClockMonitorReject> {
         if self.mirror != MirrorMode::Strict {
             return Ok(());
+        }
+        enum MirrorEntry<'a> {
+            Tracked(&'a FieldDomainSpec),
+            Implicit(ImplicitPartitionAnchor),
         }
         for s in 0..num_streams {
             if !sig.side_valid.get(s).copied().unwrap_or(false) {
                 continue;
             }
-            for group in same_mirror_source_groups(sig, s).values() {
+            for (src, group) in same_mirror_source_groups(sig, s) {
                 if group.len() < 2 {
                     continue;
                 }
-                let tracked: Vec<(&[String], &FieldDomainSpec)> = group
-                    .iter()
-                    .filter_map(|p| {
-                        self.field_domain_specs
-                            .get(&(sig.id, p.clone()))
-                            .map(|spec| (p.as_slice(), spec))
-                    })
-                    .collect();
-                for (i, &(p1, sp1)) in tracked.iter().enumerate() {
-                    for &(p2, sp2) in tracked.iter().skip(i + 1) {
-                        if spec_is_presence_only(sp1) || spec_is_presence_only(sp2) {
-                            continue;
+                let mut entries: Vec<(Vec<String>, MirrorEntry<'_>)> = Vec::new();
+                for p in group {
+                    let implicit =
+                        self.implicit_partition_anchor(sig, s, &p, &src, side_has_partition_keys);
+                    if let Some(spec) = self.field_domain_specs.get(&(sig.id, p.clone())) {
+                        if let Some(imp) = implicit {
+                            if spec.is_lru_key {
+                                return Err(ClockMonitorReject::DynamicOrUnsupportedConstraint {
+                                    detail: format!(
+                                        "partition key field `{}` on sig#{} cannot act as an unrestricted LRU distinct key under EngineMode::Partitioned and MirrorMode::Strict",
+                                        p.join("."),
+                                        sig.id,
+                                    ),
+                                });
+                            }
+                            if spec_is_presence_only(spec) {
+                                entries.push((p, MirrorEntry::Implicit(imp)));
+                                continue;
+                            }
                         }
-                        let both_same_param = sp1.param.is_some()
-                            && sp1.param == sp2.param
-                            && sp1.literals.is_empty()
-                            && sp2.literals.is_empty()
-                            && sp1.weight_atom_id.is_none()
-                            && sp2.weight_atom_id.is_none()
-                            && !sp1.is_lru_key
-                            && !sp2.is_lru_key;
-                        let both_literals_only = !sp1.literals.is_empty()
-                            && !sp2.literals.is_empty()
-                            && sp1.param.is_none()
-                            && sp2.param.is_none()
-                            && sp1.weight_atom_id.is_none()
-                            && sp2.weight_atom_id.is_none()
-                            && !sp1.is_lru_key
-                            && !sp2.is_lru_key;
-                        if !both_same_param && !both_literals_only {
+                        entries.push((p, MirrorEntry::Tracked(spec)));
+                    } else if let Some(imp) = implicit {
+                        entries.push((p, MirrorEntry::Implicit(imp)));
+                    }
+                }
+                for (i, (p1, e1)) in entries.iter().enumerate() {
+                    for (p2, e2) in entries.iter().skip(i + 1) {
+                        let compatible = match (e1, e2) {
+                            (MirrorEntry::Tracked(sp1), MirrorEntry::Tracked(sp2)) => {
+                                if spec_is_presence_only(sp1) || spec_is_presence_only(sp2) {
+                                    true
+                                } else {
+                                    let both_same_param = sp1.param.is_some()
+                                        && sp1.param == sp2.param
+                                        && sp1.literals.is_empty()
+                                        && sp2.literals.is_empty()
+                                        && sp1.weight_atom_id.is_none()
+                                        && sp2.weight_atom_id.is_none()
+                                        && !sp1.is_lru_key
+                                        && !sp2.is_lru_key;
+                                    let both_literals_only = !sp1.literals.is_empty()
+                                        && !sp2.literals.is_empty()
+                                        && sp1.param.is_none()
+                                        && sp2.param.is_none()
+                                        && sp1.weight_atom_id.is_none()
+                                        && sp2.weight_atom_id.is_none()
+                                        && !sp1.is_lru_key
+                                        && !sp2.is_lru_key;
+                                    both_same_param || both_literals_only
+                                }
+                            }
+                            (
+                                MirrorEntry::Implicit(ImplicitPartitionAnchor::Param(pa)),
+                                MirrorEntry::Tracked(sp),
+                            )
+                            | (
+                                MirrorEntry::Tracked(sp),
+                                MirrorEntry::Implicit(ImplicitPartitionAnchor::Param(pa)),
+                            ) => {
+                                spec_is_presence_only(sp)
+                                    || (sp.param.as_ref() == Some(pa)
+                                        && sp.literals.is_empty()
+                                        && sp.weight_atom_id.is_none()
+                                        && !sp.is_lru_key)
+                            }
+                            (
+                                MirrorEntry::Implicit(ImplicitPartitionAnchor::Opaque),
+                                MirrorEntry::Tracked(sp),
+                            )
+                            | (
+                                MirrorEntry::Tracked(sp),
+                                MirrorEntry::Implicit(ImplicitPartitionAnchor::Opaque),
+                            ) => spec_is_presence_only(sp),
+                            (
+                                MirrorEntry::Implicit(ImplicitPartitionAnchor::Param(pa)),
+                                MirrorEntry::Implicit(ImplicitPartitionAnchor::Param(pb)),
+                            ) => pa == pb,
+                            (MirrorEntry::Implicit(_), MirrorEntry::Implicit(_)) => true,
+                        };
+                        if !compatible {
                             return Err(ClockMonitorReject::DynamicOrUnsupportedConstraint {
                                 detail: format!(
                                     "fields `{}` and `{}` on sig#{} share an effective MirrorSource with incompatible matchers under MirrorMode::Strict",
@@ -2760,6 +2857,7 @@ impl<'u> AstCompilerCx<'u> {
         side: usize,
         fields: &[(Vec<String>, Vec<FieldChoice>)],
         combo: &[FieldChoice],
+        side_has_partition_keys: &[bool],
     ) -> bool {
         if self.mirror != MirrorMode::Strict {
             return true;
@@ -2779,7 +2877,7 @@ impl<'u> AstCompilerCx<'u> {
             .side_enum_entities
             .get(&side)
             .unwrap_or(&empty_enums);
-        for group in groups.values() {
+        for (src, group) in &groups {
             if group.len() < 2 {
                 continue;
             }
@@ -2798,15 +2896,40 @@ impl<'u> AstCompilerCx<'u> {
                 return false;
             }
             if any_present {
+                // R4 Minor 3: when any tracked field in a same-mirror-source group picks
+                // `OtherPresent`, the shared value must lie outside all excluded literals of
+                // `OtherPresent` members while also inhabiting every (possibly untracked)
+                // narrower closed-enum sibling sort in the group.
+                let mut group_excluded: BTreeSet<ScalarLiteral> = BTreeSet::new();
+                for p in group {
+                    if matches!(
+                        choice_map.get(p.as_slice()).copied(),
+                        Some(FieldChoice::OtherPresent)
+                    ) && let Some(spec) = self.field_domain_specs.get(&(sig.id, p.clone()))
+                    {
+                        group_excluded.extend(spec.literals.iter().cloned());
+                    }
+                }
                 for (i, p1) in group.iter().enumerate() {
                     let s1 = side_field_sort(sig, side, p1);
                     let ch1 = choice_map.get(p1.as_slice()).copied();
                     for p2 in group.iter().skip(i + 1) {
                         let s2 = side_field_sort(sig, side, p2);
-                        if let (Some(a), Some(b)) = (s1, s2)
-                            && sorts_disjoint(a, b, enums_side, enums_side)
-                        {
-                            return false;
+                        if let (Some(a), Some(b)) = (s1, s2) {
+                            if sorts_disjoint(a, b, enums_side, enums_side) {
+                                return false;
+                            }
+                            if !group_excluded.is_empty()
+                                && !sorts_have_common_value_outside(
+                                    a,
+                                    b,
+                                    &group_excluded,
+                                    side,
+                                    self.universe,
+                                )
+                            {
+                                return false;
+                            }
                         }
                         if let (Some(FieldChoice::EqLiteral(l1)), Some(b)) = (ch1, s2)
                             && !literal_compatible_with_sort(l1, b, side, self.universe)
@@ -2822,17 +2945,62 @@ impl<'u> AstCompilerCx<'u> {
                     }
                 }
             }
-            let tracked: Vec<(&[String], &FieldChoice)> = group
-                .iter()
-                .filter_map(|p| choice_map.get(p.as_slice()).map(|&ch| (p.as_slice(), ch)))
-                .collect();
-            for (i, &(p1, ch1)) in tracked.iter().enumerate() {
-                let sp1 = self.field_domain_specs.get(&(sig.id, p1.to_vec()));
+            let mut tracked: Vec<(
+                &[String],
+                std::borrow::Cow<'_, FieldChoice>,
+                Option<FieldDomainSpec>,
+            )> = Vec::new();
+            let mut has_opaque_pk = false;
+            for p in group {
+                if let Some(&ch) = choice_map.get(p.as_slice()) {
+                    tracked.push((
+                        p.as_slice(),
+                        std::borrow::Cow::Borrowed(ch),
+                        self.field_domain_specs.get(&(sig.id, p.clone())).cloned(),
+                    ));
+                } else if let Some(imp) =
+                    self.implicit_partition_anchor(sig, side, p, src, side_has_partition_keys)
+                {
+                    match imp {
+                        ImplicitPartitionAnchor::Param(pk_param) => {
+                            tracked.push((
+                                p.as_slice(),
+                                std::borrow::Cow::Owned(FieldChoice::EqParam(pk_param.clone())),
+                                Some(FieldDomainSpec {
+                                    needs_presence: true,
+                                    param: Some(pk_param),
+                                    ..FieldDomainSpec::default()
+                                }),
+                            ));
+                        }
+                        ImplicitPartitionAnchor::Opaque => {
+                            has_opaque_pk = true;
+                        }
+                    }
+                }
+            }
+            if has_opaque_pk
+                && tracked.iter().any(|(_, ch, sp)| match ch.as_ref() {
+                    FieldChoice::Absent
+                    | FieldChoice::EqLiteral(_)
+                    | FieldChoice::EqParam(_)
+                    | FieldChoice::WeightMatch(_)
+                    | FieldChoice::WeightFail => true,
+                    FieldChoice::OtherPresent => sp.as_ref().is_some_and(|s| {
+                        s.param.is_some()
+                            || s.is_lru_key
+                            || !s.literals.is_empty()
+                            || s.weight_atom_id.is_some()
+                    }),
+                })
+            {
+                return false;
+            }
+            for (i, (p1, ch1, sp1)) in tracked.iter().enumerate() {
                 let sort1 = side_field_sort(sig, side, p1);
-                for &(p2, ch2) in tracked.iter().skip(i + 1) {
-                    let sp2 = self.field_domain_specs.get(&(sig.id, p2.to_vec()));
+                for (p2, ch2, sp2) in tracked.iter().skip(i + 1) {
                     let sort2 = side_field_sort(sig, side, p2);
-                    match (ch1, ch2) {
+                    match (ch1.as_ref(), ch2.as_ref()) {
                         (FieldChoice::Absent, FieldChoice::Absent) => {}
                         (FieldChoice::Absent, _) | (_, FieldChoice::Absent) => return false,
                         (FieldChoice::EqLiteral(l1), FieldChoice::EqLiteral(l2)) => {
@@ -2841,7 +3009,7 @@ impl<'u> AstCompilerCx<'u> {
                             }
                         }
                         (FieldChoice::EqLiteral(l1), FieldChoice::OtherPresent) => {
-                            if sp2.is_some_and(|s| s.literals.contains(l1)) {
+                            if sp2.as_ref().is_some_and(|s| s.literals.contains(l1)) {
                                 return false;
                             }
                             if let Some(s2) = sort2
@@ -2851,7 +3019,7 @@ impl<'u> AstCompilerCx<'u> {
                             }
                         }
                         (FieldChoice::OtherPresent, FieldChoice::EqLiteral(l2)) => {
-                            if sp1.is_some_and(|s| s.literals.contains(l2)) {
+                            if sp1.as_ref().is_some_and(|s| s.literals.contains(l2)) {
                                 return false;
                             }
                             if let Some(s1) = sort1
@@ -2870,8 +3038,15 @@ impl<'u> AstCompilerCx<'u> {
                                 return false;
                             }
                         }
+                        (FieldChoice::EqParam(_), FieldChoice::EqLiteral(_))
+                        | (FieldChoice::EqLiteral(_), FieldChoice::EqParam(_)) => {
+                            return false;
+                        }
                         (FieldChoice::EqParam(_), FieldChoice::OtherPresent) => {
-                            if sp2.is_some_and(|s| s.param.is_some()) {
+                            if sp2
+                                .as_ref()
+                                .is_some_and(|s| s.param.is_some() || s.is_lru_key)
+                            {
                                 return false;
                             }
                             if let (Some(s1), Some(s2)) = (sort1, sort2)
@@ -2881,7 +3056,10 @@ impl<'u> AstCompilerCx<'u> {
                             }
                         }
                         (FieldChoice::OtherPresent, FieldChoice::EqParam(_)) => {
-                            if sp1.is_some_and(|s| s.param.is_some()) {
+                            if sp1
+                                .as_ref()
+                                .is_some_and(|s| s.param.is_some() || s.is_lru_key)
+                            {
                                 return false;
                             }
                             if let (Some(s1), Some(s2)) = (sort1, sort2)
@@ -3022,8 +3200,22 @@ fn pin_mirrors_param(pin: &EventPin, param: &FixedParamRef) -> bool {
     pin_tuple_mirrors_param(pin.root() == EventPinRoot::Scope, pin.target_path(), param)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ImplicitPartitionAnchor {
+    Param(FixedParamRef),
+    Opaque,
+}
+
+fn mirror_source_to_fixed_param(src: &EffectiveMirrorSource) -> FixedParamRef {
+    match src {
+        EffectiveMirrorSource::Principal => FixedParamRef::Scope(vec!["principal".to_string()]),
+        EffectiveMirrorSource::Resource => FixedParamRef::Scope(vec!["resource".to_string()]),
+        EffectiveMirrorSource::Context(p) => FixedParamRef::Context(p.clone()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum EffectiveMirrorSource {
+pub(super) enum EffectiveMirrorSource {
     Principal,
     Resource,
     Context(Vec<String>),
@@ -3085,7 +3277,7 @@ fn effective_side_mirrors(
     mirrors
 }
 
-fn same_mirror_source_groups(
+pub(super) fn same_mirror_source_groups(
     sig: &EventSigInfo,
     side: usize,
 ) -> BTreeMap<EffectiveMirrorSource, Vec<Vec<String>>> {
@@ -10208,6 +10400,167 @@ mod tests {
         assert!(
             !masks.contains(&0b01),
             "EqParam(resource) covering extra pk1 field must suppress 0b01 mask, got {masks:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn p0_7_cm1_blocks_lru_distinct_and_r4_minor3_exhausted_enum() -> std::result::Result<(), String>
+    {
+        use crate::bundle::CompiledDogwoodBundle;
+        use dogwood_language::{PolicySchema, ServiceSchema};
+
+        // CM-1: untracked `pin actor = principal` in `side_partition_keys` shares
+        // `EffectiveMirrorSource::Principal` with `callerPrincipal` used as an LRU distinct key.
+        let cm1_schema = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Cm1 {
+                entity Agent;
+                entity Res;
+                action "Go" appliesTo { principal: [Agent], resource: [Res] };
+            }
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        let cm1_svc = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    callerPrincipal: principalType(A),
+                    pin actor: principalType(A) = principal,
+                }
+                "#,
+            )
+            .build()
+            .map_err(|e| e.to_string())?;
+        let cm1_pol = r#"
+            permit(principal is Cm1::Agent, action == Cm1::Action::"Go", resource is Cm1::Res)
+            when {
+                temporal {
+                    exists (d: Long). (
+                        (count for (u: Cm1::Agent). where (formerly within 86400s Cm1::Action::"Go"::request{ callerPrincipal: u })) == d
+                        && d >= 2
+                    )
+                }
+            };
+        "#;
+        let strict_part = AnalysisConfig {
+            engine_mode: EngineMode::Partitioned,
+            mirror: MirrorMode::Strict,
+            ..AnalysisConfig::default()
+        };
+        let b_cm1 =
+            CompiledDogwoodBundle::from_source(cm1_pol, &cm1_svc, &cm1_schema, &strict_part)
+                .map_err(|e| e.to_string())?;
+        let u_cm1 = EventUniverse::build(&[&b_cm1], b_cm1.envs()[0].env());
+        assert!(
+            matches!(
+                compile_conditions_to_monitor(&[b_cm1.executable_leaves()], &u_cm1, &strict_part),
+                Err(ClockMonitorReject::DynamicOrUnsupportedConstraint { .. })
+            ),
+            "CM-1 must reject LRU distinct on callerPrincipal sharing EffectiveMirrorSource with untracked partition key under Partitioned + Strict"
+        );
+        let unchecked_part = AnalysisConfig {
+            engine_mode: EngineMode::Partitioned,
+            mirror: MirrorMode::Unchecked,
+            ..AnalysisConfig::default()
+        };
+        assert!(
+            compile_conditions_to_monitor(&[b_cm1.executable_leaves()], &u_cm1, &unchecked_part)
+                .is_ok(),
+            "MirrorMode::Unchecked must still permit independent callerPrincipal LRU"
+        );
+
+        // R4 Minor 3: tracked `OtherPresent` whose literals exhaust an untracked narrower
+        // closed-enum sibling sharing the same `EffectiveMirrorSource` must be rejected.
+        let rm3_schema = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Rm3 {
+                entity Tier enum ["low", "high"];
+                entity OpenRole;
+                entity Res;
+                action "Go" appliesTo { principal: [Tier, OpenRole], resource: [Res] };
+            }
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        let rm3_svc = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                event <A>::response {
+                    callerPrincipal: principalType(A),
+                    pin narrow: Tier = principal,
+                }
+                decision event <A>::request {}
+                "#,
+            )
+            .build()
+            .map_err(|e| e.to_string())?;
+        let rm3_pol = r#"
+            permit(principal is Rm3::Tier, action == Rm3::Action::"Go", resource is Rm3::Res)
+            when { temporal { formerly within 10m Rm3::Action::"Go"::response{} } };
+        "#;
+        let global_cfg = AnalysisConfig {
+            engine_mode: EngineMode::Global,
+            mirror: MirrorMode::Strict,
+            ..AnalysisConfig::default()
+        };
+        let b_rm3 = CompiledDogwoodBundle::from_source(rm3_pol, &rm3_svc, &rm3_schema, &global_cfg)
+            .map_err(|e| e.to_string())?;
+        let u_rm3 = EventUniverse::build(&[&b_rm3], b_rm3.envs()[0].env());
+        let resp_sig = u_rm3
+            .signatures
+            .iter()
+            .find(|s| s.action == "Go" && s.kind == "response")
+            .ok_or("missing Go::response")?;
+        let cp_path = vec!["callerPrincipal".to_string()];
+        let lit_low = ScalarLiteral::Entity {
+            ty: "Rm3::Tier".to_string(),
+            id: "low".to_string(),
+        };
+        let lit_high = ScalarLiteral::Entity {
+            ty: "Rm3::Tier".to_string(),
+            id: "high".to_string(),
+        };
+
+        let mut cx = AstCompilerCx {
+            universe: &u_rm3,
+            engine_mode: EngineMode::Global,
+            mirror: MirrorMode::Strict,
+            builder: ClockMonitorBuilder::new(1, ClockDiscipline::Nondecreasing)
+                .map_err(|e| e.to_string())?,
+            atoms: Vec::new(),
+            pred_atom_intern: BTreeMap::new(),
+            weight_atoms: Vec::new(),
+            field_domain_specs: BTreeMap::from([(
+                (resp_sig.id, cp_path.clone()),
+                FieldDomainSpec {
+                    needs_presence: true,
+                    literals: BTreeSet::from([lit_low.clone(), lit_high]),
+                    ..FieldDomainSpec::default()
+                },
+            )]),
+            lru_sig_fields: BTreeMap::new(),
+            cse: HashMap::new(),
+        };
+        let fields = vec![(cp_path.clone(), vec![FieldChoice::OtherPresent])];
+        let combo = vec![FieldChoice::OtherPresent];
+        assert!(
+            !cx.combo_respects_same_mirror_source(resp_sig, 0, &fields, &combo, &[false]),
+            "OtherPresent must be rejected when tracked literals exhaust untracked narrow closed enum"
+        );
+
+        cx.field_domain_specs.insert(
+            (resp_sig.id, cp_path),
+            FieldDomainSpec {
+                needs_presence: true,
+                literals: BTreeSet::from([lit_low]),
+                ..FieldDomainSpec::default()
+            },
+        );
+        assert!(
+            cx.combo_respects_same_mirror_source(resp_sig, 0, &fields, &combo, &[false]),
+            "OtherPresent remains feasible while untracked narrow closed enum retains `high`"
         );
         Ok(())
     }

@@ -1268,37 +1268,82 @@ pub(crate) fn canonical_symval_key(sv: &SymVal) -> String {
     format!("sv({},{})", lp_str(&sv.pres), lp_str(&payload_s))
 }
 
+#[derive(Clone, Copy)]
+enum LetEnvRef<'a> {
+    SymVals(&'a BTreeMap<String, SymVal>),
+    ExprKeys(&'a BTreeMap<String, String>),
+}
+
 pub(crate) fn canonical_cond_key(
     cond: &Condition,
     let_env: &BTreeMap<String, SymVal>,
     shadowed: &BTreeSet<String>,
 ) -> String {
+    canonical_cond_key_with_env(cond, LetEnvRef::SymVals(let_env), shadowed)
+}
+
+pub(crate) fn canonical_cond_key_with_let_exprs(
+    cond: &Condition,
+    let_expr_keys: &BTreeMap<String, String>,
+    shadowed: &BTreeSet<String>,
+) -> String {
+    canonical_cond_key_with_env(cond, LetEnvRef::ExprKeys(let_expr_keys), shadowed)
+}
+
+pub(crate) fn canonical_term_key_with_let_exprs(
+    term: &TemporalTerm,
+    let_expr_keys: &BTreeMap<String, String>,
+    shadowed: &BTreeSet<String>,
+) -> String {
+    canonical_term_key_with_env(term, LetEnvRef::ExprKeys(let_expr_keys), shadowed)
+}
+
+pub(crate) fn canonical_sum_feature_key(
+    window_secs: u64,
+    bound_name: &str,
+    tp_name: &str,
+    inner: &Condition,
+    let_expr_keys: &BTreeMap<String, String>,
+) -> String {
+    let shadowed = BTreeSet::from([tp_name.to_string(), bound_name.to_string()]);
+    format!(
+        "S|{window_secs}|{}:{bound_name}|{}",
+        bound_name.len(),
+        canonical_cond_key_with_let_exprs(inner, let_expr_keys, &shadowed)
+    )
+}
+
+fn canonical_cond_key_with_env(
+    cond: &Condition,
+    let_env: LetEnvRef<'_>,
+    shadowed: &BTreeSet<String>,
+) -> String {
     match &cond.kind {
         ConditionKind::And { left, right } => format!(
             "and({},{})",
-            lp_str(&canonical_cond_key(left, let_env, shadowed)),
-            lp_str(&canonical_cond_key(right, let_env, shadowed))
+            lp_str(&canonical_cond_key_with_env(left, let_env, shadowed)),
+            lp_str(&canonical_cond_key_with_env(right, let_env, shadowed))
         ),
         ConditionKind::Or { left, right } => format!(
             "or({},{})",
-            lp_str(&canonical_cond_key(left, let_env, shadowed)),
-            lp_str(&canonical_cond_key(right, let_env, shadowed))
+            lp_str(&canonical_cond_key_with_env(left, let_env, shadowed)),
+            lp_str(&canonical_cond_key_with_env(right, let_env, shadowed))
         ),
         ConditionKind::Not { inner } => {
             format!(
                 "not({})",
-                lp_str(&canonical_cond_key(inner, let_env, shadowed))
+                lp_str(&canonical_cond_key_with_env(inner, let_env, shadowed))
             )
         }
         ConditionKind::Formerly { within, body } => format!(
             "f({},{})",
             lp_within(within),
-            lp_str(&canonical_cond_key(body, let_env, shadowed))
+            lp_str(&canonical_cond_key_with_env(body, let_env, shadowed))
         ),
         ConditionKind::Previous { within, body } => format!(
             "p({},{})",
             lp_within(within),
-            lp_str(&canonical_cond_key(body, let_env, shadowed))
+            lp_str(&canonical_cond_key_with_env(body, let_env, shadowed))
         ),
         ConditionKind::Since {
             left,
@@ -1307,14 +1352,14 @@ pub(crate) fn canonical_cond_key(
         } => format!(
             "s({},{},{})",
             lp_within(within),
-            lp_str(&canonical_cond_key(left, let_env, shadowed)),
-            lp_str(&canonical_cond_key(right, let_env, shadowed))
+            lp_str(&canonical_cond_key_with_env(left, let_env, shadowed)),
+            lp_str(&canonical_cond_key_with_env(right, let_env, shadowed))
         ),
-        ConditionKind::Predicate(p) => canonical_pred_key(p, let_env, shadowed),
+        ConditionKind::Predicate(p) => canonical_pred_key_with_env(p, let_env, shadowed),
         ConditionKind::Comparison { op, left, right } => format!(
             "cmp({op:?},{},{})",
-            lp_str(&canonical_term_key(left, let_env, shadowed)),
-            lp_str(&canonical_term_key(right, let_env, shadowed))
+            lp_str(&canonical_term_key_with_env(left, let_env, shadowed)),
+            lp_str(&canonical_term_key_with_env(right, let_env, shadowed))
         ),
         ConditionKind::Exists { var, body } => {
             let mut next_shadow = shadowed.clone();
@@ -1325,7 +1370,7 @@ pub(crate) fn canonical_cond_key(
                 "exists({},{},{})",
                 lp_binder_slot(&var.slot),
                 lp_temporal_type(&var.ty),
-                lp_str(&canonical_cond_key(body, let_env, &next_shadow))
+                lp_str(&canonical_cond_key_with_env(body, let_env, &next_shadow))
             )
         }
         ConditionKind::Tp { var } => format!("tp({})", lp_binder_slot(var)),
@@ -1344,22 +1389,31 @@ pub(crate) fn canonical_cond_key(
                     format!(
                         "arg({},{})",
                         lp_seq(&a.field_path()),
-                        lp_str(&canonical_term_key(&a.value, let_env, shadowed))
+                        lp_str(&canonical_term_key_with_env(&a.value, let_env, shadowed))
                     )
                 })
                 .collect();
             format!(
                 "refine({},{})",
-                lp_str(&canonical_cond_key(base, let_env, shadowed)),
+                lp_str(&canonical_cond_key_with_env(base, let_env, shadowed)),
                 lp_seq(&f_enc)
             )
         }
     }
 }
 
+#[cfg(test)]
 fn canonical_pred_key(
     p: &Predicate,
     let_env: &BTreeMap<String, SymVal>,
+    shadowed: &BTreeSet<String>,
+) -> String {
+    canonical_pred_key_with_env(p, LetEnvRef::SymVals(let_env), shadowed)
+}
+
+fn canonical_pred_key_with_env(
+    p: &Predicate,
+    let_env: LetEnvRef<'_>,
     shadowed: &BTreeSet<String>,
 ) -> String {
     let mut args: Vec<String> = p
@@ -1369,7 +1423,7 @@ fn canonical_pred_key(
             format!(
                 "arg({},{})",
                 lp_seq(&a.field_path()),
-                lp_str(&canonical_term_key(&a.value, let_env, shadowed))
+                lp_str(&canonical_term_key_with_env(&a.value, let_env, shadowed))
             )
         })
         .collect();
@@ -1383,23 +1437,32 @@ fn canonical_pred_key(
     )
 }
 
+#[cfg(test)]
 fn canonical_term_key(
     term: &TemporalTerm,
     let_env: &BTreeMap<String, SymVal>,
+    shadowed: &BTreeSet<String>,
+) -> String {
+    canonical_term_key_with_env(term, LetEnvRef::SymVals(let_env), shadowed)
+}
+
+fn canonical_term_key_with_env(
+    term: &TemporalTerm,
+    let_env: LetEnvRef<'_>,
     shadowed: &BTreeSet<String>,
 ) -> String {
     match term {
         TemporalTerm::Agg(agg) => {
             format!(
                 "agg({})",
-                lp_str(&canonical_agg_key(agg, let_env, shadowed))
+                lp_str(&canonical_agg_key_with_env(agg, let_env, shadowed))
             )
         }
         TemporalTerm::Arith { op, left, right } => format!(
             "arith({},{},{})",
             lp_str(op.token()),
-            lp_str(&canonical_term_key(left, let_env, shadowed)),
-            lp_str(&canonical_term_key(right, let_env, shadowed))
+            lp_str(&canonical_term_key_with_env(left, let_env, shadowed)),
+            lp_str(&canonical_term_key_with_env(right, let_env, shadowed))
         ),
         TemporalTerm::ContextField(p) => format!("ctx({})", lp_seq(p)),
         TemporalTerm::ScopeField(p) => format!("scope({})", lp_seq(p)),
@@ -1409,18 +1472,30 @@ fn canonical_term_key(
         TemporalTerm::String(s) => format!("str({})", lp_str(s)),
         TemporalTerm::Bool(b) => format!("bool({b})"),
         TemporalTerm::Var(v) => {
-            if !shadowed.contains(v)
-                && let Some(sv) = let_env.get(v)
-            {
-                format!("let({},{})", lp_str(v), lp_str(&canonical_symval_key(sv)))
-            } else {
-                format!("var({})", lp_str(v))
+            if !shadowed.contains(v) {
+                match let_env {
+                    LetEnvRef::SymVals(map) => {
+                        if let Some(sv) = map.get(v) {
+                            return format!(
+                                "let({},{})",
+                                lp_str(v),
+                                lp_str(&canonical_symval_key(sv))
+                            );
+                        }
+                    }
+                    LetEnvRef::ExprKeys(map) => {
+                        if let Some(expr_key) = map.get(v) {
+                            return format!("letexpr({},{})", lp_str(v), lp_str(expr_key));
+                        }
+                    }
+                }
             }
+            format!("var({})", lp_str(v))
         }
         TemporalTerm::Array(items) => {
             let parts: Vec<String> = items
                 .iter()
-                .map(|i| canonical_term_key(i, let_env, shadowed))
+                .map(|i| canonical_term_key_with_env(i, let_env, shadowed))
                 .collect();
             format!("arr({})", lp_seq(&parts))
         }
@@ -1433,6 +1508,14 @@ fn canonical_term_key(
 pub(crate) fn canonical_agg_key(
     agg: &AggExpr,
     let_env: &BTreeMap<String, SymVal>,
+    shadowed: &BTreeSet<String>,
+) -> String {
+    canonical_agg_key_with_env(agg, LetEnvRef::SymVals(let_env), shadowed)
+}
+
+fn canonical_agg_key_with_env(
+    agg: &AggExpr,
+    let_env: LetEnvRef<'_>,
     shadowed: &BTreeSet<String>,
 ) -> String {
     match &agg.kind {
@@ -1450,7 +1533,7 @@ pub(crate) fn canonical_agg_key(
             format!(
                 "cnt({},{})",
                 lp_seq(&vs),
-                lp_str(&canonical_cond_key(body, let_env, &next_shadow))
+                lp_str(&canonical_cond_key_with_env(body, let_env, &next_shadow))
             )
         }
         AggExprKind::Sum {
@@ -1475,7 +1558,7 @@ pub(crate) fn canonical_agg_key(
                 "sum({},{},{})",
                 lp_binder_slot(bound_var),
                 lp_seq(&vs),
-                lp_str(&canonical_cond_key(body, let_env, &next_shadow))
+                lp_str(&canonical_cond_key_with_env(body, let_env, &next_shadow))
             )
         }
         AggExprKind::Call(c) => format!(
@@ -1596,6 +1679,85 @@ mod tests {
         assert_ne!(
             canonical_term_key(&TemporalTerm::Decimal("1.0".into()), &env, &sh),
             canonical_term_key(&TemporalTerm::Decimal("1.00".into()), &env, &sh)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn p0_1_let_expr_canonical_keys_never_collide_with_literal_strings()
+    -> std::result::Result<(), String> {
+        let empty = BTreeMap::new();
+        let sh = BTreeSet::new();
+        let int1_key = canonical_term_key_with_let_exprs(&TemporalTerm::Integer(1), &empty, &sh);
+        let int2_key = canonical_term_key_with_let_exprs(&TemporalTerm::Integer(2), &empty, &sh);
+        let str_letval_key = canonical_term_key_with_let_exprs(
+            &TemporalTerm::String("(let-val 1)".into()),
+            &empty,
+            &sh,
+        );
+
+        let let_int1 = BTreeMap::from([("x".to_string(), int1_key.clone())]);
+        let let_int2 = BTreeMap::from([("x".to_string(), int2_key)]);
+        let let_str_letval = BTreeMap::from([("x".to_string(), str_letval_key)]);
+
+        let var_x = TemporalTerm::Var("x".into());
+        let k_var_int1 = canonical_term_key_with_let_exprs(&var_x, &let_int1, &sh);
+        let k_var_int2 = canonical_term_key_with_let_exprs(&var_x, &let_int2, &sh);
+        let k_var_str_letval = canonical_term_key_with_let_exprs(&var_x, &let_str_letval, &sh);
+        let k_lit_letval = canonical_term_key_with_let_exprs(
+            &TemporalTerm::String("(let-val 1)".into()),
+            &empty,
+            &sh,
+        );
+        let k_lit_raw_int1 =
+            canonical_term_key_with_let_exprs(&TemporalTerm::String(int1_key), &empty, &sh);
+        let k_lit_raw_letexpr = canonical_term_key_with_let_exprs(
+            &TemporalTerm::String(k_var_int1.clone()),
+            &empty,
+            &sh,
+        );
+        let k_shadowed = canonical_term_key_with_let_exprs(
+            &var_x,
+            &let_int1,
+            &BTreeSet::from(["x".to_string()]),
+        );
+
+        assert_ne!(k_var_int1, k_var_int2);
+        assert_ne!(k_var_int1, k_var_str_letval);
+        assert_ne!(k_var_int1, k_lit_letval);
+        assert_ne!(k_var_int1, k_lit_raw_int1);
+        assert_ne!(k_var_int1, k_lit_raw_letexpr);
+        assert_ne!(k_var_int1, k_shadowed);
+
+        let wrapped_sum = dogwood_language::temporal_ast::parse_condition(
+            r#"exists (x: Long). (exists (v: Long). (Owl::Action::"Notice"::request{ input.tag: x, input.amt: v }))"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let sum_inner = match &wrapped_sum.kind {
+            ConditionKind::Exists { body, .. } => match &body.kind {
+                ConditionKind::Exists { body: inner, .. } => inner.as_ref(),
+                _ => return Err("expected nested Exists".to_string()),
+            },
+            _ => return Err("expected outer Exists".to_string()),
+        };
+        assert_ne!(
+            canonical_sum_feature_key(3600, "v", "t", sum_inner, &let_int1),
+            canonical_sum_feature_key(3600, "v", "t", sum_inner, &let_int2),
+        );
+        // Shadowing `v` by the sum binder ignores outer `let v = ...`.
+        let outer_v1 = BTreeMap::from([("v".to_string(), "int(1)".to_string())]);
+        let outer_v2 = BTreeMap::from([("v".to_string(), "int(2)".to_string())]);
+        let wrapped_shadow = dogwood_language::temporal_ast::parse_condition(
+            r#"exists (v: Long). (Owl::Action::"Notice"::request{ input.amt: v })"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let sum_shadow = match &wrapped_shadow.kind {
+            ConditionKind::Exists { body, .. } => body.as_ref(),
+            _ => return Err("expected Exists".to_string()),
+        };
+        assert_eq!(
+            canonical_sum_feature_key(3600, "v", "t", sum_shadow, &outer_v1),
+            canonical_sum_feature_key(3600, "v", "t", sum_shadow, &outer_v2),
         );
         Ok(())
     }

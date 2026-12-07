@@ -23,7 +23,7 @@ use dogwood_language::temporal_ast::{
 };
 
 use crate::bundle::{CompiledDogwoodBundle, ExecutableTemporalLeaf};
-use crate::config::{AnalysisConfig, ClockDiscipline};
+use crate::config::{AnalysisConfig, ClockDiscipline, MirrorMode};
 use crate::encoder::tier01::{canonical_agg_key, encode_cmp_checked};
 use crate::encoder::tier2::{Tier2Bucket, build_age_buckets};
 use crate::encoder::{
@@ -197,13 +197,30 @@ pub struct BapaEncodedMeta {
     /// Multiplicity variables for non-keyed basic classes (either unkeyed signatures or
     /// optional-key signatures with key field absent).
     pub unkeyed_mult_vars: BTreeMap<usize, String>,
-    /// Witness non-key event slot per `(sig_idx, non_key_pred_bits)` ensuring
-    /// non-key predicate assignments and partition keys are jointly realizable.
+    /// Backwards-compatible witness event slot per `(sig_idx, non_key_pred_bits)` (prefers
+    /// the key-present slot when both `has_key_field == true` and `false` exist; when only
+    /// the key-absent class is active, its tracked fields are tied to the absent-key slot).
     pub template_slots: BTreeMap<(usize, u64), SymEventSlot>,
+    /// Exact witness event slot per `(sig_idx, non_key_pred_bits, has_key_field)` ensuring
+    /// key-present (`kpres`) and key-absent (`not kpres`) basic classes never share a slot.
+    pub template_slots_by_key_pres: BTreeMap<(usize, u64, bool), SymEventSlot>,
     /// Total history event count variable `M_b` per observable bucket `b`.
     pub bucket_total_vars: BTreeMap<usize, String>,
     /// Total history event count variable across all observable buckets.
     pub total_history_var: String,
+}
+
+impl BapaEncodedMeta {
+    /// Look up the exact witness template slot for `(sig_idx, non_key_pred_bits, has_key_field)`.
+    pub fn template_slot(
+        &self,
+        sig_idx: usize,
+        non_key_pred_bits: u64,
+        has_key_field: bool,
+    ) -> Option<&SymEventSlot> {
+        self.template_slots_by_key_pres
+            .get(&(sig_idx, non_key_pred_bits, has_key_field))
+    }
 }
 
 /// One materialized concrete history event emitted by [`materialize_bapa_events`].
@@ -257,7 +274,20 @@ struct BapaCollector<'a> {
     formerly_count: usize,
 }
 
-/// Classify `leaves` for exact event-materializable BAPA anonymous value-pool encoding.
+/// Classify `leaves` for exact event-materializable BAPA anonymous value-pool encoding,
+/// conservatively assuming [`MirrorMode::Strict`].
+///
+/// Delegates to [`analyze_bapa_distinct_leaves_with_mirror`].
+pub fn analyze_bapa_distinct_leaves(
+    leaves: &[ExecutableTemporalLeaf],
+    universe: &EventUniverse,
+    clock: ClockDiscipline,
+) -> Option<BapaDistinctPlan> {
+    analyze_bapa_distinct_leaves_with_mirror(leaves, universe, clock, MirrorMode::Strict)
+}
+
+/// Classify `leaves` for exact event-materializable BAPA anonymous value-pool encoding
+/// under the explicit [`MirrorMode`].
 ///
 /// Returns `None` when:
 /// - there are zero `count_distinct` aggregates (pure `formerly`/`count_within` remains on
@@ -269,11 +299,14 @@ struct BapaCollector<'a> {
 /// - the key domain is a closed enum entity type in `universe.enum_entities`;
 /// - a partition key coincides with a counted key field, or dual sides use divergent
 ///   partition keys / unlogged isolation;
+/// - under [`MirrorMode::Strict`], any counted key field shares an `EffectiveMirrorSource`
+///   with a partition key or another pinned/mirrored sibling field on the same signature;
 /// - the resulting number of observable basic classes exceeds [`MAX_BAPA_BASIC_CLASSES`].
-pub fn analyze_bapa_distinct_leaves(
+pub fn analyze_bapa_distinct_leaves_with_mirror(
     leaves: &[ExecutableTemporalLeaf],
     universe: &EventUniverse,
     clock: ClockDiscipline,
+    mirror: MirrorMode,
 ) -> Option<BapaDistinctPlan> {
     if leaves.is_empty() || universe.signatures.is_empty() {
         return None;
@@ -310,6 +343,30 @@ pub fn analyze_bapa_distinct_leaves(
         for kpath in col.key_field_by_sig.values() {
             if pks.contains(kpath) {
                 return None;
+            }
+        }
+    }
+
+    // BAPA-1: Under `MirrorMode::Strict`, reject if any counted key field shares an
+    // `EffectiveMirrorSource` with any partition key or any sibling pinned/mirrored field
+    // on the same signature (since strict mirror admission forces them to be equal and
+    // equally present, preventing an unrestricted anonymous key pool).
+    if mirror == MirrorMode::Strict {
+        for (&sig_idx, kpath) in &col.key_field_by_sig {
+            let Some(sig) = universe.signatures.get(sig_idx) else {
+                continue;
+            };
+            for (side_idx, &valid) in sig.side_valid.iter().enumerate() {
+                if !valid {
+                    continue;
+                }
+                let groups = super::clock_monitor::same_mirror_source_groups(sig, side_idx);
+                if groups
+                    .values()
+                    .any(|group| group.len() >= 2 && group.iter().any(|p| p == kpath))
+                {
+                    return None;
+                }
             }
         }
     }
@@ -1570,6 +1627,34 @@ fn lookup_named_key_term(
     named_index.get(&candidate).copied()
 }
 
+fn empty_bapa_meta(
+    plan: &BapaDistinctPlan,
+    current_ts_var: String,
+    em: &mut SmtEmitter,
+) -> BapaEncodedMeta {
+    let total_history_var = em.declare_const("bapa_total", "Int");
+    em.assert(format!("(= {total_history_var} 0)"));
+    em.query_value(total_history_var.clone());
+    BapaEncodedMeta {
+        plan: plan.clone(),
+        current_ts_var,
+        current_slot: SymEventSlot {
+            sig_var: "0".to_string(),
+            fixed_sig: Some(0),
+            fields: BTreeMap::new(),
+        },
+        cur_key_query_var: None,
+        cur_key_active_var: "false".to_string(),
+        named_key_vars: Vec::new(),
+        venn_pools: Vec::new(),
+        unkeyed_mult_vars: BTreeMap::new(),
+        template_slots: BTreeMap::new(),
+        template_slots_by_key_pres: BTreeMap::new(),
+        bucket_total_vars: BTreeMap::new(),
+        total_history_var,
+    }
+}
+
 /// Emit the exact event-materializable BAPA anonymous value-pool SMT encoding for all
 /// `sides` (single-side or `ColdStart` dual-side sharing the same history).
 pub fn encode_bapa_distinct(
@@ -1586,27 +1671,26 @@ pub fn encode_bapa_distinct(
     em.assert(format!("(<= {current_ts_var} {I64_MAX_STR})"));
     em.query_value(current_ts_var.clone());
 
+    if plan.basic_classes.len() > MAX_BAPA_BASIC_CLASSES
+        || plan
+            .basic_classes
+            .iter()
+            .enumerate()
+            .any(|(idx, bc)| bc.id != idx || bc.id >= 64)
+        || plan
+            .non_key_atoms_by_sig
+            .values()
+            .any(|atoms| atoms.len() > MAX_NON_KEY_ATOMS_PER_SIG || atoms.len() >= 64)
+    {
+        em.note_unsupported(format!(
+            "BAPA 计划基本类或原子数量超出安全边界（basic_classes={}, 上限={MAX_BAPA_BASIC_CLASSES}）",
+            plan.basic_classes.len()
+        ));
+        return empty_bapa_meta(plan, current_ts_var, em);
+    }
+
     let Some(&(_, primary_bridge)) = sides.first() else {
-        let total_history_var = em.declare_const("bapa_total", "Int");
-        em.assert(format!("(= {total_history_var} 0)"));
-        em.query_value(total_history_var.clone());
-        return BapaEncodedMeta {
-            plan: plan.clone(),
-            current_ts_var,
-            current_slot: SymEventSlot {
-                sig_var: "0".to_string(),
-                fixed_sig: Some(0),
-                fields: BTreeMap::new(),
-            },
-            cur_key_query_var: None,
-            cur_key_active_var: "false".to_string(),
-            named_key_vars: Vec::new(),
-            venn_pools: Vec::new(),
-            unkeyed_mult_vars: BTreeMap::new(),
-            template_slots: BTreeMap::new(),
-            bucket_total_vars: BTreeMap::new(),
-            total_history_var,
-        };
+        return empty_bapa_meta(plan, current_ts_var, em);
     };
 
     // 2. Current decision step event slot u_n (Observe-Before-Decide).
@@ -1731,7 +1815,7 @@ pub fn encode_bapa_distinct(
             let mut class_mask = 0u64;
             let mut members = Vec::new();
             for (bit, &cid) in keyed_class_ids.iter().enumerate() {
-                if (submask & (1usize << bit)) != 0 {
+                if cid < 64 && (submask & (1usize << bit)) != 0 {
                     class_mask |= 1u64 << cid;
                     members.push(cid);
                 }
@@ -1834,25 +1918,30 @@ pub fn encode_bapa_distinct(
         class_total_vars.push(tv);
     }
 
-    // Group basic classes by `(sig_idx, non_key_pred_bits)` and emit a single witness
-    // non-key event slot per template so symbolic non-key atoms & partition keys are exact.
-    let mut template_active_terms: BTreeMap<(usize, u64), Vec<String>> = BTreeMap::new();
+    // BAPA-2: Group basic classes by `(sig_idx, non_key_pred_bits, has_key_field)` so
+    // key-present (`kpres`) and key-absent (`not kpres`) classes each receive an independent
+    // witness slot and `emit_slot_event_conformance` / `side_event_ok` automatically enforce
+    // required fields, direct pins, and transitive `MirrorMode::Strict` presence.
+    let mut template_active_terms: BTreeMap<(usize, u64, bool), Vec<String>> = BTreeMap::new();
     for bc in &plan.basic_classes {
         template_active_terms
-            .entry((bc.sig_idx, bc.non_key_pred_bits))
+            .entry((bc.sig_idx, bc.non_key_pred_bits, bc.has_key_field))
             .or_default()
             .push(format!("(> {} 0)", class_total_vars[bc.id]));
     }
-    let mut template_slots: BTreeMap<(usize, u64), SymEventSlot> = BTreeMap::new();
+    let mut template_slots_by_key_pres: BTreeMap<(usize, u64, bool), SymEventSlot> =
+        BTreeMap::new();
+    let mut template_active_vars: BTreeMap<(usize, u64, bool), String> = BTreeMap::new();
     let shared_pks = universe
         .side_partition_keys
         .first()
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    for ((sig_idx, mask), actives) in template_active_terms {
+    for ((sig_idx, mask, has_key_field), actives) in template_active_terms {
+        let kflag = u8::from(has_key_field);
         let refs: Vec<&str> = actives.iter().map(String::as_str).collect();
         let active_expr = em.define_fun(
-            &format!("bapa_tact_s{sig_idx}_m{mask}"),
+            &format!("bapa_tact_s{sig_idx}_m{mask}_k{kflag}"),
             "Bool",
             &smt_or_many(&refs),
         );
@@ -1860,7 +1949,7 @@ pub fn encode_bapa_distinct(
         let tpl = declare_event_slot(
             em,
             universe,
-            &format!("bapa_tpl_s{sig_idx}_m{mask}"),
+            &format!("bapa_tpl_s{sig_idx}_m{mask}_k{kflag}"),
             Some(allowed.as_slice()),
             false,
             primary_bridge,
@@ -1869,6 +1958,9 @@ pub fn encode_bapa_distinct(
         );
         if let Some(atoms) = plan.non_key_atoms_by_sig.get(&sig_idx) {
             for (bit, atom) in atoms.iter().enumerate() {
+                if bit >= 64 {
+                    continue;
+                }
                 let want_true = (mask & (1u64 << bit)) != 0;
                 let a_expr = eval_non_key_atom_on_slot(&tpl, atom, sides, em);
                 let req = if want_true {
@@ -1879,13 +1971,14 @@ pub fn encode_bapa_distinct(
                 em.assert(format!("(=> {active_expr} {req})"));
             }
         }
-        // Force the counted key field present on the witness template so `side_event_ok`
-        // evaluates key-field pins as satisfied for keyed classes; absent-key classes are
-        // checked explicitly below.
         if let Some(kpath) = plan.key_field_by_sig.get(&sig_idx) {
             let kpres = tpl.field_val(kpath).pres;
-            if kpres != "true" {
-                em.assert(format!("(=> {active_expr} {kpres})"));
+            if has_key_field {
+                if kpres != "true" {
+                    em.assert(format!("(=> {active_expr} {kpres})"));
+                }
+            } else {
+                em.assert(format!("(=> {active_expr} (not {kpres}))"));
             }
         }
         // Any retained history event sits in the current request's partition.
@@ -1893,7 +1986,43 @@ pub fn encode_bapa_distinct(
             let same_pk = same_partition_key(&tpl, &current_slot, shared_pks);
             em.assert(format!("(=> {active_expr} {same_pk})"));
         }
-        template_slots.insert((sig_idx, mask), tpl);
+        template_active_vars.insert((sig_idx, mask, has_key_field), active_expr);
+        template_slots_by_key_pres.insert((sig_idx, mask, has_key_field), tpl);
+    }
+    // Populate legacy 2-tuple `template_slots` (preserving cross-module witness reader layout).
+    // When both `has_key_field == true` and `false` slots exist and only the absent-key class is
+    // active, mirror the inactive keyed slot's tracked fields from the absent-key slot (a
+    // conservative extension since the keyed slot is unconstrained while inactive).
+    let mut template_slots: BTreeMap<(usize, u64), SymEventSlot> = BTreeMap::new();
+    for (&(sig_idx, mask, has_key_field), tpl) in &template_slots_by_key_pres {
+        if has_key_field || !template_slots.contains_key(&(sig_idx, mask)) {
+            template_slots.insert((sig_idx, mask), tpl.clone());
+        }
+    }
+    for (&(sig_idx, mask), tpl_true) in &template_slots {
+        if let (Some(tpl_false), Some(act_true), Some(act_false)) = (
+            template_slots_by_key_pres.get(&(sig_idx, mask, false)),
+            template_active_vars.get(&(sig_idx, mask, true)),
+            template_active_vars.get(&(sig_idx, mask, false)),
+        ) {
+            let mut copy_eqs = Vec::new();
+            for (path, fv_t) in &tpl_true.fields {
+                if let Some(fv_f) = tpl_false.fields.get(path) {
+                    copy_eqs.push(format!("(= {} {})", fv_t.pres_var, fv_f.pres_var));
+                    copy_eqs.push(format!("(= {} {})", fv_t.val_var, fv_f.val_var));
+                    if let (Some(ty_t), Some(ty_f)) = (&fv_t.ty_var, &fv_f.ty_var) {
+                        copy_eqs.push(format!("(= {ty_t} {ty_f})"));
+                    }
+                }
+            }
+            if !copy_eqs.is_empty() {
+                let refs: Vec<&str> = copy_eqs.iter().map(String::as_str).collect();
+                em.assert(format!(
+                    "(=> (and (not {act_true}) {act_false}) {})",
+                    smt_and_many(&refs)
+                ));
+            }
+        }
     }
 
     // 7. Bucket totals `M_b`, `StrictTicks` capacity, and physical total history cap.
@@ -1990,18 +2119,37 @@ pub fn encode_bapa_distinct(
                 class_vis.push("false".to_string());
                 continue;
             }
-            let vis = if let Some(tpl) = template_slots.get(&(bc.sig_idx, bc.non_key_pred_bits)) {
+            let vis = if let Some(tpl) = template_slots_by_key_pres.get(&(
+                bc.sig_idx,
+                bc.non_key_pred_bits,
+                bc.has_key_field,
+            )) {
                 let mut ok = side_event_ok(tpl, side_idx, universe, config.mirror, None, em);
-                // If this side pins the counted key field, absent-key class is rejected.
+                // Statically fold `class_vis` to `false` when an absent-key class omits a field
+                // required, pinned, or transitively forced present under `MirrorMode::Strict` on
+                // `side_idx` (covering synthetic universes where the field may not be in `tpl.fields`).
                 if !bc.has_key_field
-                    && config.mirror != crate::config::MirrorMode::Unchecked
                     && let Some(kpath) = plan.key_field_by_sig.get(&bc.sig_idx)
-                    && sig
-                        .side_pins
-                        .get(side_idx)
-                        .is_some_and(|ps| ps.iter().any(|p| p.field_path() == kpath.as_slice()))
                 {
-                    ok = "false".to_string();
+                    let is_req_on_side = |p: &Vec<String>| {
+                        sig.side_required_fields
+                            .get(&side_idx)
+                            .is_some_and(|rs| rs.contains(p))
+                            || (config.mirror != MirrorMode::Unchecked
+                                && sig.side_pins.get(side_idx).is_some_and(|ps| {
+                                    ps.iter().any(|q| q.field_path() == p.as_slice())
+                                }))
+                    };
+                    let forced_present = is_req_on_side(kpath)
+                        || (config.mirror == MirrorMode::Strict
+                            && super::clock_monitor::same_mirror_source_groups(sig, side_idx)
+                                .values()
+                                .any(|g| {
+                                    g.iter().any(|p| p == kpath) && g.iter().any(is_req_on_side)
+                                }));
+                    if forced_present {
+                        ok = "false".to_string();
+                    }
                 }
                 ok
             } else {
@@ -2047,6 +2195,7 @@ pub fn encode_bapa_distinct(
         venn_pools,
         unkeyed_mult_vars,
         template_slots,
+        template_slots_by_key_pres,
         bucket_total_vars,
         total_history_var,
     }
@@ -2984,7 +3133,7 @@ impl<'a> BapaSideCx<'a> {
         for pool in venn_pools {
             let mut hit_guards: Vec<&str> = Vec::new();
             for (&cid, guard) in &class_anon_hit {
-                if (pool.mask & (1u64 << cid)) != 0 {
+                if cid < 64 && (pool.mask & (1u64 << cid)) != 0 {
                     hit_guards.push(guard.as_str());
                 }
             }
@@ -4338,5 +4487,177 @@ mod tests {
         assert!(assignment_consistent_with_prefix(&atoms, 1, true, 0b1));
         assert!(!assignment_consistent_with_prefix(&atoms, 1, true, 0b0));
         assert!(!assignment_consistent_with_prefix(&atoms, 1, false, 0b1));
+    }
+
+    #[test]
+    fn p0_6_bapa1_bapa2_and_entry_guard() {
+        // BAPA-1: `callerPrincipal` shares `EffectiveMirrorSource::Principal` with `pin actor = principal`.
+        let schema = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace B1 {
+                entity Agent;
+                entity Res;
+                action "Go" appliesTo {
+                    principal: [Agent],
+                    resource: [Res],
+                };
+            }
+            "#,
+        )
+        .expect("b1 schema");
+        let svc = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    callerPrincipal: principalType(A),
+                    pin actor: principalType(A) = principal,
+                }
+                "#,
+            )
+            .build()
+            .expect("b1 svc");
+        let part_cfg = AnalysisConfig {
+            engine_mode: crate::config::EngineMode::Partitioned,
+            ..AnalysisConfig::default()
+        };
+        let pol = r#"
+            permit(principal is B1::Agent, action == B1::Action::"Go", resource is B1::Res)
+            when {
+                temporal {
+                    exists (d: Long). (
+                        (count for (u: B1::Agent). where (formerly within 1h B1::Action::"Go"::request{ callerPrincipal: u })) == d
+                        && d >= 2
+                    )
+                }
+            };
+        "#;
+        let b1 = CompiledDogwoodBundle::from_source(pol, &svc, &schema, &part_cfg).expect("b1");
+        let u1 = EventUniverse::build(&[&b1], b1.envs()[0].env());
+        assert!(
+            analyze_bapa_distinct_leaves(b1.executable_leaves(), &u1, part_cfg.clock).is_none(),
+            "3-arg conservative Strict analyzer must reject same-mirror-source partition coupling"
+        );
+        assert!(
+            analyze_bapa_distinct_leaves_with_mirror(
+                b1.executable_leaves(),
+                &u1,
+                part_cfg.clock,
+                MirrorMode::Strict,
+            )
+            .is_none()
+        );
+        assert!(
+            analyze_bapa_distinct_leaves_with_mirror(
+                b1.executable_leaves(),
+                &u1,
+                part_cfg.clock,
+                MirrorMode::Unchecked,
+            )
+            .is_some(),
+            "MirrorMode::Unchecked permits independent anonymous pool for callerPrincipal"
+        );
+
+        // BAPA-2: separate template slots for `has_key_field == true` vs `false`, asserting `(not kpres)` for `false`.
+        let kpath = vec!["k".to_string()];
+        let mut plan = empty_plan(BapaKeySort::String);
+        plan.key_field_by_sig.insert(0, kpath.clone());
+        plan.basic_classes = vec![
+            BapaBasicClass {
+                id: 0,
+                bucket_idx: 0,
+                sig_idx: 0,
+                non_key_pred_bits: 0,
+                has_key_field: true,
+                key_field_optional: true,
+            },
+            BapaBasicClass {
+                id: 1,
+                bucket_idx: 0,
+                sig_idx: 0,
+                non_key_pred_bits: 0,
+                has_key_field: false,
+                key_field_optional: true,
+            },
+        ];
+        let mut sig_fields = BTreeMap::new();
+        sig_fields.insert(kpath.clone(), (TemporalSort::String, false));
+        let univ = EventUniverse {
+            signatures: vec![EventSigInfo {
+                id: 0,
+                namespace: vec!["Demo".into(), "Action".into()],
+                action: "Ping".into(),
+                kind: "request".into(),
+                is_decision: true,
+                fields: sig_fields,
+                side_valid: vec![true],
+                side_pins: vec![Vec::new()],
+                dynamic_any_fields: BTreeSet::new(),
+                side_required_fields: BTreeMap::new(),
+                side_field_sorts: BTreeMap::new(),
+            }],
+            tracked_fields: BTreeMap::from([(kpath.clone(), TemporalSort::String)]),
+            current_decision_sigs: vec![0],
+            side_partition_keys: vec![Vec::new()],
+            side_unlogged_isolation: vec![false],
+            enum_entities: BTreeMap::new(),
+            side_enum_entities: BTreeMap::new(),
+        };
+        let bundle = dummy_bundle();
+        let cfg = AnalysisConfig::default();
+        let mut em = SmtEmitter::new(75);
+        let bridge = CedarBridge::build(
+            &CedarAnchorPlan::default(),
+            &CedarScriptIndex::default(),
+            &mut em,
+        );
+        let meta = encode_bapa_distinct(&[(&bundle, &bridge)], &plan, &univ, None, &cfg, &mut em);
+        let tpl_true = meta
+            .template_slot(0, 0, true)
+            .expect("key-present template slot");
+        let tpl_false = meta
+            .template_slot(0, 0, false)
+            .expect("key-absent template slot");
+        let kp_true = &tpl_true.fields.get(&kpath).expect("k in tpl_true").pres_var;
+        let kp_false = &tpl_false
+            .fields
+            .get(&kpath)
+            .expect("k in tpl_false")
+            .pres_var;
+        assert_ne!(kp_true, kp_false);
+        assert!(
+            em.lines
+                .iter()
+                .any(|l| l.contains(&format!(" {kp_true})")) && l.contains("bapa_tact_s0_m0_k1")),
+            "key-present template must assert `(=> active kpres)`"
+        );
+        assert!(
+            em.lines.iter().any(|l| {
+                l.contains(&format!("(not {kp_false})")) && l.contains("bapa_tact_s0_m0_k0")
+            }),
+            "key-absent template must assert `(=> active (not kpres))`"
+        );
+
+        // Entry guard: > MAX_BAPA_BASIC_CLASSES records unsupported without panicking.
+        let mut oversized = empty_plan(BapaKeySort::String);
+        for id in 0..=MAX_BAPA_BASIC_CLASSES {
+            oversized.basic_classes.push(BapaBasicClass {
+                id,
+                bucket_idx: 0,
+                sig_idx: 0,
+                non_key_pred_bits: id as u64,
+                has_key_field: true,
+                key_field_optional: false,
+            });
+        }
+        let mut em_over = SmtEmitter::new(76);
+        let _ = encode_bapa_distinct(
+            &[(&bundle, &bridge)],
+            &oversized,
+            &univ,
+            None,
+            &cfg,
+            &mut em_over,
+        );
+        assert!(!em_over.unsupported_reasons.is_empty());
     }
 }

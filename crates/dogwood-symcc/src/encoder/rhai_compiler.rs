@@ -47,14 +47,15 @@ pub const RHAI_MAX_MAP_SIZE: usize = 4_096;
 /// `RHAI_MAX_OPERATIONS` without loops or recursion).
 pub const MAX_COMPILED_EXPR_NODES: usize = 4_096;
 
-/// Maximum recursive-descent parser nesting depth, matching `rhai 1.27.0`'s
-/// `default_limits::MAX_FUNCTION_EXPR_DEPTH` (`16` in debug builds, `32` in release builds).
-#[cfg(debug_assertions)]
+/// Unified conservative recursive-descent parser nesting depth (`16` across debug and
+/// release builds).
+///
+/// `rhai 1.27.0` sets `default_limits::MAX_FUNCTION_EXPR_DEPTH` to `16` under
+/// `debug_assertions` and `32` otherwise. Because Cargo supports per-package
+/// `debug-assertions` overrides (decoupling `dogwood-symcc` from `rhai`), fixing a single
+/// build-independent limit of `16` prevents false proofs when depth `17..=32` triggers
+/// `ExprTooDeep` at runtime; deeper scripts fall back to `PointRefined`.
 const MAX_PARSE_DEPTH: usize = 16;
-/// Maximum recursive-descent parser nesting depth, matching `rhai 1.27.0`'s
-/// `default_limits::MAX_FUNCTION_EXPR_DEPTH` (`16` in debug builds, `32` in release builds).
-#[cfg(not(debug_assertions))]
-const MAX_PARSE_DEPTH: usize = 32;
 
 /// Maximum Unicode scalar value representable in SMT-LIB 2.6 / `cvc5 1.4.2` string literals.
 const SMT_MAX_UNICODE_SCALAR: u32 = 0x2_FFFF;
@@ -188,7 +189,6 @@ pub fn compute_script_identity(
     h.write_u64(RHAI_MAX_STRING_SIZE as u64);
     h.write_u64(RHAI_MAX_ARRAY_SIZE as u64);
     h.write_u64(RHAI_MAX_MAP_SIZE as u64);
-    h.write_u64(u64::from(cfg!(debug_assertions)));
     h.write_u64(MAX_PARSE_DEPTH as u64);
     h.write_str(provider_name);
     h.write_str(script);
@@ -3435,15 +3435,28 @@ fn emit_expr_smt(
                     err: "true".to_string(),
                 };
             };
+            // Verified against `rhai 1.27.0` (`func/func_call.rs:580-656`) + `rhai_codegen 3.3.0`
+            // (`function.rs:749`) + `packages/string_more.rs:191,536,567,596`:
+            // all four read-only string methods take `string: &str` (`is_method_call() == false`),
+            // so `ArgBackup` swaps `args[0]` to a clone and generated plugin glue consumes it via
+            // `core::mem::take(args[0])`, leaving `Dynamic::UNIT` when `func_call.rs:655` calls
+            // `check_data_size(&*args[0], pos)`. Thus none of these four methods raises
+            // `ErrorDataTooLarge` on `> 65_536`-byte input strings (only script string literals
+            // and mutating string ops do, and string `+` / `+=` are excluded from this IR).
             match method {
                 RhaiStrMethod::Len => {
                     let raw = format!("(str.len {bs})");
-                    let clamped = format!("(ite (> {raw} {I64_MAX_STR}) {I64_MAX_STR} {raw})");
-                    let val = em.define_fun(
-                        &format!("{tag}_slen"),
-                        "Int",
-                        &smt_ite(&b.err, "0", &clamped),
-                    );
+                    // Every representable 64-bit Rust `String` has byte length `<= isize::MAX == i64::MAX`,
+                    // hence `chars().count() <= i64::MAX`. Bounding `(str.len bs)` directly avoids an
+                    // `(ite (> (str.len bs) i64::MAX) ...)` branch that causes `cvc5 1.4.2` to pick
+                    // unmaterializable 2^63-char `(witness ...)` string models.
+                    if b.err == "false" {
+                        em.assert(format!("(<= {raw} {I64_MAX_STR})"));
+                    } else {
+                        em.assert(format!("(=> (not {}) (<= {raw} {I64_MAX_STR}))", b.err));
+                    }
+                    let val =
+                        em.define_fun(&format!("{tag}_slen"), "Int", &smt_ite(&b.err, "0", &raw));
                     SmtPair {
                         val: RhaiSmtArg::Int(val),
                         err: b.err,
@@ -3885,17 +3898,11 @@ mod tests {
             Ok(RhaiConcreteVal::Int(1))
         );
 
-        // 2. Conservative depth limit catches iterative binary/postfix chains (`level_up()`).
+        // 2. Unified profile-independent depth limit (`16`) catches iterative binary/postfix chains (`level_up()`).
         let chain_16 = format!("fn evaluate(x) {{ x{} }}", " + 0".repeat(16));
-        #[cfg(debug_assertions)]
         assert!(matches!(
             compile_rhai_fn("P", &chain_16, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
             RhaiCompileOutcome::Fallback { .. }
-        ));
-        #[cfg(not(debug_assertions))]
-        assert!(matches!(
-            compile_rhai_fn("P", &chain_16, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
-            RhaiCompileOutcome::Compiled(_)
         ));
         let chain_32 = format!("fn evaluate(x) {{ x{} }}", " + 0".repeat(32));
         assert!(matches!(
@@ -3907,15 +3914,9 @@ mod tests {
             " * 1".repeat(8),
             " + 0".repeat(8)
         );
-        #[cfg(debug_assertions)]
         assert!(matches!(
             compile_rhai_fn("P", &mixed_chain, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
             RhaiCompileOutcome::Fallback { .. }
-        ));
-        #[cfg(not(debug_assertions))]
-        assert!(matches!(
-            compile_rhai_fn("P", &mixed_chain, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
-            RhaiCompileOutcome::Compiled(_)
         ));
         assert!(matches!(
             compile_rhai_fn(
@@ -4006,7 +4007,6 @@ mod tests {
             RhaiCompileOutcome::Fallback { .. }
         ));
 
-        #[cfg(debug_assertions)]
         for rejected in [
             chain_13.as_str(),
             if_4_arith,
@@ -4021,26 +4021,7 @@ mod tests {
                     compile_rhai_fn("P", rejected, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
                     RhaiCompileOutcome::Fallback { .. }
                 ),
-                "expected debug Fallback for `{rejected}`"
-            );
-        }
-
-        #[cfg(not(debug_assertions))]
-        for accepted in [
-            chain_13.as_str(),
-            if_4_arith,
-            if_4_return_expr,
-            if_4_let_expr,
-            if_5_lit,
-            blocks_7.as_str(),
-            blocks_13.as_str(),
-        ] {
-            assert!(
-                matches!(
-                    compile_rhai_fn("P", accepted, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
-                    RhaiCompileOutcome::Compiled(_)
-                ),
-                "expected release Compiled for `{accepted}`"
+                "expected unified Fallback for `{rejected}`"
             );
         }
 
@@ -4095,5 +4076,58 @@ mod tests {
             eval_rhai_ir_concrete(&seq_fn, &[RhaiConcreteVal::Int(7)]),
             Ok(RhaiConcreteVal::Int(207))
         );
+    }
+
+    #[test]
+    fn p0_11_str_method_exact_rhai_1_27_semantics_and_p4_7_depth() {
+        assert_eq!(MAX_PARSE_DEPTH, 16);
+
+        let RhaiCompileOutcome::Compiled(len_fn) = compile_rhai_fn(
+            "P",
+            "fn evaluate(s) { s.len() >= 0 }",
+            "evaluate",
+            &[RhaiTy::String],
+            &RhaiTy::Bool,
+        ) else {
+            panic!("expected s.len() >= 0 to compile");
+        };
+        let mut em_var = SmtEmitter::new(71);
+        let out_var = emit_rhai_fn_smt(
+            &len_fn,
+            &[RhaiSmtArg::String("sv_s".to_string())],
+            &mut em_var,
+            "sl",
+        );
+        // `rhai 1.27.0` consumes the cloned `ArgBackup` slot via `mem::take` before
+        // `func_call.rs:655`'s `check_data_size`, so read-only `&str` methods never raise
+        // `ErrorDataTooLarge` on `> 65_536`-byte input strings.
+        assert_eq!(out_var.err_smt, "false");
+        assert!(!em_var.lines.iter().any(|l| l.contains("_sovf")));
+
+        // Script string literals exceeding 65_536 UTF-8 bytes are still rejected at compile time.
+        let huge_lit_script = format!("fn evaluate(s) {{ \"{}\".len() >= 0 }}", "a".repeat(65_537));
+        assert!(matches!(
+            compile_rhai_fn(
+                "P",
+                &huge_lit_script,
+                "evaluate",
+                &[RhaiTy::String],
+                &RhaiTy::Bool,
+            ),
+            RhaiCompileOutcome::Fallback { .. }
+        ));
+
+        // Concrete evaluator matches `rhai 1.27.0` across ASCII and multibyte > 64 KiB inputs.
+        for payload in [
+            "a".repeat(65_536),
+            "a".repeat(65_537),
+            "中".repeat(21_845),
+            "中".repeat(21_846),
+        ] {
+            assert_eq!(
+                eval_rhai_ir_concrete(&len_fn, &[RhaiConcreteVal::String(payload)]),
+                Ok(RhaiConcreteVal::Bool(true))
+            );
+        }
     }
 }

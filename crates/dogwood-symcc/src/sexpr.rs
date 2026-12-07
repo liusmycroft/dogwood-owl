@@ -1085,15 +1085,70 @@ fn collect_sexpr_literal_entities(
     }
 }
 
+/// Strips trailing `;` inline SMT-LIB2 comments outside `"..."` string literals
+/// (honoring `""` escaped quotes) and `|...|` quoted symbols.
+pub(crate) fn strip_smt_inline_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut in_quoted = false;
+    let mut seg_start = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_quoted {
+            if b == b'|' {
+                in_quoted = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'|' => in_quoted = true,
+            b';' => {
+                out.push_str(&raw[seg_start..i]);
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                seg_start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if seg_start < bytes.len() {
+        out.push_str(&raw[seg_start..]);
+    }
+    out
+}
+
 /// 按索引将 `(cedar_type, eid)` 构造为当前 SMT 块内的实体字面表达式。
+/// 拒绝包含超出 SMT-LIB Unicode 上界（`> 0x2FFFF`）码点的 `eid`。
 pub fn entity_literal_smt(ety: &str, eid: &str, index: &CedarScriptIndex) -> Option<String> {
+    if has_unsupported_smt_unicode(eid) {
+        return None;
+    }
     let sort = index.entity_sort_by_name.get(ety)?;
     let info = index.entity_types_by_sort.get(sort)?;
     if let Some(members) = &info.enum_members {
         let pos = members.iter().position(|m| m == eid)?;
         Some(format!("{sort}_m{pos}"))
     } else {
-        Some(format!("({sort} \"{}\")", encode_smt_string(eid)))
+        let encoded = try_encode_smt_string(eid)?;
+        Some(format!("({sort} \"{encoded}\")"))
     }
 }
 
@@ -1291,5 +1346,35 @@ mod tests {
                 ("y".to_string(), "String".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn p4_6_entity_literal_smt_rejects_codepoints_above_2ffff() {
+        let raw_smt = r#"
+            ; Demo::User
+            (declare-datatype E0 ((E0 (E0_eid String))))
+            ; Demo::Role::[admin, ok😀, hi𰀀]
+            (declare-datatype E1 ((E1_m0) (E1_m1) (E1_m2)))
+        "#;
+        let items = parse_smt_items(raw_smt).expect("parse SMT items");
+        let idx = index_cedar_items(&items);
+
+        assert_eq!(
+            entity_literal_smt("Demo::User", "alice", &idx).as_deref(),
+            Some("(E0 \"alice\")")
+        );
+        // U+1F600 (emoji) is within SMT-LIB's supported range (<= 0x2FFFF).
+        assert_eq!(
+            entity_literal_smt("Demo::User", "😀", &idx).as_deref(),
+            Some(r#"(E0 "\u{1f600}")"#)
+        );
+        // Codepoints above 0x2FFFF must be rejected with None for both open and enum entities.
+        assert_eq!(entity_literal_smt("Demo::User", "a\u{30000}b", &idx), None);
+        assert_eq!(entity_literal_smt("Demo::User", "🏴\u{e0067}", &idx), None);
+        assert_eq!(
+            entity_literal_smt("Demo::Role", "admin", &idx).as_deref(),
+            Some("E1_m0")
+        );
+        assert_eq!(entity_literal_smt("Demo::Role", "hi\u{30000}", &idx), None);
     }
 }

@@ -23,9 +23,10 @@ use cedar_policy::{
 };
 use dogwood_language::{PolicySchema, ServiceSchema};
 use dogwood_owl::sa::{
-    AccessSummaryBudget, AccessSummaryResult, BfsStepTrace, CubeStatus, DimensionTrace, EnvTrace,
-    LatticeNodeTrace, SaTraceReport, SigmaKind, SummaryCube, export_ceiling,
-    export_static_projection_ceiling, summarize_access, summarize_access_with_trace,
+    AccessSummaryBudget, AccessSummaryResult, BfsStepTrace, CeilingExportOptions, CubeStatus,
+    DimensionTrace, EnvTrace, LatticeNodeTrace, SaTraceReport, SigmaKind, SummaryCube,
+    export_ceiling, export_ceiling_with_options, export_static_projection_ceiling,
+    summarize_access, summarize_access_with_trace,
 };
 use dogwood_symcc::{
     AnalysisConfig, CheckOutcome, CompiledDogwoodBundle, DecisionMode, DeploymentSchedule,
@@ -165,7 +166,24 @@ fn export_and_validate_ceiling(
     schema_src: &str,
     results: &[AccessSummaryResult],
 ) -> (String, PolicySet) {
-    let ceiling_src = export_ceiling(results).expect("export_ceiling 必须成功");
+    let has_sp = results.iter().any(|r| !r.single_parent_axioms.is_empty());
+    let ceiling_src = if has_sp {
+        assert!(
+            export_ceiling(results).is_err(),
+            "P0-2: 默认 export_ceiling 必须拒绝未显式授权的 single_parent_axioms"
+        );
+        export_ceiling_with_options(
+            results,
+            None,
+            CeilingExportOptions {
+                project_temporal: false,
+                allow_single_parent_axioms: true,
+            },
+        )
+        .expect("显式授权单亲前提时 export_ceiling_with_options 必须成功")
+    } else {
+        export_ceiling(results).expect("export_ceiling 必须成功")
+    };
     let ceiling_pset = PolicySet::from_str(&ceiling_src)
         .unwrap_or_else(|e| panic!("导出 ceiling 无法解析为 Cedar PolicySet: {e}\n{ceiling_src}"));
     let schema = parse_cedar_schema(schema_src);

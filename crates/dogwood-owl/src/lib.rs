@@ -20,14 +20,14 @@ pub use report::{
     format_comparison_text, outcome_greenlight_verdict,
 };
 pub use sa::{
-    AccessSummaryBudget, AccessSummaryResult, AxisFamily, BfsStepTrace, CompiledPredicateTerm,
-    CubeStatus, DimPriority, DimensionTrace, DualOracle, EnvLatticeBundle, EnvTrace, LatticeNode,
-    LatticeNodeTrace, MinimalityCertificate, MinimalityDeletionGuarantee,
+    AccessSummaryBudget, AccessSummaryResult, AxisFamily, BfsStepTrace, CeilingExportOptions,
+    CompiledPredicateTerm, CubeStatus, DimPriority, DimensionTrace, DualOracle, EnvLatticeBundle,
+    EnvTrace, LatticeNode, LatticeNodeTrace, MinimalityCertificate, MinimalityDeletionGuarantee,
     MinimalityIrredundancyCert, MinimalityMode, ProjectionReport, RefineDecision, SaTraceReport,
     SigmaKind, SummaryCube, TOP_LABEL, TemporalLattice, TemporalLatticeKind,
     ancestor_lift_candidates, build_dim_exclusion_assumptions, compute_deepest_coords,
     compute_dual_mode_cube_exclusivity_term, deepest_node_in_dim, export_ceiling,
-    export_ceiling_with_schema, export_static_projection_ceiling,
+    export_ceiling_with_options, export_ceiling_with_schema, export_static_projection_ceiling,
     export_static_projection_ceiling_with_schema, m1_keep_maximal_antichain,
     m2_serial_prune_redundant, m2_serial_prune_with_bundle, m2_serial_prune_with_mode,
     project_cond_to_may, select_refine_dims_from_core, summarize_access,

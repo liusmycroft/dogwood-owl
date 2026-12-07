@@ -638,3 +638,109 @@ Agent：`99ddfdbb-661e-489b-8522-de62892c598e`。
    - `verifier.rs:7664-7670` 与 `7989-8064` 提前返回 `Unknown` 后的不可达 `if schemas_differ` 分支。
    - `verifier.rs:8154` 重复调用 `dual_request_schemas_differ(ctx)`。
    - `clock_monitor.rs:2800-2824` `(FieldChoice::OtherPresent, untracked)` 联合实体枚举耗尽检查。
+
+## 11. 面向 arXiv/CAV 标准的深度审查、六路并行修复、实测基准刷新与独立签收（2026-12-07 — 2026-12-08）
+
+### 11.1 基线与评审流程记录
+
+- 基线提交：`7299c156011695fb1499dcacad23196cf57db485`（短哈希 `7299c15`，`origin/master` 干净工作树；工具链 `rustc 1.98.0` / `cargo 1.98.0` / `cvc5 1.4.2` Linux `x86_64`）。
+- 评审代理执行记录：
+  - `4e8251c4` 与 `08e528cd`（`Professor`，`codex/gpt-6.2-sol`，`max`）：分别在第 34 步与第 38 步因 OpenAI 服务端网络安全风险拦截（需 Daybreak 权限）中止。
+  - `886c2cb4`（`Professor`，`codex/gpt-6.2-astra`，`xhigh`）：零拦截执行 104 步只读审查后触发 Codex 5 小时额度上限（重置时间 `2026-12-08 02:39+08:00`），产出 3 条已核实核心线索（`tier.rs` 逐叶 `next_let_id` 归零导致跨叶特征坍缩、`sa/ceiling.rs` 接受 `SigmaKind::Zero` 导出红线、`witness.rs` `LiveUpdate { switch_at }` 短迹截断提前切换）。
+  - `19c3b193-38f5-4608-a3f5-38a2e4e8cff0`（`Associate Professor`，`antigravity/gemini-4-carbon-high`）：执行 357 步只读审查（完成于 `2026-12-07 22:44:33+08:00`），承接上述 3 条线索及探针 D/E/F，输出完整 8 节评审报告并附带自审勘误增补（更正 `P0-5`、新增 `P0-11`、`P0-12` 与 `P4-7`），全文归档于 `docs/worklog/arxiv-prof-review-7299c15.md`（416 行）。
+
+### 11.2 六路互不交叠并行工作包（`P-A`..`P-F`）
+
+使用 6 名 `Worker`（`antigravity/gemini-4-neon-xhigh`，`modeId: full-access`）按严格零交叠文件集合并行实施（预冻结跨文件公开接口契约，各 Worker 禁跑 `cargo` 仅做 `rustfmt --edition 2024 --check`）：
+
+- **`P-A`（`21d54a01`）**：`tier.rs`、`classifier.rs`、`encoder/tier01.rs`、`encoder/tier2.rs`
+  - 修复 `P0-1`：移除逐叶 `next_let_id` / `"let#{id}"`，引入长度前缀单射标签 `letexpr(<var>,<expr_key>)`（与 `str(...)`、`var(...)` 严格不交）；`classifier.rs` 在 `collect_agg_body` 与 `decompose_predicate_atoms` 中递归传播并代入 `let_env`。
+  - 修复 `P0-8` / `P0-12`：新增 `ProofScope::{is_domain_narrowed, is_unbounded_global_proof, is_bounded_or_unbounded_proof_without_narrowing}`；`ComparisonReport` 新增 `inconclusive: bool` 与 `all_proved_allowing_bounded()`，仅在全部环境满足无界全局证明（非 `Tier3BoundedK`、完备 `BoundCertificate`、未域收窄、非 `ContractOverApprox`）时置 `passed = true`。
+  - 修复 `P0-4`（分类侧）：`LiveUpdate { switch_at >= 1 }` 禁用双侧 `Tier0ZeroHistory` 直通。
+  - 修复 `P1-2`：`classify_bundle` 自动构建 `build_schema_universe` 并透传给 `BapaDistinct` 与 `PropositionalClockMonitor`；`classify_bundles_pair_for_query` 接入双侧 `BapaDistinct`。
+- **`P-B`（`2ae2829f`）**：`encoder/mod.rs`、`encoder/rhai_compiler.rs`、`encoder/bapa_distinct.rs`、`encoder/clock_monitor.rs`、`encoder/parikh.rs`、`bundle.rs`
+  - 修复更正版 `P0-5`：`provider_impl_identity` 改为长度前缀规范编码，对 `Implementation::Rhai` 仅编码 `rhai_script()` 正文（忽略 `script_file`、`annotations` 与未调用 `methods`）；`bundle_env_provider_tier` 将外部 `implementation: None` 标为 `ProviderModelTier::ContractOverApprox` 且优先级高于 `UninterpretedCongruence`。
+  - 修复 `P0-6`（`BAPA-1`/`BAPA-2`）：新增 `analyze_bapa_distinct_leaves_with_mirror`（3 参 `analyze_bapa_distinct_leaves` 保守委托 `MirrorMode::Strict`），拒绝 `Strict` 下与分区键/约束字段同 `EffectiveMirrorSource` 的自由匿名池编码；`template_slots` 改按 `(sig_idx, non_key_pred_bits, has_key_field)` 建槽并对 `!has_key_field` 断言 `(not kpres)`；入口无 panic 校验 `MAX_BAPA_BASIC_CLASSES`。
+  - 修复 `P0-7`（`CM-1`）与 R4 备注 3：`clock_monitor.rs` 将未追踪 `side_partition_keys` 纳入同源镜像组隐式固定锚点；`OtherPresent` 补齐 `sorts_have_common_value_outside` 未追踪窄封闭枚举交集检查。
+  - 修复 `P0-9`（桥接侧）：`emit_dual_side_cedar_bridge` 与 `emit_shared_entity_store_bridge` 补齐有界 BFS 派生实体 `attrs`/`ancs` 桥接与 Ackermann 同余，超限或开放实体集合记入 `note_unsupported`；同 Schema 下 `lhs`-only 祖先 UUF 放行（`rhs`-only 与跨 Schema 保持阻断）。
+  - 修复 `P0-10`（标签侧）：`bundle.rs` 折叠空 `tags`，残留 `tagKeys[`/`tagVals[` UUF 降级 `Unknown`。
+  - 修复 `PARIKH-1..3`（`parikh.rs` 保持独立库未自动路由）与 `P4-6`（`entity_eid_smt` 收缩为 `pub(crate)` 并拒绝 `> 0x2FFFF`）、`P4-7`（跨 debug/release 统一 `MAX_PARSE_DEPTH = 16`）。
+- **`P-C`（`6b0cf67c`）**：`encoder/tier3.rs`、`witness.rs`、`verifier.rs`、`queries.rs`、`session.rs`、`solver.rs`、`sexpr.rs`
+  - 修复 `P0-4`：`witness.rs` 改为 `(switch_at < events.len()).then_some(switch_at)`；`tier3.rs` 断言 `slots[switch_at - 1].active_var`；`verifier.rs` 禁用 `switch_at >= 1` 单步 SAT 捷径、拦截 `history_k < switch_at`、补齐 `0 <= m < switch_at` 切换前 `Disjoint` 检查及单侧环境双流回放。
+  - 修复更正版 `P0-5`：`provider_fields_same_eval` 忽略 `script_file`/`annotations`/未调用方法；外部无实现 Provider 统一映射 `ContractOverApprox` 与 `SymbolicSat`。
+  - 修复 `P0-9`（`W1`/`W2`）：`decode_cedar_state` 以三色 DFS 破除祖先环；`eval_unary_bool` 支持 `<Sort>_eid` 选择器、多元 `=` 与 `distinct`。
+  - 修复 `P0-10` 与 `P4-4`：`solver.rs::capture_cedar_block` 捕获 `EncodeStringFailed` 降级 `Unknown`；`ReplayVerifier` 入口校验 `config.clock`；`HostStrict` 报错清空 `determining_rules`。
+  - 修复 `P1-2` 与 `P4-1/2/5/6`：接入双侧 `BapaDistinct`、`Decimal` `PointRefined` CEGAR、删除 R4 不可达 `if schemas_differ` 死分支与重复计算、`session.rs`/`solver.rs` 剥离行内 `;` 注释并查询 `(get-info :reason-unknown)`、`entity_literal_smt` 拒绝 `> 0x2FFFF`。
+  - 集成新增：`verifier.rs::try_prove_dual_tier2_single_slot_agg_equiv`（双侧单槽可加聚合等价归纳快路径）。
+- **`P-D`（`3db104eb`）**：`sa/mod.rs`、`sa/ceiling.rs`、`sa/static_lattice.rs`、`sa/single_parent.rs`、`sa/enhancements.rs`、`sa/engine.rs`、`sa/types.rs`
+  - 修复 `P0-2`：新增 `CeilingExportOptions` 与 `export_ceiling_with_options`，默认 4 个导出函数拒绝 `SigmaKind::Zero`、非全局 `proof_scope` 与未显式授权的 `single_parent_axioms`；`project_cond_to_may` 针对有界/收窄 `proof_scope` 降级证书。
+  - 修复 `P0-3`：极性敏感 `guard_bool` + `is_syntactic_desugared_order_relop`（区分 `>=`/`>` 与显式 `!`）。
+  - 修复 `P1-2` 与 `P2-5..7`：`validate_single_parent_types`、全包单次 strict 校验、复用 `env_bundle.symenv()`、跨 `Zero`/`Cond` 共享 `EnvCustomQuerySession`、反链固定维位掩码预过滤与 M2 互斥并入持久会话；保留全部 `Box::pin(...)` 并新增 `Box::pin(summarize_stateful_env_all_tiers(...))`。
+- **`P-E`（`e23ba88c`）**：`perimeter.rs`、`cli.rs`、`report.rs`、`lib.rs`
+  - 修复 `P0-8` / `P0-12` / `P0-2` / `P0-4`：四维边界统一经 `is_global_proof` 产出未决告警并置 `clean = false`；CLI 新增 `--allow-bounded-bmc`（默认 `false`，且开启后仍拒绝域收窄与 `ContractOverApprox`）与 `--allow-single-parent-assumptions`；拦截 `--summary-mode zero` 配 `--export-ceiling`/`--export-static-ceiling`；`check-disjoint` 拒绝 `--update-mode live`；`check-equivalent` 增加 `--new`/`--old` 别名；`report.rs` 消除 `PASS` 与 `[INCONCLUSIVE]` 同行冲突。
+  - 修复 `P1-2` 与 `P2-1..4`：缺陷 #4 剥离全部时序 `permit` 且在 `full_shadow` 下仍扣除 `static_exemptions`；以线性 `O(|M_r|)` 自由 `Term::Var(Bool)` 替换取代 `O(2^k)` 树复制与 6/8 叶硬截断；缺陷 #1/#2/#4/#5 复用持久化会话与预编译 `Term`；外提网络边界 `Allow` 查询并排除 `context.output.*`；`action_spec_matches` 兼容 `::request`/`::response` 并校验存在性；剥离 `trusted_org_attr` 前导 `"principal."`。
+- **`P-F`（`985c371a`）**：`docs/specs/math-model.md`、`crates/dogwood-owl/tests/phase5_benchmarks.rs`、`crates/dogwood-owl/tests/phase5_differential_fuzz.rs`
+  - 同步 `math-model.md`（657 行）：对齐 Theorems 1–8、`QueryDomain`、六值 `GreenlightVerdict`、`LiveUpdate`、`PlatformContractConfig`、`ParikhTerminal` 未自动路由边界、`project_cond_to_may` 与 `ceiling.rs` 契约。
+  - 扩充 `phase5_benchmarks.rs`：保留 `01`..`10`，新增 `11`..`18` 八组基准与 `A1`..`A9` 九维消融。
+  - 扩充 `phase5_differential_fuzz.rs`：扩展为 `F1`–`F8` 八族 6,400 迹与四重健全性神谕（含跨引擎 `cedar_policy::Authorizer` 红线核验与跨层 BMC 一致性）。
+
+### 11.3 关键实证发现与工程经验
+
+1. **`P0-11`（`rhai 1.27.0` 只读 `StrMethod` 64 KiB 上限）经实时差分实证推翻**：`19c3b193` 勘误依据 `func_call.rs:654-656` 推测 `s.len()` 等只读方法会在大于 65536 UTF-8 字节输入上抛 `ErrorDataTooLarge`。F7 差分测试与源码交叉核验表明，`string_more.rs:191,536,567,596` 四个函数（`len`/`contains`/`starts_with`/`ends_with`）首参均为不可变 `string: &str`（`is_method_call() == false`），`func_call.rs:580-585` 先由 `ArgBackup` 将 `args[0]` 切换为克隆副本，随后 `rhai_codegen-3.3.0/src/function.rs:749` 执行 `core::mem::take(args[0]).into_immutable_string()` 将 `*args[0]` 清空为 `Dynamic::UNIT`，故 `func_call.rs:655` 实际度量的是零字节 `Dynamic::UNIT`。原生 `Authorizer` 对 `"a".repeat(65_537)`、`"中".repeat(21_846)`（65,538B）与 `"😀".repeat(16_385)`（65,540B）全部返回 `Allow` 且零报错；随即撤回 `rhai_compiler.rs` 中的 `ovf_err` 公理以免引入反向 `ReplayMismatch`，并保留脚本字面量 `RHAI_MAX_STRING_SIZE = 65_536` 与 F7 实测回归锁死该语义前提（同步更新 `math-model.md` 定理 6）。
+2. **`cvc5 1.4.2` 8-Exabyte 字符串 `witness` 模型陷阱**：`RhaiStrMethod::Len` 原先编码 `(ite (> (str.len bs) i64::MAX) i64::MAX (str.len bs))`，导致 `cvc5 1.4.2` 在 `s.contains("ALERT") && s.len() >= 5` 上选入大于 `2^63 - 1` 分支并输出超 `--strings-model-max-len=65536` 的 `(str.++ (witness ...) "ALERT")` 项，引发 `context.input.prompt` 解码缺失。因 64 位 Rust 分配器保证所有 `String` 满足 `chars().count() <= len() <= isize::MAX == i64::MAX`，改为直接断言 `(<= (str.len bs) i64::MAX)` 后 `cvc5` 毫秒级产出 `"ALERT"`。
+3. **`cedar-policy-core 4.14.0` 比较算符去糖对 `ceiling.rs` 极性的影响**：Cedar 解析器将 `a >= b`、`a > b`、`a != b` 分别去糖为 `!(a < b)`、`!(a <= b)`、`!(a == b)` 并保留原始 `source_loc`。仅按 AST `UnaryOp::Not` 翻转极性会同时破坏正向 `context.opt >= 20` 与负向 `!(principal.level > 5)`；通过 `is_syntactic_desugared_order_relop` 检查 `source_loc().snippet()` 首字符是否为 `!`，兼顾全部比较极性与 `Entities::empty()` 过近似安全。
+4. **异步大栈帧触发 Cedar `recursion limit reached`**：`summarize_stateful_env_all_tiers` 在 2 MiB debug 线程栈上触及 `stacker::remaining_stack()` 下限导致 `part_a_10d` 失败，经 `Box::pin(...)` 装箱后恢复通过。
+5. **单槽可加聚合等价归纳加速（大于 `60s` 超时 -> 亚秒级）**：`Global`（带 `pin`）与 `Partitioned` 等价校验 `c4g == c4p` 因 `ExistsCountFinite` 上界 `full_slots_j = 16` 在 `cvc5` 中触发大于 `60s` 超时；新增 `try_prove_dual_tier2_single_slot_agg_equiv` 复用 `Tier2SideCx::single_event_agg_contrib` 在单符号槽上证得每事件贡献恒等，再以 0 槽 Cedar 帧完成无界归纳证明。
+6. **外部 `implementation: None` Provider 的 `Ok` 回放诚实性**：本地 `ReplayVerifier` 以 `resolver = None` 执行时，缺失实现触发的 fail-closed `Deny`/报错会意外满足 `check_always_allows`、`check_never_errors` 或双侧 `Deny` 期望而被误标 `VerifiedReplay`（由 `Engineer` Pass 1 独立发现）；须在全部 `Ok` 回放分支统一降级为 `SymbolicSat (ContractOverApprox)`。
+7. **多代理并行与跨模型复核实践**：`codex/gpt-6.2-sol` 在本仓触发服务端网络安全门禁，`codex/gpt-6.2-astra` 零误拦截（受 5h 额度限制），`antigravity/claude-opus-5-5`（`Engineer`）可承担跨模型家族独立只读审查签收；六路并发 `Worker` 预冻结公开接口契约且不在子代理内跑 `cargo`，30 文件首次合入仅出现 2 处编译错误且 `rustfmt` 零差异。
+
+### 11.4 独立只读审查签收（`Engineer` `b28f73cb`，`antigravity/claude-opus-5-5`）
+
+- 归档文件：`docs/worklog/engineer-arxiv-signoff.md`（98 行，含 Pass 1 与 Pass 2 原文）。
+- Pass 1（`2026-12-08T00:47:42+08:00`）：`NEEDS FIXES` — 16/17 项清单通过（含独立核实 `P0-11` 推翻与 `try_prove_dual_tier2_single_slot_agg_equiv` 健全性），检出 1 项 Major（`P0-5` `ContractOverApprox` 在 `Ok` 回放分支误标 `VerifiedReplay`）与 10 项非阻塞 Minor。
+- 修复与二轮复核：在 `verifier.rs` 7 处与 `queries.rs` 3 处 `Ok` 回放分支统一补入 `ContractOverApprox -> external_provider_symbolic_sat` 门禁，同步修复 Minor #5（`tier.rs` `ProofScope::merged` 将 `ContractOverApprox` 排序高于 `UninterpretedCongruence`）与 Minor #8（Frame 2 不变式注释），并扩展 `p0_5_external_provider_yields_contract_over_approx_and_symbolic_sat` 覆盖 `check_always_allows_impl`、`check_never_errors_impl`（含溢出变体）与 `compare_bundles(..., Implies)`。
+- Pass 2（`2026-12-08T00:55:28+08:00`）：**`PASS`**（0 Critical、0 Major、27 个已改动生产源文件非测试区 0 新增 `unwrap`/`expect`/`panic!`/`todo!`/`unimplemented!`）。
+
+### 11.5 验证结果与实测基准工件
+
+- `rustfmt --edition 2024 --check`（全部已改动 `.rs` 文件）：通过（0 diff）。
+- `CVC5=/home/lius/.local/bin/cvc5 cargo clippy --workspace --all-targets --locked -- -D warnings`：通过（0 warnings，`2.29s`）。
+- 最终单遍 `CVC5=/home/lius/.local/bin/cvc5 cargo test --workspace --locked --no-fail-fast`：**`353 passed, 0 failed, 2 ignored`**（总计 `1m19.93s`，较 `7299c15` 净增 `+46` 项测试）：
+
+| 测试目标 | 结果（pass / fail / ignored） | 耗时 |
+| :--- | :--- | ---: |
+| `dogwood-owl` lib | `77 / 0 / 0` | `8.99s` |
+| `dogwood-owl` bin (`main.rs`) | `0 / 0 / 0` | `0.00s` |
+| `phase4_e2e_and_properties` | `13 / 0 / 0` | `0.60s` |
+| `phase5_benchmarks` | `1 / 0 / 1` | `0.26s` |
+| `phase5_differential_fuzz` | `8 / 0 / 1` | `18.57s` |
+| `sa_stratified_abstraction` | `13 / 0 / 0` | `0.74s` |
+| `temporal_analyzer_acceptance` | `10 / 0 / 0` | `2.87s` |
+| `dogwood-symcc` lib | `216 / 0 / 0` | `34.48s` |
+| `integration_and_diff` | `15 / 0 / 0` | `7.59s` |
+| Doc-tests（`dogwood_owl` / `dogwood_symcc`） | `0 / 0 / 0` | `0.00s` |
+
+- Release 18 基准 + 5 条缩放曲线 + `A1`–`A9` 消融（`cargo test --release --locked -p dogwood-owl --test phase5_benchmarks -- --ignored --nocapture`，`592.76s`，`1 passed`），刷新写入 `docs/benchmarks/phase5-benchmarks.json` 与 `docs/benchmarks/phase5-benchmarks.md`：
+  - `A3` 惰性槽位加宽 vs 一步满额：`09a` `384.403 ms -> 34.864 ms`（`11.0x`），`14_2cat` `843.278 ms -> 29.841 ms`（`28.3x`），`14_6cat` `3403.340 ms -> 42.521 ms`（`80.0x`）。
+  - `A4` `ConvexBox` vs `IntegerCone` 完备槽数：`09a` `536 -> 16`（`33.5x`），`14_2cat` `250 -> 32`（`7.813x`），`14_6cat` `468 -> 88`（`5.318x`）。
+  - `A6` Frobenius 环加速窗口尺度不变性（`W` 位于 `10s` 至 `86400s`）：`accel_on` 保持 `0.021–0.040 ms`，`accel_off` 由 `0.067 ms` 线性增至 `103.780 ms`（`86400s` 下 `4942x`；端到端 MFA UNSAT `8.839–12.506 ms`）。
+  - `A9` `BapaDistinct` 去数阈值不变性（`N` 取 `2, 5, 10, 25, 50, 100`）：`bapa_sat` 稳定于 `372.802–374.909 ms`，`bapa_unsat` 稳定于 `8.211–12.023 ms`。
+  - `A2` 10d 三层共享会话 + 核引导 + 零查询投影：`271.740 ms -> 207.811 ms -> 129.574 ms`（`2.10x`）。
+- Release 6,400 迹差分模糊测试（`cargo test --release --locked -p dogwood-owl --test phase5_differential_fuzz -- --ignored --nocapture`，`17.59s`，`1 passed`，种子 `0x5a5e2026d0600f05`），刷新写入 `docs/benchmarks/phase5-fuzz-summary.json`：
+  - 总计：`6,400` 迹（`F1`–`F8` 各 `800` 迹）、`52,622` 已提交事件、`236` 次求解调用、`48/48` `VerifiedReplay` 见证、`3,792` 次跨引擎 `cedar_policy::Authorizer` 红线核验（`0` 失配）、`10` 次跨层 BMC 核验（`0` 失配）、`0` 健全性失配、`0` 不可复现见证。
+  - 各片段实测覆盖：`FlatMultiplicity`（`16`）、`SmallTraceMem0`（`1`）、`Tier3BoundedK`（`2`）、`DecimalProviderEUF`（`1`）、`DecimalProviderUnknown`（`1`）、`PropositionalClockMonitor`（`4`）、`BapaDistinct`（`5`）、`PureCompiledSmt`（`5`）、`ClosedEnumExhaustive`（`1`）、`LiveUpdate`（`4`）。
+
+### 11.6 改动统计、延后范围与剩余非阻塞 Minor
+
+- 相对 `7299c15` 改动统计（不含本工作日志）：`34` 个已跟踪文件修改（`23108 insertions(+), 5815 deletions(-)`），新增 2 份归档审计文档（`docs/worklog/arxiv-prof-review-7299c15.md`、`docs/worklog/engineer-arxiv-signoff.md`）。
+- 边界守恒：`Cargo.toml`、`Cargo.lock`、`crates/*/Cargo.toml`、`../cedar-owl`、`../dogwood` 均未改动。
+- 明确延后范围：`encoder/parikh.rs` 保持独立验证库未接入自动 AST 路由；`DecodedCedarState` 不解码 Cedar v4 实体 `tags`（受限于 `dogwood-language` v1.2.0 `EntityRecord` 无 `tags` 字段）。
+- 剩余非阻塞 Minor（来自 `Engineer` Pass 1，Pass 2 维持非阻塞）：
+  1. 嵌套 `let` 规范键长度无上限（`tier.rs:1411`、`classifier.rs:893`），约 35 层深嵌套存在指数膨胀风险。
+  2. `W1` 种子集包含足迹外 `context` 实体（`witness.rs:1230-1237, 1373-1407`）。
+  3. `validate` 静态缺陷遇到有界/域收窄 `Proved` 仅记录警告仍返回 `EXIT_OK`（`perimeter.rs:801-808`、`cli.rs:705-706`）。
+  4. `CedarRaw` 模式下红线导出未拒绝无守卫立方体（`ceiling.rs:889-893, 972-975`）。
+  5. `clock_monitor.rs:2755` 单元素分区键 `count_distinct` 缺少独立回归单测。
+  6. `sa/types.rs:504` 未折叠 tag UUF（过近似）。
+  7. `queries.rs:7187-7234` 配额竞态回放未调用 `ReplayVerifier` 时钟检查（由 `queries.rs:6192-6199` 闭桶约束保证不可达）。
+  8. 杂项：`solver.rs:765` 单次路径备注、基准 provenance 记录基线 `7299c15`（采样自提交前工作树）、基准 16 行未显式列出 `inconclusive=true`、`export_ceiling` 与 `project_cond_to_may` 接受 `proof_scope: None`（仅预算截断 `TOP` 立方体路径产生）。

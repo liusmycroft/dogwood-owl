@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cedar_policy_symcc::term::Term;
 use cedar_policy_symcc::term_factory;
 use dogwood_symcc::session::UnsatCoreStatus;
-use dogwood_symcc::{DecisionKind, WitnessStatus};
+use dogwood_symcc::{DecisionKind, ProofScope, WitnessStatus};
 use serde::{Deserialize, Serialize};
 
 use super::engine::{cube_refines, m1_keep_maximal_antichain};
@@ -21,6 +21,8 @@ use super::types::{
 
 const INVALID_SIGMA_KIND_PROJECTION_NOTE: &str =
     "仅支持从 Sigma_cond 精确投影到 Sigma_may，非 Sigma_cond 输入已保守降级为 May 覆盖立方体";
+const BOUNDED_PROOF_SCOPE_PROJECTION_NOTE: &str =
+    "输入 Sigma_cond 的 proof_scope 非无界全域证明，投影结果已保守降级为 May 覆盖立方体";
 const UNMAPPED_PROJECTION_NOTE: &str =
     "静态投影时部分坐标未在目标静态格中精确匹配，已保守放宽为过近似覆盖立方体";
 const UNVERIFIED_WITNESS_PROJECTION_NOTE: &str =
@@ -246,6 +248,10 @@ pub fn project_cond_to_may(
     static_dims: &[TemporalLattice],
 ) -> ProjectionReport {
     let is_cond_sigma = cond.sigma_kind == SigmaKind::Cond;
+    let has_unbounded_scope = cond
+        .proof_scope
+        .as_ref()
+        .is_none_or(ProofScope::is_unbounded_global_proof);
     let has_temporal_in_static = static_dims
         .iter()
         .any(|dim| dim.family == AxisFamily::Temporal);
@@ -267,8 +273,8 @@ pub fn project_cond_to_may(
         }
     }
 
-    let mut all_cond_verified = is_cond_sigma;
-    let mut all_cond_minimal = is_cond_sigma;
+    let mut all_cond_verified = is_cond_sigma && has_unbounded_scope;
+    let mut all_cond_minimal = is_cond_sigma && has_unbounded_scope;
     let mut all_mapped_cleanly =
         is_cond_sigma && all_static_dims_valid && missing_static_dim_indices.is_empty();
     let mut projected_entries: Vec<(Vec<usize>, SummaryCube)> =
@@ -328,6 +334,10 @@ pub fn project_cond_to_may(
                 note.get_or_insert_with(|| INVALID_SIGMA_KIND_PROJECTION_NOTE.to_string());
                 CubeStatus::May
             }
+            CubeStatus::VerifiedIrreducible if !has_unbounded_scope => {
+                note.get_or_insert_with(|| BOUNDED_PROOF_SCOPE_PROJECTION_NOTE.to_string());
+                CubeStatus::May
+            }
             CubeStatus::VerifiedIrreducible if !resolved.mapped_cleanly => {
                 note.get_or_insert_with(|| UNMAPPED_PROJECTION_NOTE.to_string());
                 CubeStatus::May
@@ -367,6 +377,7 @@ pub fn project_cond_to_may(
     }
 
     let exact_zero_query = is_cond_sigma
+        && has_unbounded_scope
         && !cond.truncated
         && all_cond_verified
         && all_mapped_cleanly
@@ -391,7 +402,11 @@ pub fn project_cond_to_may(
 
     let result = AccessSummaryResult {
         env: cond.env.clone(),
-        sigma_kind: SigmaKind::May,
+        sigma_kind: if is_cond_sigma {
+            SigmaKind::May
+        } else {
+            cond.sigma_kind
+        },
         dimensions: static_dims.iter().map(|d| d.key.clone()).collect(),
         cubes,
         queries_used: 0,
@@ -1624,5 +1639,116 @@ mod tests {
         assert!(!missing_proj.result.global_minimality_certified);
         assert!(!missing_proj.result.cubes[0].semantically_minimal);
         assert_eq!(missing_proj.result.minimality_cert, None);
+    }
+
+    #[test]
+    fn p0_2_project_cond_to_may_rejects_bounded_narrowed_contract_and_preserves_zero_kind() {
+        use dogwood_symcc::{
+            AnalysisConfig, BoundCertificate, ProviderModelTier, QueryDomain, TierLevel,
+        };
+
+        let static_dims = [make_chain_dim("principal", AxisFamily::Principal)];
+        let env = sample_env();
+        let mut static_predicates = BTreeMap::new();
+        static_predicates.insert("action".to_string(), env.action.clone());
+        static_predicates.insert("principal".to_string(), "outer".to_string());
+        let mut static_cedar_exprs = BTreeMap::new();
+        static_cedar_exprs.insert(
+            "principal".to_string(),
+            "principal == \"outer\"".to_string(),
+        );
+        let mut temporal_predicates = BTreeMap::new();
+        temporal_predicates.insert("t0".to_string(), "within 1h".to_string());
+        let cube = SummaryCube {
+            static_predicates,
+            static_cedar_exprs,
+            temporal_predicates,
+            status: CubeStatus::VerifiedIrreducible,
+            semantically_minimal: true,
+            witnesses: vec![verified_allow_witness()],
+            note: None,
+        };
+        let base = AccessSummaryResult {
+            env,
+            sigma_kind: SigmaKind::Cond,
+            dimensions: vec!["principal".to_string(), "t0".to_string()],
+            cubes: vec![cube],
+            queries_used: 3,
+            truncated: false,
+            global_minimality_certified: true,
+            proof_scope: None,
+            single_parent_axioms: Vec::new(),
+            minimality_cert: Some(MinimalityCertificate::from_outcome(
+                MinimalityMode::Domain,
+                true,
+                true,
+            )),
+        };
+
+        let cfg = AnalysisConfig::default();
+        let narrowed_cfg = AnalysisConfig {
+            domain: QueryDomain::RequestDomain,
+            ..AnalysisConfig::default()
+        };
+        let bad_scopes = [
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier3BoundedK(8)),
+            ProofScope::from_config(
+                &cfg,
+                ProviderModelTier::None,
+                TierLevel::Tier2ExactDecidable,
+            )
+            .with_bound_certificate(Some(BoundCertificate::BoundedFallback { max_history_k: 4 })),
+            ProofScope::from_config(
+                &narrowed_cfg,
+                ProviderModelTier::None,
+                TierLevel::Tier2ExactDecidable,
+            ),
+            ProofScope::from_config(
+                &cfg,
+                ProviderModelTier::ContractOverApprox,
+                TierLevel::Tier2ExactDecidable,
+            ),
+        ];
+
+        for scope in bad_scopes {
+            let mut input = base.clone();
+            input.proof_scope = Some(scope.clone());
+            let proj = project_cond_to_may(&input, &static_dims);
+            assert!(!proj.exact_zero_query);
+            assert!(!proj.result.global_minimality_certified);
+            assert_eq!(proj.result.minimality_cert, None);
+            assert_eq!(proj.uncertified_indices, vec![0]);
+            assert_eq!(proj.result.cubes[0].status, CubeStatus::May);
+            assert!(!proj.result.cubes[0].semantically_minimal);
+            assert_eq!(proj.result.proof_scope, Some(scope.clone()));
+
+            // Empty-cube summary with non-global proof scope must also fail exact_zero_query.
+            let mut empty_input = input;
+            empty_input.cubes.clear();
+            let empty_proj = project_cond_to_may(&empty_input, &static_dims);
+            assert!(!empty_proj.exact_zero_query);
+            assert!(!empty_proj.result.global_minimality_certified);
+            assert_eq!(empty_proj.result.minimality_cert, None);
+        }
+
+        // Unbounded global proof scope succeeds with exact_zero_query.
+        let mut good = base.clone();
+        good.proof_scope = Some(ProofScope::from_config(
+            &cfg,
+            ProviderModelTier::None,
+            TierLevel::Tier2ExactDecidable,
+        ));
+        let good_proj = project_cond_to_may(&good, &static_dims);
+        assert!(good_proj.exact_zero_query);
+        assert!(good_proj.result.global_minimality_certified);
+        assert_eq!(good_proj.result.sigma_kind, SigmaKind::May);
+
+        // Non-Cond SigmaKind::Zero must not be relabeled to SigmaKind::May.
+        let mut zero = base;
+        zero.sigma_kind = SigmaKind::Zero;
+        let zero_proj = project_cond_to_may(&zero, &static_dims);
+        assert!(!zero_proj.exact_zero_query);
+        assert_eq!(zero_proj.result.sigma_kind, SigmaKind::Zero);
+        assert_eq!(zero_proj.result.cubes[0].status, CubeStatus::May);
     }
 }
