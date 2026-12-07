@@ -787,6 +787,7 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
                     CeilingExportOptions {
                         project_temporal: false,
                         allow_single_parent_axioms: args.allow_single_parent_assumptions,
+                        require_partial_store_soundness: false,
                     },
                 )?;
                 fs::write(path, ceiling_text).map_err(|source| Error::Io {
@@ -810,6 +811,7 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
                     CeilingExportOptions {
                         project_temporal: true,
                         allow_single_parent_axioms: args.allow_single_parent_assumptions,
+                        require_partial_store_soundness: false,
                     },
                 )?;
                 fs::write(path, ceiling_text).map_err(|source| Error::Io {
@@ -1398,6 +1400,7 @@ mod tests {
             global_minimality_certified: false,
             proof_scope: None,
             single_parent_axioms: Vec::new(),
+            required_entity_attr_has_tests: Vec::new(),
             minimality_cert: None,
         };
         let dim_msg = format_truncation_warning(&dim_sum, &budget);
@@ -1475,6 +1478,7 @@ mod tests {
             global_minimality_certified: false,
             proof_scope: None,
             single_parent_axioms: Vec::new(),
+            required_entity_attr_has_tests: Vec::new(),
             minimality_cert: None,
         };
         let both_msg = format_truncation_warning(&both_sum, &tight_budget);

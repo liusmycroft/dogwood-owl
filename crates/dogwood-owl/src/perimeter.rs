@@ -207,6 +207,12 @@ pub async fn check_data_perimeter(
                 scope.domain
             ));
         }
+        if scope.is_phys_history_restricted() {
+            warnings.push(format!(
+                "物理历史上限告警：数据周界维度 `{dim}` 处于受限 max_phys_history={:?}（低于 DEFAULT_MAX_PHYS_HISTORY），无法签发无界全域通过结论",
+                scope.max_phys_history
+            ));
+        }
         if scope.provider_tier == ProviderModelTier::ContractOverApprox {
             warnings.push(format!(
                 "Provider 过近似告警：数据周界维度 `{dim}` 依赖 ContractOverApprox 抽象，无法签发无条件通过结论"
@@ -957,7 +963,7 @@ async fn check_unconditional_permit_bypass_into(
             if m_g == Term::from(false) {
                 continue;
             }
-            // 以 O(|M_r|) 线性极性消元 + 自由布尔 Term::Var 替换时序叶（废除 2^k 复制与 6 叶硬截断）。
+            // 以线性 O(|M_r|) 记忆化 DAG 节点访问（辅以 BTreeSet/BTreeMap 的 O(k log k) 有序查找与叶名字符串比较）完成极性消元与自由布尔 Term::Var 替换（废除 O(2^k) 复制与 6 叶硬截断）。
             let proj =
                 project_leaves_linear(&m_g, ctx_term, rg_leaves, &format!("__dw_byp_r{rg_idx}_"));
             if proj.term == Term::from(false) {
@@ -2171,6 +2177,12 @@ fn format_non_global_scope_reason(scope: &ProofScope) -> String {
     if let Some(requested) = scope.requested_domain {
         parts.push(format!("查询域由 {requested} 收窄至 {}", scope.domain));
     }
+    if scope.is_phys_history_restricted() {
+        parts.push(format!(
+            "max_phys_history={:?} 受限（低于 DEFAULT_MAX_PHYS_HISTORY）",
+            scope.max_phys_history
+        ));
+    }
     if scope.provider_tier == ProviderModelTier::ContractOverApprox {
         parts.push("Provider 处于 ContractOverApprox 过近似层".to_string());
     }
@@ -2778,9 +2790,10 @@ struct LinearLeafProjection {
     free_vars: Vec<(TermVar, Term)>,
 }
 
-/// 线性 O(|M_r|) 存在投影：单调正/负时序叶分别精确折叠为 `true` / `false`，
-/// 双极性时序叶替换为独立新鲜自由布尔变量 `Term::Var(TermVar { id, ty: TermType::Bool })`，
-/// 彻底消除 `O(2^k)` 项树复制与 6/8 叶硬截断（P1-2 / P2-3）。
+/// 记忆化存在投影：按线性 `O(|M_r|)` 次 DAG 节点访问遍历项图，辅以 `BTreeSet`/`BTreeMap`
+/// 的 `O(k log k)` 有序映射查找开销与叶名字符串比较（其中 `k = leaves.len()`）。
+/// 单调正/负时序叶分别精确折叠为 `true` / `false`，双极性时序叶替换为独立新鲜自由布尔变量
+/// `Term::Var(TermVar { id, ty: TermType::Bool })`，消除 `O(2^k)` 项树复制与 6/8 叶硬截断（P1-2 / P2-3）。
 fn project_leaves_linear(
     m_r: &Term,
     ctx_term: &Term,

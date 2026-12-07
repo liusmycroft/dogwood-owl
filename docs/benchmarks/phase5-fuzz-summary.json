@@ -1,11 +1,11 @@
 {
   "seed": 6511677462301118213,
-  "git_commit": "7299c156011695fb1499dcacad23196cf57db485",
+  "git_commit": "b68128c1c8ab71a34ce7fa0bb138222bb8cd423a",
   "solver_version": "cvc5 1.4.2 [git 282d5e0 on branch HEAD]",
   "rustc_version": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
   "os": "linux",
   "arch": "x86_64",
-  "timestamp_utc": "2026-12-07T16:29:58Z",
+  "timestamp_utc": "2026-12-07T17:57:16Z",
   "total_traces": 6400,
   "total_submitted_events": 52622,
   "total_solver_invocations": 236,
@@ -33,7 +33,7 @@
     "SmallTraceMem0": 1,
     "Tier3BoundedK": 2
   },
-  "elapsed_ms": 17580,
+  "elapsed_ms": 17718,
   "families": [
     {
       "id": "F1",
@@ -53,7 +53,7 @@
       "fragment_hits": {
         "FlatMultiplicity": 9
       },
-      "elapsed_ms": 3090
+      "elapsed_ms": 2869
     },
     {
       "id": "F2",
@@ -73,7 +73,7 @@
       "fragment_hits": {
         "FlatMultiplicity": 6
       },
-      "elapsed_ms": 3284
+      "elapsed_ms": 3400
     },
     {
       "id": "F3",
@@ -94,7 +94,7 @@
         "SmallTraceMem0": 1,
         "Tier3BoundedK": 1
       },
-      "elapsed_ms": 17579
+      "elapsed_ms": 17717
     },
     {
       "id": "F4",
@@ -115,7 +115,7 @@
         "DecimalProviderEUF": 1,
         "DecimalProviderUnknown": 1
       },
-      "elapsed_ms": 9464
+      "elapsed_ms": 9416
     },
     {
       "id": "F5",
@@ -136,7 +136,7 @@
         "PropositionalClockMonitor": 4,
         "Tier3BoundedK": 1
       },
-      "elapsed_ms": 742
+      "elapsed_ms": 668
     },
     {
       "id": "F6",
@@ -156,7 +156,7 @@
       "fragment_hits": {
         "BapaDistinct": 5
       },
-      "elapsed_ms": 2588
+      "elapsed_ms": 2484
     },
     {
       "id": "F7",
@@ -176,7 +176,7 @@
       "fragment_hits": {
         "PureCompiledSmt": 5
       },
-      "elapsed_ms": 2777
+      "elapsed_ms": 2629
     },
     {
       "id": "F8",
@@ -198,7 +198,7 @@
         "FlatMultiplicity": 1,
         "LiveUpdate": 4
       },
-      "elapsed_ms": 2282
+      "elapsed_ms": 1989
     }
   ]
 }

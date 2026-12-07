@@ -2780,6 +2780,9 @@ pub(crate) fn materialize_bapa_to_events(
         current_ts,
         config.replay_budget.max_replay_events,
     ) {
+        BapaMaterializedResult::InvalidModel(reason) => {
+            Err(Error::Serialization(format!("BAPA 模型解码失败: {reason}")))
+        }
         BapaMaterializedResult::OverBudget { required_events } => {
             let required_len = required_events.saturating_add(1);
             let mut witness = make_over_budget_witness(

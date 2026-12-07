@@ -25,7 +25,7 @@
 //!
 //! Note: this library remains intentionally unrouted from automatic AST classification.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::config::ClockDiscipline;
 use crate::encoder::{
@@ -86,13 +86,62 @@ pub struct ParikhEncodedMeta {
     pub total_events_var: String,
 }
 
+/// Exact unsigned 256-bit integer (`hi * 2^128 + lo`) for overflow-free Parikh
+/// flow conservation and total-event accounting prior to budget checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct U256 {
+    hi: u128,
+    lo: u128,
+}
+
+impl U256 {
+    const ZERO: Self = Self { hi: 0, lo: 0 };
+
+    #[inline]
+    const fn is_zero(self) -> bool {
+        self.hi == 0 && self.lo == 0
+    }
+
+    #[inline]
+    const fn checked_add_u128(self, rhs: u128) -> Option<Self> {
+        let (lo, carry) = self.lo.overflowing_add(rhs);
+        if carry {
+            match self.hi.checked_add(1) {
+                Some(hi) => Some(Self { hi, lo }),
+                None => None,
+            }
+        } else {
+            Some(Self { hi: self.hi, lo })
+        }
+    }
+
+    #[inline]
+    const fn to_u128(self) -> Option<u128> {
+        if self.hi == 0 { Some(self.lo) } else { None }
+    }
+}
+
+impl std::fmt::Display for U256 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.hi == 0 {
+            write!(f, "{}", self.lo)
+        } else {
+            write!(f, "0x{:x}{:032x}", self.hi, self.lo)
+        }
+    }
+}
+
 /// Result of reconstructing a concrete Eulerian edge sequence via Hierholzer's algorithm.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParikhTrailResult {
     /// Exact sequence of [`ParikhEdge::id`] values from `initial_state` to an accepting state.
     Exact(Vec<usize>),
-    /// Flow is valid and connected, but total event count exceeds `max_events`.
+    /// Flow is valid, Eulerian-balanced, connected, and accepting, with exact total event count
+    /// representable in `u128` that exceeds `max_events`.
     OverBudget { total_events: u128 },
+    /// Flow is valid, Eulerian-balanced, connected, and accepting, with exact total event count
+    /// exceeding `u128::MAX`.
+    UnrepresentableFlow(String),
     /// Flow vector violates conservation, connectivity, acceptance, or bounds.
     InvalidFlow(String),
 }
@@ -105,7 +154,8 @@ pub enum ParikhTrailResult {
 ///   represent future timestamps `t_i > s_n`);
 /// - inverted buckets (`min_age > max_age`);
 /// - overlapping or misordered buckets (requires strictly monotonic disjoint newest-to-oldest
-///   ordering `buckets[bi].max_age < buckets[bi + 1].min_age`).
+///   ordering `buckets[bi].max_age < buckets[bi + 1].min_age`);
+/// - duplicate [`ParikhEdge::id`] values across `auto.edges`.
 pub fn validate_parikh_automaton(
     auto: &ParikhAutomaton,
     clock: ClockDiscipline,
@@ -133,6 +183,12 @@ pub fn validate_parikh_automaton(
                 next.min_age,
                 next.max_age
             ));
+        }
+    }
+    let mut seen_edge_ids: HashSet<usize> = HashSet::with_capacity(auto.edges.len());
+    for edge in &auto.edges {
+        if !seen_edge_ids.insert(edge.id) {
+            return Err(format!("duplicate parikh edge id {}", edge.id));
         }
     }
     Ok(())
@@ -690,6 +746,8 @@ fn encode_parikh_image_validated(
 /// bucket or advance to a strictly newer bucket (`b_next < b`).
 ///
 /// Each element of `base_edges` is `(from, to, letter_id, weights)`.
+///
+/// Returns `Err` if the product state count `num_base_states * buckets.len()` overflows `usize`.
 pub fn stratify_by_buckets(
     num_base_states: usize,
     initial: usize,
@@ -697,10 +755,10 @@ pub fn stratify_by_buckets(
     buckets: &[BucketAgeRange],
     num_weight_dims: usize,
     base_edges: &[(usize, usize, usize, Vec<i64>)],
-) -> ParikhAutomaton {
+) -> std::result::Result<ParikhAutomaton, String> {
     let r = buckets.len();
     if num_base_states == 0 || r == 0 {
-        return ParikhAutomaton {
+        return Ok(ParikhAutomaton {
             num_states: num_base_states,
             initial_state: initial,
             accepting_states: accepting
@@ -713,14 +771,21 @@ pub fn stratify_by_buckets(
             buckets: buckets.to_vec(),
             num_weight_dims,
             edges: Vec::new(),
-        };
+        });
     }
 
+    let Some(total_states) = num_base_states.checked_mul(r) else {
+        return Err(format!(
+            "parikh bucket product overflows usize: {num_base_states} * {r}"
+        ));
+    };
+
+    // Callers enforce `q < num_base_states` and `b < r`, so `q * r + b < total_states <= usize::MAX`.
     let state_id = |q: usize, b: usize| -> usize { q * r + b };
     let initial_state = if initial < num_base_states {
         state_id(initial, r - 1)
     } else {
-        num_base_states * r
+        total_states
     };
 
     let mut accepting_set = BTreeSet::new();
@@ -754,14 +819,14 @@ pub fn stratify_by_buckets(
         }
     }
 
-    ParikhAutomaton {
-        num_states: num_base_states * r,
+    Ok(ParikhAutomaton {
+        num_states: total_states,
         initial_state,
         accepting_states: accepting_set.into_iter().collect(),
         buckets: buckets.to_vec(),
         num_weight_dims,
         edges,
-    }
+    })
 }
 
 /// Reconstruct a concrete Eulerian trail of [`ParikhEdge::id`]s from `edge_flows`
@@ -836,7 +901,7 @@ pub fn reconstruct_eulerian_trail_with_options(
         ));
     }
 
-    let mut total_events = 0u128;
+    let mut total_events = U256::ZERO;
     let mut bucket_pos_edges: Vec<Vec<(usize, u128)>> = vec![Vec::new(); auto.buckets.len()];
 
     for (ei, (&flow, edge)) in edge_flows.iter().zip(auto.edges.iter()).enumerate() {
@@ -855,16 +920,16 @@ pub fn reconstruct_eulerian_trail_with_options(
                 edge.id, edge.bucket
             ));
         }
-        let Some(new_tot) = total_events.checked_add(flow) else {
-            return ParikhTrailResult::OverBudget {
-                total_events: u128::MAX,
-            };
+        let Some(new_tot) = total_events.checked_add_u128(flow) else {
+            return ParikhTrailResult::UnrepresentableFlow(
+                "total flow count exceeds 256-bit accumulator".to_string(),
+            );
         };
         total_events = new_tot;
         bucket_pos_edges[edge.bucket].push((ei, flow));
     }
 
-    if total_events == 0 {
+    if total_events.is_zero() {
         return if auto.accepting_states.contains(&auto.initial_state) {
             ParikhTrailResult::Exact(Vec::new())
         } else {
@@ -877,14 +942,14 @@ pub fn reconstruct_eulerian_trail_with_options(
 
     // Verify per-bucket Eulerian balance, monotone hand-off chaining (oldest bucket
     // `r - 1` down to newest bucket `0`), optional entry-edge constraints, and
-    // per-bucket (or residual) directed reachability.
-    let mut b_in = vec![0u128; auto.num_states];
-    let mut b_out = vec![0u128; auto.num_states];
+    // per-bucket (or residual) directed reachability before checking `u128::MAX` or `max_events`.
+    let mut b_in = vec![U256::ZERO; auto.num_states];
+    let mut b_out = vec![U256::ZERO; auto.num_states];
     let mut b_seen = vec![false; auto.num_states];
     let mut b_visited = vec![false; auto.num_states];
     let mut b_adj: Vec<Vec<usize>> = vec![Vec::new(); auto.num_states];
     let mut queue = VecDeque::new();
-    let mut bucket_plans: Vec<(usize, usize, usize, u128, Option<usize>)> = Vec::new();
+    let mut bucket_plans: Vec<(usize, usize, usize, U256, Option<usize>)> = Vec::new();
     let mut handoff_state = auto.initial_state;
 
     for bi in (0..auto.buckets.len()).rev() {
@@ -893,7 +958,7 @@ pub fn reconstruct_eulerian_trail_with_options(
             continue;
         }
         let mut touched: Vec<usize> = Vec::new();
-        let mut b_total = 0u128;
+        let mut b_total = U256::ZERO;
         for &(ei, flow) in pos {
             let edge = &auto.edges[ei];
             if !b_seen[edge.from] {
@@ -904,9 +969,26 @@ pub fn reconstruct_eulerian_trail_with_options(
                 b_seen[edge.to] = true;
                 touched.push(edge.to);
             }
-            b_out[edge.from] += flow;
-            b_in[edge.to] += flow;
-            b_total += flow;
+            let Some(next_out) = b_out[edge.from].checked_add_u128(flow) else {
+                return ParikhTrailResult::UnrepresentableFlow(format!(
+                    "bucket {bi} outgoing flow at state {} exceeds 256-bit accumulator",
+                    edge.from
+                ));
+            };
+            let Some(next_in) = b_in[edge.to].checked_add_u128(flow) else {
+                return ParikhTrailResult::UnrepresentableFlow(format!(
+                    "bucket {bi} incoming flow at state {} exceeds 256-bit accumulator",
+                    edge.to
+                ));
+            };
+            let Some(next_btot) = b_total.checked_add_u128(flow) else {
+                return ParikhTrailResult::UnrepresentableFlow(format!(
+                    "bucket {bi} total flow exceeds 256-bit accumulator"
+                ));
+            };
+            b_out[edge.from] = next_out;
+            b_in[edge.to] = next_in;
+            b_total = next_btot;
         }
 
         let next_state =
@@ -996,8 +1078,8 @@ pub fn reconstruct_eulerian_trail_with_options(
         }
 
         for &s in &touched {
-            b_in[s] = 0;
-            b_out[s] = 0;
+            b_in[s] = U256::ZERO;
+            b_out[s] = U256::ZERO;
             b_seen[s] = false;
             b_visited[s] = false;
             b_adj[s].clear();
@@ -1013,24 +1095,42 @@ pub fn reconstruct_eulerian_trail_with_options(
         ));
     }
 
-    if total_events > max_events as u128 {
-        return ParikhTrailResult::OverBudget { total_events };
-    }
+    let total_events_u128 = match total_events.to_u128() {
+        None => {
+            return ParikhTrailResult::UnrepresentableFlow(format!(
+                "validated flow total event count {total_events} exceeds u128::MAX"
+            ));
+        }
+        Some(tot) if tot > max_events as u128 => {
+            return ParikhTrailResult::OverBudget { total_events: tot };
+        }
+        Some(tot) => tot,
+    };
 
     // Reconstruct each non-empty bucket's Eulerian sub-trail in descending bucket index
     // order (oldest first) using iterative Hierholzer's algorithm.
-    let target_len = total_events as usize;
+    let target_len = total_events_u128 as usize;
     let mut full_edge_indices: Vec<usize> = Vec::with_capacity(target_len);
     let mut adj: Vec<Vec<(usize, usize, usize, u128)>> = vec![Vec::new(); auto.num_states];
     let mut cursor = vec![0usize; auto.num_states];
 
     for (bi, start_s, end_s, b_total, entry_opt) in bucket_plans {
+        let Some(b_total_u128) = b_total.to_u128() else {
+            return ParikhTrailResult::UnrepresentableFlow(format!(
+                "bucket {bi} total event count {b_total} exceeds u128::MAX"
+            ));
+        };
+        let Ok(b_total_usize) = usize::try_from(b_total_u128) else {
+            return ParikhTrailResult::OverBudget {
+                total_events: total_events_u128,
+            };
+        };
         let (hier_start, res_len) = match entry_opt {
             Some(entry_ei) => {
                 full_edge_indices.push(entry_ei);
-                (auto.edges[entry_ei].to, (b_total as usize) - 1)
+                (auto.edges[entry_ei].to, b_total_usize.saturating_sub(1))
             }
-            None => (start_s, b_total as usize),
+            None => (start_s, b_total_usize),
         };
 
         if res_len == 0 {
@@ -1074,8 +1174,8 @@ pub fn reconstruct_eulerian_trail_with_options(
 
 fn check_eulerian_balance(
     touched: &[usize],
-    in_deg: &[u128],
-    out_deg: &[u128],
+    in_deg: &[U256],
+    out_deg: &[U256],
     expected_start: usize,
     bucket_idx: Option<usize>,
 ) -> Result<usize, String> {
@@ -1089,14 +1189,14 @@ fn check_eulerian_balance(
         if out_deg[s] == in_deg[s] {
             continue;
         }
-        if in_deg[s].checked_add(1) == Some(out_deg[s]) {
+        if in_deg[s].checked_add_u128(1) == Some(out_deg[s]) {
             if start_excess.is_some() {
                 return Err(format!(
                     "multiple source states{scope} with out - in = 1 (including state {s})"
                 ));
             }
             start_excess = Some(s);
-        } else if out_deg[s].checked_add(1) == Some(in_deg[s]) {
+        } else if out_deg[s].checked_add_u128(1) == Some(in_deg[s]) {
             if end_excess.is_some() {
                 return Err(format!(
                     "multiple sink states{scope} with in - out = 1 (including state {s})"
@@ -1113,7 +1213,7 @@ fn check_eulerian_balance(
 
     match (start_excess, end_excess) {
         (None, None) => {
-            if out_deg[expected_start] == 0 {
+            if out_deg[expected_start].is_zero() {
                 return Err(format!(
                     "disconnected or non-monotone cycle{scope}: state {expected_start} has zero outgoing flow"
                 ));
@@ -1919,5 +2019,181 @@ mod tests {
         );
         assert!(!em_wrap.unsupported_reasons.is_empty());
         assert!(em_wrap.lines.iter().any(|l| l == "(assert false)"));
+    }
+
+    #[test]
+    fn r2_09_stratify_by_buckets_rejects_usize_overflow() {
+        let buckets = [
+            BucketAgeRange {
+                min_age: 0,
+                max_age: 0,
+            },
+            BucketAgeRange {
+                min_age: 1,
+                max_age: 1,
+            },
+        ];
+        let err = stratify_by_buckets(usize::MAX / 2 + 1, 0, &[], &buckets, 0, &[])
+            .expect_err("bucket product overflow must return Err");
+        assert!(err.contains("overflows usize"), "unexpected err: {err}");
+
+        let ok = stratify_by_buckets(3, 0, &[1], &buckets, 0, &[])
+            .expect("small bucket product must succeed");
+        assert_eq!(ok.num_states, 6);
+        assert_eq!(ok.initial_state, 1);
+        assert_eq!(ok.accepting_states, vec![2, 3]);
+    }
+
+    #[test]
+    fn r2_12_rejects_duplicate_parikh_edge_ids_consistently() {
+        let auto = ParikhAutomaton {
+            num_states: 1,
+            initial_state: 0,
+            accepting_states: vec![0],
+            buckets: vec![BucketAgeRange {
+                min_age: 0,
+                max_age: 10,
+            }],
+            num_weight_dims: 1,
+            edges: vec![
+                ParikhEdge {
+                    id: 7,
+                    from: 0,
+                    to: 0,
+                    bucket: 0,
+                    letter_id: 0,
+                    weights: vec![1],
+                    min_step_delay: 0,
+                    max_step_delay: None,
+                },
+                ParikhEdge {
+                    id: 7,
+                    from: 0,
+                    to: 0,
+                    bucket: 0,
+                    letter_id: 1,
+                    weights: vec![-1],
+                    min_step_delay: 0,
+                    max_step_delay: None,
+                },
+            ],
+        };
+
+        let err = validate_parikh_automaton(&auto, ClockDiscipline::Nondecreasing)
+            .expect_err("duplicate edge id must be rejected");
+        assert!(err.contains("duplicate parikh edge id 7"), "got: {err}");
+
+        let mut em_try = SmtEmitter::new(81);
+        assert!(
+            try_encode_parikh_image(
+                &auto,
+                ClockDiscipline::Nondecreasing,
+                1,
+                &mut em_try,
+                "r212"
+            )
+            .is_err()
+        );
+
+        let mut em = SmtEmitter::new(82);
+        let _ = encode_parikh_image(&auto, ClockDiscipline::Nondecreasing, 1, &mut em, "r212w");
+        assert!(
+            em.unsupported_reasons
+                .iter()
+                .any(|r| r.contains("duplicate parikh edge id 7")),
+            "reasons={:?}",
+            em.unsupported_reasons
+        );
+        assert!(em.lines.iter().any(|l| l == "(assert false)"));
+
+        for flows in [&[1u128, 0][..], &[0, 1][..], &[0, 0][..]] {
+            match reconstruct_eulerian_trail(&auto, flows, 1) {
+                ParikhTrailResult::InvalidFlow(msg) => {
+                    assert!(msg.contains("duplicate parikh edge id 7"), "got: {msg}");
+                }
+                other => panic!("expected InvalidFlow for duplicate edge id, got {other:?}"),
+            }
+        }
+        assert_eq!(compute_trail_weights(&auto, &[7]), None);
+    }
+
+    #[test]
+    fn r2_13_validates_flow_before_overflow_and_distinguishes_unrepresentable() {
+        let bucket = vec![BucketAgeRange {
+            min_age: 0,
+            max_age: 10,
+        }];
+        let mk_edge = |id: usize, from: usize, to: usize| ParikhEdge {
+            id,
+            from,
+            to,
+            bucket: 0,
+            letter_id: id,
+            weights: Vec::new(),
+            min_step_delay: 0,
+            max_step_delay: None,
+        };
+
+        // Professor R2-13 fixture: unreachable state 1 carries flows summing to u128::MAX + 1.
+        let unreachable_auto = ParikhAutomaton {
+            num_states: 2,
+            initial_state: 0,
+            accepting_states: vec![0],
+            buckets: bucket.clone(),
+            num_weight_dims: 0,
+            edges: vec![mk_edge(0, 1, 1), mk_edge(1, 1, 1)],
+        };
+        assert!(matches!(
+            reconstruct_eulerian_trail(&unreachable_auto, &[u128::MAX, 1], 16),
+            ParikhTrailResult::InvalidFlow(_)
+        ));
+
+        // Disconnected component when initial state also has positive flow (caught by BFS).
+        let disconnected_auto = ParikhAutomaton {
+            num_states: 2,
+            initial_state: 0,
+            accepting_states: vec![0],
+            buckets: bucket.clone(),
+            num_weight_dims: 0,
+            edges: vec![mk_edge(0, 1, 1), mk_edge(1, 1, 1), mk_edge(2, 0, 0)],
+        };
+        assert!(matches!(
+            reconstruct_eulerian_trail(&disconnected_auto, &[u128::MAX, 1, 1], 16),
+            ParikhTrailResult::InvalidFlow(_)
+        ));
+
+        // Connected Eulerian-balanced flow exceeding u128::MAX ending at a non-accepting state.
+        let non_accepting_auto = ParikhAutomaton {
+            num_states: 2,
+            initial_state: 0,
+            accepting_states: vec![0],
+            buckets: bucket.clone(),
+            num_weight_dims: 0,
+            edges: vec![mk_edge(0, 0, 0), mk_edge(1, 0, 1)],
+        };
+        assert!(matches!(
+            reconstruct_eulerian_trail(&non_accepting_auto, &[u128::MAX, 1], 16),
+            ParikhTrailResult::InvalidFlow(_)
+        ));
+
+        // Valid connected accepting flow whose exact total is u128::MAX + 1.
+        let valid_auto = ParikhAutomaton {
+            num_states: 1,
+            initial_state: 0,
+            accepting_states: vec![0],
+            buckets: bucket,
+            num_weight_dims: 0,
+            edges: vec![mk_edge(0, 0, 0), mk_edge(1, 0, 0)],
+        };
+        assert!(matches!(
+            reconstruct_eulerian_trail(&valid_auto, &[u128::MAX, 1], 16),
+            ParikhTrailResult::UnrepresentableFlow(_)
+        ));
+        assert_eq!(
+            reconstruct_eulerian_trail(&valid_auto, &[u128::MAX - 1, 1], 16),
+            ParikhTrailResult::OverBudget {
+                total_events: u128::MAX
+            }
+        );
     }
 }

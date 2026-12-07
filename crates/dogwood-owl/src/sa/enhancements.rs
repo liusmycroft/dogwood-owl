@@ -21,6 +21,8 @@ use super::types::{
 
 const INVALID_SIGMA_KIND_PROJECTION_NOTE: &str =
     "仅支持从 Sigma_cond 精确投影到 Sigma_may，非 Sigma_cond 输入已保守降级为 May 覆盖立方体";
+const MISSING_PROOF_SCOPE_PROJECTION_NOTE: &str =
+    "输入 Sigma_cond 缺少 proof_scope，投影结果已保守降级为 May 覆盖立方体";
 const BOUNDED_PROOF_SCOPE_PROJECTION_NOTE: &str =
     "输入 Sigma_cond 的 proof_scope 非无界全域证明，投影结果已保守降级为 May 覆盖立方体";
 const UNMAPPED_PROJECTION_NOTE: &str =
@@ -224,8 +226,10 @@ pub fn select_refine_dims_from_core(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionReport {
     pub result: AccessSummaryResult,
-    /// `true` iff `!cond.truncated`, every conditional cube was `VerifiedIrreducible` with valid
-    /// witness status, and the static vocabulary mapped cleanly onto `static_dims` with 0 SMT queries.
+    /// `true` iff `cond.sigma_kind == SigmaKind::Cond`, `!cond.truncated`, `cond.proof_scope` is
+    /// explicitly present and satisfies `ProofScope::is_unbounded_global_proof`, every conditional
+    /// cube was `VerifiedIrreducible` with a `VerifiedReplay` non-empty `Allow` witness, and the
+    /// static vocabulary mapped cleanly onto `static_dims` with 0 SMT queries.
     pub exact_zero_query: bool,
     /// Indices in `result.cubes` that remain uncertified (`May` or `BudgetCappedOverApprox`) and
     /// require follow-up static residual/M2 verification if exactness is desired.
@@ -251,7 +255,7 @@ pub fn project_cond_to_may(
     let has_unbounded_scope = cond
         .proof_scope
         .as_ref()
-        .is_none_or(ProofScope::is_unbounded_global_proof);
+        .is_some_and(ProofScope::is_unbounded_global_proof);
     let has_temporal_in_static = static_dims
         .iter()
         .any(|dim| dim.family == AxisFamily::Temporal);
@@ -319,8 +323,8 @@ pub fn project_cond_to_may(
 
         let has_verified_allow_witness = cube.witnesses.iter().any(|w| {
             w.status == WitnessStatus::VerifiedReplay
-                && (w.verdicts.is_empty()
-                    || w.verdicts.iter().all(|v| v.decision == DecisionKind::Allow))
+                && !w.verdicts.is_empty()
+                && w.verdicts.iter().all(|v| v.decision == DecisionKind::Allow)
         });
         let missing_verified_witness =
             cube.status == CubeStatus::VerifiedIrreducible && !has_verified_allow_witness;
@@ -335,7 +339,12 @@ pub fn project_cond_to_may(
                 CubeStatus::May
             }
             CubeStatus::VerifiedIrreducible if !has_unbounded_scope => {
-                note.get_or_insert_with(|| BOUNDED_PROOF_SCOPE_PROJECTION_NOTE.to_string());
+                let reason = if cond.proof_scope.is_none() {
+                    MISSING_PROOF_SCOPE_PROJECTION_NOTE
+                } else {
+                    BOUNDED_PROOF_SCOPE_PROJECTION_NOTE
+                };
+                note.get_or_insert_with(|| reason.to_string());
                 CubeStatus::May
             }
             CubeStatus::VerifiedIrreducible if !resolved.mapped_cleanly => {
@@ -414,6 +423,7 @@ pub fn project_cond_to_may(
         global_minimality_certified,
         proof_scope: cond.proof_scope.clone(),
         single_parent_axioms: cond.single_parent_axioms.clone(),
+        required_entity_attr_has_tests: cond.required_entity_attr_has_tests.clone(),
         minimality_cert,
     };
 
@@ -922,6 +932,14 @@ mod tests {
     use cedar_policy_symcc::term_type::TermType;
     use dogwood_symcc::{DeploymentSchedule, RequestEnvSummary, SideReplayVerdict, TraceWitness};
 
+    fn unbounded_test_scope() -> ProofScope {
+        ProofScope::from_config(
+            &dogwood_symcc::AnalysisConfig::default(),
+            dogwood_symcc::ProviderModelTier::None,
+            dogwood_symcc::TierLevel::Tier2ExactDecidable,
+        )
+    }
+
     fn verified_allow_witness() -> TraceWitness {
         TraceWitness {
             status: WitnessStatus::VerifiedReplay,
@@ -1151,8 +1169,9 @@ mod tests {
             queries_used: 9,
             truncated: false,
             global_minimality_certified: true,
-            proof_scope: None,
+            proof_scope: Some(unbounded_test_scope()),
             single_parent_axioms: Vec::new(),
+            required_entity_attr_has_tests: Vec::new(),
             minimality_cert: Some(MinimalityCertificate::from_outcome(
                 MinimalityMode::Domain,
                 true,
@@ -1402,8 +1421,9 @@ mod tests {
             queries_used: 3,
             truncated: false,
             global_minimality_certified: true,
-            proof_scope: None,
+            proof_scope: Some(unbounded_test_scope()),
             single_parent_axioms: Vec::new(),
+            required_entity_attr_has_tests: Vec::new(),
             minimality_cert: None,
         };
 
@@ -1537,8 +1557,9 @@ mod tests {
             queries_used: 2,
             truncated: false,
             global_minimality_certified: false,
-            proof_scope: None,
+            proof_scope: Some(unbounded_test_scope()),
             single_parent_axioms: Vec::new(),
+            required_entity_attr_has_tests: Vec::new(),
             minimality_cert: Some(unverified_cert.clone()),
         };
         let unverified_proj = project_cond_to_may(&unverified_cond, &static_dims);
@@ -1676,8 +1697,9 @@ mod tests {
             queries_used: 3,
             truncated: false,
             global_minimality_certified: true,
-            proof_scope: None,
+            proof_scope: Some(unbounded_test_scope()),
             single_parent_axioms: Vec::new(),
+            required_entity_attr_has_tests: Vec::new(),
             minimality_cert: Some(MinimalityCertificate::from_outcome(
                 MinimalityMode::Domain,
                 true,
@@ -1750,5 +1772,122 @@ mod tests {
         assert!(!zero_proj.exact_zero_query);
         assert_eq!(zero_proj.result.sigma_kind, SigmaKind::Zero);
         assert_eq!(zero_proj.result.cubes[0].status, CubeStatus::May);
+    }
+
+    #[test]
+    fn r2_06_missing_proof_scope_is_not_certified_exact() {
+        let static_dims = [make_chain_dim("principal", AxisFamily::Principal)];
+        let env = sample_env();
+        let cube = SummaryCube {
+            static_predicates: BTreeMap::from([
+                ("action".to_string(), env.action.clone()),
+                ("principal".to_string(), "outer".to_string()),
+            ]),
+            static_cedar_exprs: BTreeMap::from([(
+                "principal".to_string(),
+                "principal == \"outer\"".to_string(),
+            )]),
+            temporal_predicates: BTreeMap::from([("t0".to_string(), "within 1h".to_string())]),
+            status: CubeStatus::VerifiedIrreducible,
+            semantically_minimal: true,
+            witnesses: vec![verified_allow_witness()],
+            note: None,
+        };
+        let has_tests = vec!["principal has level".to_string()];
+        let cond_with_scope = AccessSummaryResult {
+            env,
+            sigma_kind: SigmaKind::Cond,
+            dimensions: vec!["principal".to_string(), "t0".to_string()],
+            cubes: vec![cube],
+            queries_used: 2,
+            truncated: false,
+            global_minimality_certified: true,
+            proof_scope: Some(unbounded_test_scope()),
+            single_parent_axioms: Vec::new(),
+            required_entity_attr_has_tests: has_tests.clone(),
+            minimality_cert: Some(MinimalityCertificate::from_outcome(
+                MinimalityMode::Domain,
+                true,
+                true,
+            )),
+        };
+        let exact_report = project_cond_to_may(&cond_with_scope, &static_dims);
+        assert!(exact_report.exact_zero_query);
+        assert!(exact_report.result.global_minimality_certified);
+        assert_eq!(
+            exact_report.result.cubes[0].status,
+            CubeStatus::VerifiedIrreducible
+        );
+        assert_eq!(
+            exact_report.result.required_entity_attr_has_tests,
+            has_tests
+        );
+
+        let cond_missing_scope = AccessSummaryResult {
+            proof_scope: None,
+            ..cond_with_scope
+        };
+        let report = project_cond_to_may(&cond_missing_scope, &static_dims);
+        assert!(!report.exact_zero_query);
+        assert!(!report.result.global_minimality_certified);
+        assert_eq!(report.result.minimality_cert, None);
+        assert_eq!(report.uncertified_indices, vec![0]);
+        assert_eq!(report.result.cubes[0].status, CubeStatus::May);
+        assert!(!report.result.cubes[0].semantically_minimal);
+        assert_eq!(
+            report.result.cubes[0].note.as_deref(),
+            Some(MISSING_PROOF_SCOPE_PROJECTION_NOTE)
+        );
+        assert_eq!(report.result.required_entity_attr_has_tests, has_tests);
+    }
+
+    #[test]
+    fn r2_14_empty_verdicts_witness_is_not_certified_allow() {
+        let env = sample_env();
+        let empty_verdict_witness = TraceWitness {
+            status: WitnessStatus::VerifiedReplay,
+            schedule: DeploymentSchedule::ColdStart,
+            events: Vec::new(),
+            entities: Vec::new(),
+            provider_observations: BTreeMap::new(),
+            verdicts: Vec::new(),
+        };
+        let top_cube = SummaryCube {
+            static_predicates: BTreeMap::from([("action".to_string(), env.action.clone())]),
+            static_cedar_exprs: BTreeMap::new(),
+            temporal_predicates: BTreeMap::new(),
+            status: CubeStatus::VerifiedIrreducible,
+            semantically_minimal: true,
+            witnesses: vec![empty_verdict_witness],
+            note: None,
+        };
+        let cond = AccessSummaryResult {
+            env,
+            sigma_kind: SigmaKind::Cond,
+            dimensions: Vec::new(),
+            cubes: vec![top_cube],
+            queries_used: 1,
+            truncated: false,
+            global_minimality_certified: true,
+            proof_scope: Some(unbounded_test_scope()),
+            single_parent_axioms: Vec::new(),
+            required_entity_attr_has_tests: Vec::new(),
+            minimality_cert: Some(MinimalityCertificate::from_outcome(
+                MinimalityMode::Domain,
+                true,
+                true,
+            )),
+        };
+        let report = project_cond_to_may(&cond, &[]);
+        assert!(!report.exact_zero_query);
+        assert!(!report.result.global_minimality_certified);
+        assert_eq!(report.result.minimality_cert, None);
+        assert_eq!(report.uncertified_indices, vec![0]);
+        assert_eq!(report.result.cubes[0].status, CubeStatus::May);
+        assert!(!report.result.cubes[0].semantically_minimal);
+        assert_eq!(
+            report.result.cubes[0].note.as_deref(),
+            Some(UNVERIFIED_WITNESS_PROJECTION_NOTE)
+        );
     }
 }

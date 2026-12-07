@@ -831,6 +831,8 @@ async fn p0_honest_proof_scope_domain_max_phys_and_schedule() {
             ));
             assert_eq!(scope.max_phys_history, Some(42));
             assert_eq!(scope.history_bound, None);
+            assert!(scope.is_phys_history_restricted());
+            assert!(!scope.is_unbounded_global_proof());
         }
         other => panic!("expected Proved with max_phys_history=42, got {other:?}"),
     }
@@ -853,6 +855,8 @@ async fn p0_honest_proof_scope_domain_max_phys_and_schedule() {
                 scope.tier_used,
                 TierLevel::Tier1AbstractOver | TierLevel::Tier2ExactDecidable
             ));
+            assert!(scope.is_phys_history_restricted());
+            assert!(!scope.is_unbounded_global_proof());
         }
         other => panic!("max_phys_history=0 must reject 2-event history, got {other:?}"),
     }
@@ -2491,7 +2495,8 @@ async fn p5_parikh_terminal_signed_sum_with_eulerian_trail_and_cvc5() {
         (1, 2, 4, vec![0]),   // Revoke (0)
         (2, 1, 5, vec![100]), // ReApprove (+100)
     ];
-    let auto = stratify_by_buckets(3, 0, &[1], &buckets, 1, &base_edges);
+    let auto = stratify_by_buckets(3, 0, &[1], &buckets, 1, &base_edges)
+        .expect("valid bucket stratification");
 
     let mut em_sat = SmtEmitter::new(1);
     let meta_sat = encode_parikh_image(

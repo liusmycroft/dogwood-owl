@@ -290,18 +290,30 @@ pub fn compute_integer_cone_j(dimension_d: usize, delta_cert: u64) -> usize {
 /// field whose presence can affect convexity (half-plane guard, wildcard presence check,
 /// or non-zero affine shift) receives a conservative presence bit.
 pub fn derive_proven_sum_field_bounds(leaves: &[ExecutableTemporalLeaf]) -> ConvexBoxAnalysis {
-    derive_sum_bounds_impl(leaves, None)
+    derive_sum_bounds_impl(leaves, None, MirrorMode::Strict)
 }
 
 /// Same as [`derive_proven_sum_field_bounds`], additionally consulting `EventUniverse`
 /// to avoid allocating presence bits for schema-required fields, verify `TemporalSort::Int`,
 /// and split any signature `pin` or `partition_key` targeting a summed field into
-/// half-plane atoms.
+/// half-plane atoms. Conservatively assumes [`MirrorMode::Strict`].
 pub fn derive_proven_sum_field_bounds_with_universe(
     leaves: &[ExecutableTemporalLeaf],
     universe: &EventUniverse,
 ) -> ConvexBoxAnalysis {
-    derive_sum_bounds_impl(leaves, Some(universe))
+    derive_sum_bounds_impl(leaves, Some(universe), MirrorMode::Strict)
+}
+
+/// Same as [`derive_proven_sum_field_bounds_with_universe`], parameterized by explicit
+/// [`MirrorMode`] so `ConvexBox` rejects summed fields sharing a `MirrorMode::Strict`
+/// `EffectiveMirrorSource` with any sibling field while remaining eligible when
+/// `mirror != MirrorMode::Strict`.
+pub fn derive_proven_sum_field_bounds_with_universe_and_mirror(
+    leaves: &[ExecutableTemporalLeaf],
+    universe: &EventUniverse,
+    mirror: MirrorMode,
+) -> ConvexBoxAnalysis {
+    derive_sum_bounds_impl(leaves, Some(universe), mirror)
 }
 
 #[derive(Debug, Clone)]
@@ -424,6 +436,7 @@ fn strip_formerly_tp_checked<'a>(
 fn derive_sum_bounds_impl(
     leaves: &[ExecutableTemporalLeaf],
     universe: Option<&EventUniverse>,
+    mirror: MirrorMode,
 ) -> ConvexBoxAnalysis {
     let mut st = SumAnalyzerState::new();
 
@@ -632,6 +645,43 @@ fn derive_sum_bounds_impl(
             } else if st.fields_needing_presence_bit.contains(sf) {
                 optional_presence_bits += 1;
                 st.record_optional_sum_field(sf);
+            }
+        }
+        // R2-01: Under `MirrorMode::Strict`, historical events enforce pairwise equality across
+        // sibling fields sharing an `EffectiveMirrorSource` (violating the Cartesian-product
+        // box factorization both for two summed fields `a == b` and for a summed field coupled
+        // to a sibling field with non-convex predicates `b != c`). Fall back to `IntegerCone`.
+        if mirror == MirrorMode::Strict {
+            let sum_sigs: Vec<(SigKey, Vec<Vec<String>>)> = st
+                .sum_fields_per_sig
+                .iter()
+                .map(|(sk, fields)| (sk.clone(), fields.iter().cloned().collect()))
+                .collect();
+            for (sk, sum_paths) in &sum_sigs {
+                let Some(sig) = univ.find_sig(&sk.0, &sk.1, &sk.2) else {
+                    continue;
+                };
+                for (side_idx, &valid) in sig.side_valid.iter().enumerate() {
+                    if !valid {
+                        continue;
+                    }
+                    let groups = crate::encoder::bapa_distinct::canonical_same_mirror_source_groups(
+                        sig, side_idx,
+                    );
+                    for group in groups {
+                        if group.len() >= 2
+                            && let Some(coupled) =
+                                sum_paths.iter().find(|p| group.iter().any(|g| g == *p))
+                        {
+                            let members: Vec<String> = group.iter().map(|p| p.join(".")).collect();
+                            st.reject_box(format!(
+                                "summed field {} shares Strict mirror source with sibling field(s) [{}] on side {side_idx}",
+                                coupled.join("."),
+                                members.join(", ")
+                            ));
+                        }
+                    }
+                }
             }
         }
     } else {
@@ -3411,6 +3461,7 @@ pub fn map_to_greenlight_verdict(
                     .bound_certificate
                     .as_ref()
                     .is_some_and(|c| !c.is_unbounded_complete())
+                || scope.is_phys_history_restricted()
             {
                 return GreenlightVerdict::Inconclusive;
             }
@@ -3418,7 +3469,7 @@ pub fn map_to_greenlight_verdict(
                 || scope.is_domain_narrowed()
                 || matches!(scope.provider_tier, ProviderModelTier::ContractOverApprox);
             if is_existential_query {
-                if scope.is_domain_narrowed() {
+                if !scope.is_unbounded_global_proof() {
                     GreenlightVerdict::Inconclusive
                 } else {
                     GreenlightVerdict::NotVerified
@@ -4130,6 +4181,40 @@ mod tests {
             map_to_greenlight_verdict(&unk, false, false, false),
             GreenlightVerdict::Inconclusive
         );
+
+        let mut restricted_cfg = AnalysisConfig::default();
+        restricted_cfg.tier2.max_phys_history = 0;
+        let restricted_proved = CheckOutcome::Proved {
+            scope: ProofScope::from_config(
+                &restricted_cfg,
+                ProviderModelTier::None,
+                TierLevel::Tier2ExactDecidable,
+            ),
+        };
+        assert_eq!(
+            map_to_greenlight_verdict(&restricted_proved, false, false, false),
+            GreenlightVerdict::Inconclusive
+        );
+        assert_eq!(
+            map_to_greenlight_verdict(&restricted_proved, true, false, false),
+            GreenlightVerdict::Inconclusive
+        );
+
+        let contract_proved = CheckOutcome::Proved {
+            scope: ProofScope::from_config(
+                &cfg,
+                ProviderModelTier::ContractOverApprox,
+                TierLevel::Tier2ExactDecidable,
+            ),
+        };
+        assert_eq!(
+            map_to_greenlight_verdict(&contract_proved, true, false, false),
+            GreenlightVerdict::Inconclusive
+        );
+        assert_eq!(
+            map_to_greenlight_verdict(&contract_proved, false, false, false),
+            GreenlightVerdict::VerifiedAssuming
+        );
     }
 
     #[test]
@@ -4657,5 +4742,175 @@ mod tests {
             map_to_greenlight_verdict(&contract_proved, false, false, false),
             GreenlightVerdict::VerifiedAssuming
         );
+    }
+
+    #[test]
+    fn r2_01_strict_same_mirror_source_falls_back_to_integer_cone()
+    -> std::result::Result<(), String> {
+        use dogwood_language::{PolicySchema, ServiceSchema};
+
+        let schema_src = r#"
+            namespace Owl {
+                entity Agent;
+                entity Gateway;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: { x: Long, y: Long } },
+                };
+            }
+        "#;
+        let ps = PolicySchema::from_cedarschema_str(schema_src).map_err(|e| e.to_string())?;
+        let cfg = AnalysisConfig::default();
+        let two_sum_pol = r#"
+            permit(principal is Owl::Agent, action == Owl::Action::"Transfer", resource is Owl::Gateway)
+            when { temporal {
+                sum_within(va, 1h, Owl::Action::"Transfer"::request{ a: va }) >= 1
+                && sum_within(vb, 1h, Owl::Action::"Transfer"::request{ b: vb }) >= 1
+            } };
+        "#;
+        let one_sum_pol = r#"
+            permit(principal is Owl::Agent, action == Owl::Action::"Transfer", resource is Owl::Gateway)
+            when { temporal {
+                sum_within(va, 1h, Owl::Action::"Transfer"::request{ a: va }) >= 1
+            } };
+        "#;
+        let make_spec = |sum_features: usize, analysis: &ConvexBoxAnalysis| QueryContributionSpec {
+            bucket_count: 1,
+            exists_count_features: 0,
+            sum_features,
+            side_count: 1,
+            extra_features: 0,
+            distinct_signature_count: 1,
+            has_distinct_value_agg: false,
+            proven_sum_bounds: analysis.proven_sum_bounds.clone(),
+        };
+
+        // 1. Two required Long fields pinned to the same `context.input.x` under `Strict` -> IntegerCone.
+        let svc_shared = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    ...inputs(A),
+                    pin a: Long = context.input.x,
+                    pin b: Long = context.input.x,
+                }
+                "#,
+            )
+            .build()
+            .map_err(|e| e.to_string())?;
+        let b_shared = CompiledDogwoodBundle::from_source(two_sum_pol, &svc_shared, &ps, &cfg)
+            .map_err(|e| e.to_string())?;
+        let u_shared = EventUniverse::build(&[&b_shared], b_shared.envs()[0].env());
+
+        let a_default =
+            derive_proven_sum_field_bounds_with_universe(b_shared.executable_leaves(), &u_shared);
+        assert!(!a_default.box_eligible);
+        let bound_default = compute_sound_flat_bound(&make_spec(2, &a_default), &a_default);
+        assert_eq!(bound_default.j_box, None);
+        assert!(matches!(
+            bound_default.certificate,
+            BoundCertificate::IntegerCone { .. }
+        ));
+
+        let a_strict = derive_proven_sum_field_bounds_with_universe_and_mirror(
+            b_shared.executable_leaves(),
+            &u_shared,
+            MirrorMode::Strict,
+        );
+        assert!(!a_strict.box_eligible);
+        assert!(
+            a_strict
+                .ineligible_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Strict mirror source"))
+        );
+
+        let a_current = derive_proven_sum_field_bounds_with_universe_and_mirror(
+            b_shared.executable_leaves(),
+            &u_shared,
+            MirrorMode::Current,
+        );
+        assert!(a_current.box_eligible);
+
+        let a_unchecked = derive_proven_sum_field_bounds_with_universe_and_mirror(
+            b_shared.executable_leaves(),
+            &u_shared,
+            MirrorMode::Unchecked,
+        );
+        assert!(a_unchecked.box_eligible);
+
+        // 2. Single summed field sharing a Strict mirror source with a non-summed sibling -> IntegerCone.
+        let b_sib = CompiledDogwoodBundle::from_source(one_sum_pol, &svc_shared, &ps, &cfg)
+            .map_err(|e| e.to_string())?;
+        let u_sib = EventUniverse::build(&[&b_sib], b_sib.envs()[0].env());
+        let a_sib = derive_proven_sum_field_bounds_with_universe_and_mirror(
+            b_sib.executable_leaves(),
+            &u_sib,
+            MirrorMode::Strict,
+        );
+        assert!(!a_sib.box_eligible);
+        let bound_sib = compute_sound_flat_bound(&make_spec(1, &a_sib), &a_sib);
+        assert!(matches!(
+            bound_sib.certificate,
+            BoundCertificate::IntegerCone { .. }
+        ));
+
+        // 3. Distinct mirror sources (`context.input.x` vs `context.input.y`) remain ConvexBox eligible.
+        let svc_distinct = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    ...inputs(A),
+                    pin a: Long = context.input.x,
+                    pin b: Long = context.input.y,
+                }
+                "#,
+            )
+            .build()
+            .map_err(|e| e.to_string())?;
+        let b_distinct = CompiledDogwoodBundle::from_source(two_sum_pol, &svc_distinct, &ps, &cfg)
+            .map_err(|e| e.to_string())?;
+        let u_distinct = EventUniverse::build(&[&b_distinct], b_distinct.envs()[0].env());
+        let a_distinct = derive_proven_sum_field_bounds_with_universe_and_mirror(
+            b_distinct.executable_leaves(),
+            &u_distinct,
+            MirrorMode::Strict,
+        );
+        assert!(a_distinct.box_eligible);
+        let bound_distinct = compute_sound_flat_bound(&make_spec(2, &a_distinct), &a_distinct);
+        assert!(matches!(
+            bound_distinct.certificate,
+            BoundCertificate::ConvexBox { .. }
+        ));
+
+        // 4. Unpinned fields remain ConvexBox eligible under `Strict`.
+        let svc_unpinned = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    ...inputs(A),
+                    a: Long,
+                    b: Long,
+                }
+                "#,
+            )
+            .build()
+            .map_err(|e| e.to_string())?;
+        let b_unpinned = CompiledDogwoodBundle::from_source(two_sum_pol, &svc_unpinned, &ps, &cfg)
+            .map_err(|e| e.to_string())?;
+        let u_unpinned = EventUniverse::build(&[&b_unpinned], b_unpinned.envs()[0].env());
+        let a_unpinned = derive_proven_sum_field_bounds_with_universe_and_mirror(
+            b_unpinned.executable_leaves(),
+            &u_unpinned,
+            MirrorMode::Strict,
+        );
+        assert!(a_unpinned.box_eligible);
+        let bound_unpinned = compute_sound_flat_bound(&make_spec(2, &a_unpinned), &a_unpinned);
+        assert!(matches!(
+            bound_unpinned.certificate,
+            BoundCertificate::ConvexBox { .. }
+        ));
+        Ok(())
     }
 }

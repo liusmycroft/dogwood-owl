@@ -14,6 +14,7 @@ use dogwood_symcc::{
     WitnessStatus, solve_env_custom_query_with_session,
 };
 
+use super::ceiling::collect_required_entity_attr_has_tests_for_env;
 use super::enhancements::{
     MinimalityCertificate, MinimalityMode, RefineDecision, ancestor_lift_candidates,
     build_dim_exclusion_assumptions, compute_deepest_coords,
@@ -1263,7 +1264,7 @@ async fn summarize_all_tiers_inner(
                 allow_witness_lifting: true,
             };
             let (zero_res, zero_trace) =
-                summarize_single_env_with_lattice(&zero_ctx, static_lat).await?;
+                Box::pin(summarize_single_env_with_lattice(&zero_ctx, static_lat)).await?;
             let (may_res, may_trace) =
                 clone_zero_tier_summary(&zero_res, &trace_dims, SigmaKind::May, record_trace);
             let (cond_res, cond_trace) =
@@ -1482,7 +1483,7 @@ async fn summarize_access_inner(
                 record_trace,
                 allow_witness_lifting: true,
             };
-            summarize_single_env_with_lattice(&ctx, env_lat).await?
+            Box::pin(summarize_single_env_with_lattice(&ctx, env_lat)).await?
         };
         results.push(res);
         if let Some(trace) = trace_opt {
@@ -1760,6 +1761,7 @@ fn no_decision_sig_summary(
             TierLevel::Tier0ZeroHistory,
         )),
         single_parent_axioms: Vec::new(),
+        required_entity_attr_has_tests: Vec::new(),
         minimality_cert: Some(MinimalityCertificate::from_outcome(
             budget.minimality_mode,
             true,
@@ -1799,6 +1801,11 @@ async fn summarize_single_env_with_oracle(
     let budget = ctx.budget;
     let config = ctx.config;
     let env_summary = env_bundle.env_summary().clone();
+    let required_entity_attr_has_tests = collect_required_entity_attr_has_tests_for_env(
+        ctx.bundle.lowered().as_cedar(),
+        ctx.bundle.augmented_schema().as_ref(),
+        env_bundle.env(),
+    );
 
     let dims = env_lat.dims;
     let dim_names: Vec<String> = dims.iter().map(|d| d.key.clone()).collect();
@@ -1842,6 +1849,7 @@ async fn summarize_single_env_with_oracle(
             global_minimality_certified: false,
             proof_scope: None,
             single_parent_axioms,
+            required_entity_attr_has_tests,
             minimality_cert: Some(MinimalityCertificate::from_outcome(
                 budget.minimality_mode,
                 true,
@@ -1893,6 +1901,16 @@ async fn summarize_single_env_with_oracle(
                 (Vec::new(), true)
             }
             ProbeResult::Witness(witness) => {
+                let top_scope_tier =
+                    if sigma_kind == SigmaKind::Zero || ctx.bundle.executable_leaves().is_empty() {
+                        TierLevel::Tier0ZeroHistory
+                    } else {
+                        TierLevel::Tier2ExactDecidable
+                    };
+                ProofScope::merge_into(
+                    &mut proof_scope,
+                    ProofScope::from_config(config, ProviderModelTier::None, top_scope_tier),
+                );
                 trace.push_step(
                     "empty_dims_check",
                     BTreeMap::new(),
@@ -1957,6 +1975,7 @@ async fn summarize_single_env_with_oracle(
             global_minimality_certified: m2_minimal && !truncated,
             proof_scope,
             single_parent_axioms,
+            required_entity_attr_has_tests,
             minimality_cert: Some(MinimalityCertificate::from_outcome(
                 budget.minimality_mode,
                 true,
@@ -2013,6 +2032,7 @@ async fn summarize_single_env_with_oracle(
                     global_minimality_certified: !truncated,
                     proof_scope,
                     single_parent_axioms,
+                    required_entity_attr_has_tests,
                     minimality_cert: Some(MinimalityCertificate::from_outcome(
                         budget.minimality_mode,
                         true,
@@ -2050,6 +2070,7 @@ async fn summarize_single_env_with_oracle(
                     global_minimality_certified: false,
                     proof_scope,
                     single_parent_axioms,
+                    required_entity_attr_has_tests,
                     minimality_cert: Some(MinimalityCertificate::from_outcome(
                         budget.minimality_mode,
                         true,
@@ -2114,8 +2135,12 @@ async fn summarize_single_env_with_oracle(
             accepted_coords: &mut accepted_coords,
             trace: &mut trace,
         };
-        fully_covered =
-            run_witness_lifting_phase(&lift_input, init_probed, &mut lift_progress).await?;
+        fully_covered = Box::pin(run_witness_lifting_phase(
+            &lift_input,
+            init_probed,
+            &mut lift_progress,
+        ))
+        .await?;
     }
 
     // 6. 标准 CAV 2020 Fig. 4 FIFO BFS 主循环（若见证抬升已证全覆盖则直接跳过）。
@@ -2203,6 +2228,14 @@ async fn summarize_single_env_with_oracle(
 
         // 基公式结构永假：整棵子树为空，不消耗查询且直接剪枝。
         if base_formula == Term::from(false) {
+            ProofScope::merge_into(
+                &mut proof_scope,
+                ProofScope::from_config(
+                    config,
+                    ProviderModelTier::None,
+                    TierLevel::Tier0ZeroHistory,
+                ),
+            );
             if trace.enabled {
                 let pruned = all_immediate_children(&dims, &sigma);
                 trace.push_prune_step(
@@ -2235,6 +2268,14 @@ async fn summarize_single_env_with_oracle(
 
         // 结构空残余：不消耗查询，直接执行 Refine(sigma)。
         if structural_false_dim.is_some() || reduce_term == Term::from(false) {
+            ProofScope::merge_into(
+                &mut proof_scope,
+                ProofScope::from_config(
+                    config,
+                    ProviderModelTier::None,
+                    TierLevel::Tier0ZeroHistory,
+                ),
+            );
             let selected_dims = structural_false_dim.as_ref().map(std::slice::from_ref);
             let refined = refine_dims_into_worklist(
                 &dims,
@@ -2499,6 +2540,25 @@ async fn summarize_single_env_with_oracle(
     if let Some(scope) = m2.proof_scope {
         ProofScope::merge_into(&mut proof_scope, scope);
     }
+    if proof_scope.is_none()
+        && m2.cubes.iter().any(|cube| {
+            cube.status == CubeStatus::VerifiedIrreducible
+                && cube.static_cedar_exprs.is_empty()
+                && cube.temporal_predicates.is_empty()
+                && cube.static_predicates.keys().all(|k| k == "action")
+        })
+    {
+        let top_scope_tier =
+            if sigma_kind == SigmaKind::Zero || ctx.bundle.executable_leaves().is_empty() {
+                TierLevel::Tier0ZeroHistory
+            } else {
+                TierLevel::Tier2ExactDecidable
+            };
+        ProofScope::merge_into(
+            &mut proof_scope,
+            ProofScope::from_config(config, ProviderModelTier::None, top_scope_tier),
+        );
+    }
 
     let result = AccessSummaryResult {
         env: env_summary,
@@ -2510,6 +2570,7 @@ async fn summarize_single_env_with_oracle(
         global_minimality_certified: m2.all_minimal && !truncated,
         proof_scope,
         single_parent_axioms,
+        required_entity_attr_has_tests,
         minimality_cert: Some(m2.certificate),
     };
     let env_trace = trace.finish(&result);
@@ -3439,11 +3500,11 @@ async fn m2_serial_prune_internal(
             }
             ProbeResult::Witness(witness) => {
                 active[idx].cube.semantically_minimal = true;
-                let is_allow_witness = mode == MinimalityMode::TargetAllow
-                    || witness
+                let is_allow_witness = !witness.verdicts.is_empty()
+                    && witness
                         .verdicts
-                        .first()
-                        .is_some_and(|v| v.decision == DecisionKind::Allow);
+                        .iter()
+                        .all(|v| v.decision == DecisionKind::Allow);
                 if is_allow_witness && !active[idx].cube.witnesses.contains(&witness) {
                     active[idx].cube.witnesses.push(witness);
                 }

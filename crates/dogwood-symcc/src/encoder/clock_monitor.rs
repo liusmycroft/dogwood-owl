@@ -4927,6 +4927,82 @@ impl Bound {
     }
 }
 
+/// Exact two's-complement signed 256-bit integer (`hi * 2^128 + lo`) used as a
+/// zero-dependency fallback accumulator in [`IntDbm::try_close`] so intermediate
+/// sums overflowing `i128` neither mask negative cycles nor trigger false overflow
+/// on redundant paths.
+///
+/// Field declaration order (`hi` signed, then `lo` unsigned) yields exact signed
+/// 256-bit ordering via derived `PartialOrd` and `Ord`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct WideInt {
+    hi: i128,
+    lo: u128,
+}
+
+impl WideInt {
+    const ZERO: Self = Self { hi: 0, lo: 0 };
+
+    #[inline]
+    const fn from_i128(val: i128) -> Self {
+        Self {
+            hi: if val < 0 { -1 } else { 0 },
+            lo: val as u128,
+        }
+    }
+
+    #[inline]
+    const fn is_neg(self) -> bool {
+        self.hi < 0
+    }
+
+    #[inline]
+    const fn checked_add(self, rhs: Self) -> Option<Self> {
+        let (lo, carry) = self.lo.overflowing_add(rhs.lo);
+        let hi = if carry {
+            if self.hi < 0 {
+                (self.hi + 1).checked_add(rhs.hi)
+            } else if rhs.hi < 0 {
+                self.hi.checked_add(rhs.hi + 1)
+            } else {
+                match self.hi.checked_add(rhs.hi) {
+                    Some(sum) => sum.checked_add(1),
+                    None => None,
+                }
+            }
+        } else {
+            self.hi.checked_add(rhs.hi)
+        };
+        match hi {
+            Some(hi) => Some(Self { hi, lo }),
+            None => None,
+        }
+    }
+
+    #[inline]
+    const fn to_i128(self) -> Option<i128> {
+        if (self.hi == 0 && self.lo <= i128::MAX as u128)
+            || (self.hi == -1 && self.lo >= i128::MIN as u128)
+        {
+            Some(self.lo as i128)
+        } else {
+            None
+        }
+    }
+}
+
+/// Outcome of canonical Floyd–Warshall closure on an [`IntDbm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbmCloseOutcome {
+    /// Matrix is non-empty and canonically closed within `[Bound::MIN_FINITE, Bound::MAX_FINITE]`.
+    Closed,
+    /// Matrix is malformed or contains a strictly negative cycle (marked empty).
+    Empty,
+    /// Matrix has no negative cycle, while a surviving canonical bound exceeds
+    /// `[Bound::MIN_FINITE, Bound::MAX_FINITE]`; `self` is left unchanged.
+    ArithmeticOverflow,
+}
+
 /// Canonical integer Difference Bound Matrix representing the conjunction of
 /// `x_i - x_j <= entries[i * dim + j]` over reference zero clock `x_0 = 0` and
 /// clocks `x_1, ..., x_n` (`dim = n + 1`).
@@ -5014,49 +5090,120 @@ impl IntDbm {
         }
     }
 
-    /// Floyd–Warshall canonical shortest-path closure. Returns `false` if a
-    /// negative cycle is detected or if any finite difference bound overflows
-    /// `[Bound::MIN_FINITE, Bound::MAX_FINITE]` (empty / rejected zone).
-    pub fn close(&mut self) -> bool {
+    /// Floyd–Warshall canonical shortest-path closure with exact 256-bit fallback
+    /// distinguishing unsatisfiability ([`DbmCloseOutcome::Empty`]) from surviving
+    /// canonical bounds outside `[Bound::MIN_FINITE, Bound::MAX_FINITE]`
+    /// ([`DbmCloseOutcome::ArithmeticOverflow`]).
+    ///
+    /// On [`DbmCloseOutcome::ArithmeticOverflow`], `self.entries` is left unchanged
+    /// and the matrix is not marked empty.
+    pub fn try_close(&mut self) -> DbmCloseOutcome {
         if !self.all_finite_in_range() {
             self.mark_empty();
-            return false;
+            return DbmCloseOutcome::Empty;
         }
         let d = self.dim;
         for i in 0..d {
             if self.entries[i * d + i] < Bound::ZERO {
                 self.mark_empty();
-                return false;
+                return DbmCloseOutcome::Empty;
             }
-            self.entries[i * d + i] = Bound::ZERO;
         }
-        for k in 0..d {
+
+        let mut work = self.entries.clone();
+        for i in 0..d {
+            work[i * d + i] = Bound::ZERO;
+        }
+        let mut overflowed = false;
+        'fast: for k in 0..d {
             for i in 0..d {
-                let ik = self.entries[i * d + k];
+                let ik = work[i * d + k];
                 if ik.is_inf() {
                     continue;
                 }
                 for j in 0..d {
-                    let kj = self.entries[k * d + j];
+                    let kj = work[k * d + j];
                     if kj.is_inf() {
                         continue;
                     }
                     let Some(cand) = ik.checked_add(kj) else {
-                        self.mark_empty();
-                        return false;
+                        overflowed = true;
+                        break 'fast;
                     };
                     let cell = i * d + j;
-                    if cand < self.entries[cell] {
-                        self.entries[cell] = cand;
+                    if cand < work[cell] {
+                        work[cell] = cand;
                         if i == j && cand < Bound::ZERO {
                             self.mark_empty();
-                            return false;
+                            return DbmCloseOutcome::Empty;
                         }
                     }
                 }
             }
         }
-        !self.is_empty()
+        if !overflowed {
+            self.entries = work;
+            return DbmCloseOutcome::Closed;
+        }
+
+        let mut wide: Vec<Option<WideInt>> = self
+            .entries
+            .iter()
+            .map(|b| b.as_finite().map(WideInt::from_i128))
+            .collect();
+        for i in 0..d {
+            wide[i * d + i] = Some(WideInt::ZERO);
+        }
+        for k in 0..d {
+            for i in 0..d {
+                let Some(ik) = wide[i * d + k] else {
+                    continue;
+                };
+                for j in 0..d {
+                    let Some(kj) = wide[k * d + j] else {
+                        continue;
+                    };
+                    let Some(cand) = ik.checked_add(kj) else {
+                        return DbmCloseOutcome::ArithmeticOverflow;
+                    };
+                    let cell = i * d + j;
+                    let tighter = match wide[cell] {
+                        None => true,
+                        Some(cur) => cand < cur,
+                    };
+                    if tighter {
+                        if i == j && cand.is_neg() {
+                            self.mark_empty();
+                            return DbmCloseOutcome::Empty;
+                        }
+                        wide[cell] = Some(cand);
+                    }
+                }
+            }
+        }
+
+        let mut closed = Vec::with_capacity(wide.len());
+        for entry in wide {
+            match entry {
+                None => closed.push(Bound::INF),
+                Some(w) => {
+                    let Some(b) = w.to_i128().and_then(Bound::try_finite) else {
+                        return DbmCloseOutcome::ArithmeticOverflow;
+                    };
+                    closed.push(b);
+                }
+            }
+        }
+        self.entries = closed;
+        DbmCloseOutcome::Closed
+    }
+
+    /// Floyd–Warshall canonical shortest-path closure. Returns `true` iff
+    /// [`try_close`](Self::try_close) returns [`DbmCloseOutcome::Closed`].
+    /// On [`DbmCloseOutcome::ArithmeticOverflow`], returns `false` while leaving
+    /// `self` unchanged and `self.is_empty() == false`.
+    pub fn close(&mut self) -> bool {
+        self.try_close() == DbmCloseOutcome::Closed
     }
 
     /// Returns `true` if the matrix is malformed or any diagonal entry is strictly negative.
@@ -5114,71 +5261,134 @@ impl IntDbm {
         self.lower_bound(clock) == Some(0) && self.upper_bound(clock) == Some(0)
     }
 
-    /// Incrementally enforce `x_a - x_b <= val` (matrix indices `0..dim`) on a
-    /// closed DBM in `O(n^2)` time while preserving canonical closure. Rejects
-    /// out-of-range values or intermediate sums overflowing `[Bound::MIN_FINITE, Bound::MAX_FINITE]`.
-    pub fn constrain_diff(&mut self, a: usize, b: usize, val: i128) -> bool {
-        let Some(v) = Bound::try_finite(val) else {
-            self.mark_empty();
-            return false;
-        };
+    fn try_constrain_diff(&mut self, a: usize, b: usize, val: i128) -> DbmCloseOutcome {
         if a >= self.dim || b >= self.dim || self.is_empty() || !self.all_finite_in_range() {
             self.mark_empty();
-            return false;
+            return DbmCloseOutcome::Empty;
         }
         let d = self.dim;
         if a == b {
             if val < 0 {
                 self.mark_empty();
-                return false;
+                return DbmCloseOutcome::Empty;
             }
-            return true;
+            return DbmCloseOutcome::Closed;
         }
+        let Some(v) = Bound::try_finite(val) else {
+            return DbmCloseOutcome::ArithmeticOverflow;
+        };
         if v >= self.entries[a * d + b] {
-            return true;
+            return DbmCloseOutcome::Closed;
         }
-        match self.entries[b * d + a].checked_add(v) {
-            Some(sum) if sum >= Bound::ZERO => {}
-            _ => {
+        if let Some(ba) = self.entries[b * d + a].as_finite() {
+            let Some(sum) = WideInt::from_i128(ba).checked_add(WideInt::from_i128(val)) else {
+                return DbmCloseOutcome::ArithmeticOverflow;
+            };
+            if sum.is_neg() {
                 self.mark_empty();
-                return false;
+                return DbmCloseOutcome::Empty;
             }
         }
-        self.entries[a * d + b] = v;
+        let mut work = self.entries.clone();
+        work[a * d + b] = v;
+        let mut overflowed = false;
         for i in 0..d {
-            let ia = self.entries[i * d + a];
+            let ia = work[i * d + a];
             if !ia.is_inf() {
                 let Some(cand) = ia.checked_add(v) else {
-                    self.mark_empty();
-                    return false;
+                    overflowed = true;
+                    break;
                 };
                 let cell = i * d + b;
-                if cand < self.entries[cell] {
-                    self.entries[cell] = cand;
+                if cand < work[cell] {
+                    work[cell] = cand;
                 }
             }
         }
-        for i in 0..d {
-            let ib = self.entries[i * d + b];
-            if ib.is_inf() {
-                continue;
-            }
-            for j in 0..d {
-                let bj = self.entries[b * d + j];
-                if bj.is_inf() {
+        if !overflowed {
+            'inc: for i in 0..d {
+                let ib = work[i * d + b];
+                if ib.is_inf() {
                     continue;
                 }
-                let Some(cand) = ib.checked_add(bj) else {
-                    self.mark_empty();
-                    return false;
-                };
-                let cell = i * d + j;
-                if cand < self.entries[cell] {
-                    self.entries[cell] = cand;
+                for j in 0..d {
+                    let bj = work[b * d + j];
+                    if bj.is_inf() {
+                        continue;
+                    }
+                    let Some(cand) = ib.checked_add(bj) else {
+                        overflowed = true;
+                        break 'inc;
+                    };
+                    let cell = i * d + j;
+                    if cand < work[cell] {
+                        work[cell] = cand;
+                    }
                 }
             }
         }
-        !self.is_empty()
+        if overflowed {
+            let mut fallback = self.clone();
+            fallback.entries[a * d + b] = v;
+            return match fallback.try_close() {
+                DbmCloseOutcome::Closed => {
+                    self.entries = fallback.entries;
+                    DbmCloseOutcome::Closed
+                }
+                DbmCloseOutcome::Empty => {
+                    self.mark_empty();
+                    DbmCloseOutcome::Empty
+                }
+                DbmCloseOutcome::ArithmeticOverflow => DbmCloseOutcome::ArithmeticOverflow,
+            };
+        }
+        if (0..d).any(|i| work[i * d + i] < Bound::ZERO) {
+            self.mark_empty();
+            return DbmCloseOutcome::Empty;
+        }
+        self.entries = work;
+        DbmCloseOutcome::Closed
+    }
+
+    fn try_constrain_le(&mut self, clock: usize, val: i128) -> DbmCloseOutcome {
+        let Some(idx) = clock.checked_add(1) else {
+            self.mark_empty();
+            return DbmCloseOutcome::Empty;
+        };
+        self.try_constrain_diff(idx, 0, val)
+    }
+
+    fn try_constrain_ge(&mut self, clock: usize, val: i128) -> DbmCloseOutcome {
+        let Some(idx) = clock.checked_add(1) else {
+            self.mark_empty();
+            return DbmCloseOutcome::Empty;
+        };
+        if self.is_empty() || idx >= self.dim {
+            self.mark_empty();
+            return DbmCloseOutcome::Empty;
+        }
+        if Bound::try_finite(val).is_none() {
+            return DbmCloseOutcome::ArithmeticOverflow;
+        }
+        let Some(neg) = val
+            .checked_neg()
+            .filter(|&n| Bound::try_finite(n).is_some())
+        else {
+            return DbmCloseOutcome::ArithmeticOverflow;
+        };
+        self.try_constrain_diff(0, idx, neg)
+    }
+
+    /// Incrementally enforce `x_a - x_b <= val` (matrix indices `0..dim`) on a
+    /// closed DBM in `O(n^2)` time while preserving canonical closure. Rejects
+    /// out-of-range values or surviving canonical bounds outside
+    /// `[Bound::MIN_FINITE, Bound::MAX_FINITE]`.
+    pub fn constrain_diff(&mut self, a: usize, b: usize, val: i128) -> bool {
+        if Bound::try_finite(val).is_none() {
+            self.mark_empty();
+            return false;
+        }
+        self.try_constrain_diff(a, b, val) == DbmCloseOutcome::Closed
     }
 
     /// Enforce `x_{clock} <= val` (0-based clock index).
@@ -5192,23 +5402,13 @@ impl IntDbm {
 
     /// Enforce `x_{clock} >= val` (0-based clock index).
     pub fn constrain_ge(&mut self, clock: usize, val: i128) -> bool {
-        let Some(idx) = clock.checked_add(1) else {
-            self.mark_empty();
-            return false;
-        };
-        if self.is_empty()
-            || idx >= self.dim
-            || Bound::try_finite(val).is_none()
+        if Bound::try_finite(val).is_none()
             || val.checked_neg().and_then(Bound::try_finite).is_none()
         {
             self.mark_empty();
             return false;
         }
-        let Some(neg) = val.checked_neg() else {
-            self.mark_empty();
-            return false;
-        };
-        self.constrain_diff(0, idx, neg)
+        self.try_constrain_ge(clock, val) == DbmCloseOutcome::Closed
     }
 
     /// Reset 0-based clock `clock` to `0` (`x := x_0`), preserving closure in `O(n)`.
@@ -5260,6 +5460,76 @@ impl IntDbm {
         Self { dim: d, entries }
     }
 
+    fn try_delay_interval(&mut self, lo: i128, hi: Option<i128>) -> DbmCloseOutcome {
+        if self.is_empty() || !self.all_finite_in_range() {
+            self.mark_empty();
+            return DbmCloseOutcome::Empty;
+        }
+        if let Some(h) = hi
+            && lo > h
+        {
+            self.mark_empty();
+            return DbmCloseOutcome::Empty;
+        }
+        let Some(hi_b) = (match hi {
+            Some(h) => Bound::try_finite(h),
+            None => Some(Bound::INF),
+        }) else {
+            return DbmCloseOutcome::ArithmeticOverflow;
+        };
+        let Some(neg_lo) = lo.checked_neg().and_then(Bound::try_finite) else {
+            return DbmCloseOutcome::ArithmeticOverflow;
+        };
+        if Bound::try_finite(lo).is_none() {
+            return DbmCloseOutcome::ArithmeticOverflow;
+        }
+        let d = self.dim;
+        let mut work = self.clone();
+        for i in 1..d {
+            let Some(new_ub) = work.entries[i * d].checked_add(hi_b) else {
+                return DbmCloseOutcome::ArithmeticOverflow;
+            };
+            let Some(new_lb) = work.entries[i].checked_add(neg_lo) else {
+                return DbmCloseOutcome::ArithmeticOverflow;
+            };
+            work.entries[i * d] = new_ub;
+            work.entries[i] = new_lb;
+        }
+        match work.try_close() {
+            DbmCloseOutcome::Closed => {
+                self.entries = work.entries;
+                DbmCloseOutcome::Closed
+            }
+            DbmCloseOutcome::Empty => {
+                self.mark_empty();
+                DbmCloseOutcome::Empty
+            }
+            DbmCloseOutcome::ArithmeticOverflow => DbmCloseOutcome::ArithmeticOverflow,
+        }
+    }
+
+    fn try_delay_active_interval(
+        &mut self,
+        active: &[bool],
+        lo: i128,
+        hi: Option<i128>,
+    ) -> DbmCloseOutcome {
+        if active.len() != self.num_clocks() {
+            self.mark_empty();
+            return DbmCloseOutcome::Empty;
+        }
+        match self.try_delay_interval(lo, hi) {
+            DbmCloseOutcome::Closed => {}
+            other => return other,
+        }
+        for (c, &is_act) in active.iter().enumerate() {
+            if !is_act {
+                self.reset(c);
+            }
+        }
+        DbmCloseOutcome::Closed
+    }
+
     /// Exact discrete integer simultaneous delay `x'_i = x_i + d` for
     /// `d ∈ [lo, hi]` (with `hi == None` meaning `+∞`) on all clocks `1..=n`.
     ///
@@ -5267,45 +5537,14 @@ impl IntDbm {
     /// differences `x_i - x_j` stay invariant while `M'[i][0] = M[i][0] + hi`
     /// and `M'[0][i] = M[0][i] - lo`, preserving canonical closure directly.
     pub fn delay_interval(&mut self, lo: i128, hi: Option<i128>) -> bool {
-        if self.is_empty() || !self.all_finite_in_range() {
-            self.mark_empty();
-            return false;
-        }
-        if let Some(h) = hi
-            && lo > h
+        if Bound::try_finite(lo).is_none()
+            || lo.checked_neg().and_then(Bound::try_finite).is_none()
+            || hi.is_some_and(|h| Bound::try_finite(h).is_none())
         {
             self.mark_empty();
             return false;
         }
-        let Some(hi_b) = (match hi {
-            Some(h) => Bound::try_finite(h),
-            None => Some(Bound::INF),
-        }) else {
-            self.mark_empty();
-            return false;
-        };
-        let Some(neg_lo) = lo.checked_neg().and_then(Bound::try_finite) else {
-            self.mark_empty();
-            return false;
-        };
-        if Bound::try_finite(lo).is_none() {
-            self.mark_empty();
-            return false;
-        }
-        let d = self.dim;
-        for i in 1..d {
-            let Some(new_ub) = self.entries[i * d].checked_add(hi_b) else {
-                self.mark_empty();
-                return false;
-            };
-            let Some(new_lb) = self.entries[i].checked_add(neg_lo) else {
-                self.mark_empty();
-                return false;
-            };
-            self.entries[i * d] = new_ub;
-            self.entries[i] = new_lb;
-        }
-        self.close()
+        self.try_delay_interval(lo, hi) == DbmCloseOutcome::Closed
     }
 
     /// Exact discrete integer simultaneous delay on active clocks only; inactive
@@ -5400,7 +5639,7 @@ impl IntDbm {
         }
 
         let mut work = self.clone();
-        if !work.close() {
+        if work.try_close() != DbmCloseOutcome::Closed {
             return None;
         }
         let mut pt = Vec::with_capacity(n);
@@ -5708,21 +5947,50 @@ struct BranchWork {
     lru_actions: Vec<Option<LruStepAction>>,
 }
 
-impl BranchWork {
-    fn tighten_le(&mut self, dbm_idx: usize, val: i128) -> bool {
-        if !self.mid_dbm.constrain_le(dbm_idx, val) {
-            return false;
+struct BranchCollector {
+    branches: Vec<StepBranch>,
+    overflow: bool,
+}
+
+impl BranchCollector {
+    fn new() -> Self {
+        Self {
+            branches: Vec::new(),
+            overflow: false,
         }
-        self.guard_le[dbm_idx] = Some(self.guard_le[dbm_idx].map_or(val, |cur| cur.min(val)));
-        true
     }
 
-    fn tighten_ge(&mut self, dbm_idx: usize, val: i128) -> bool {
-        if !self.mid_dbm.constrain_ge(dbm_idx, val) {
-            return false;
+    fn push(&mut self, branch: StepBranch) {
+        self.branches.push(branch);
+    }
+
+    fn record_outcome(&mut self, outcome: DbmCloseOutcome) -> bool {
+        match outcome {
+            DbmCloseOutcome::Closed => true,
+            DbmCloseOutcome::Empty => false,
+            DbmCloseOutcome::ArithmeticOverflow => {
+                self.overflow = true;
+                false
+            }
         }
-        self.guard_ge[dbm_idx] = Some(self.guard_ge[dbm_idx].map_or(val, |cur| cur.max(val)));
-        true
+    }
+}
+
+impl BranchWork {
+    fn tighten_le(&mut self, dbm_idx: usize, val: i128) -> DbmCloseOutcome {
+        let outcome = self.mid_dbm.try_constrain_le(dbm_idx, val);
+        if outcome == DbmCloseOutcome::Closed {
+            self.guard_le[dbm_idx] = Some(self.guard_le[dbm_idx].map_or(val, |cur| cur.min(val)));
+        }
+        outcome
+    }
+
+    fn tighten_ge(&mut self, dbm_idx: usize, val: i128) -> DbmCloseOutcome {
+        let outcome = self.mid_dbm.try_constrain_ge(dbm_idx, val);
+        if outcome == DbmCloseOutcome::Closed {
+            self.guard_ge[dbm_idx] = Some(self.guard_ge[dbm_idx].map_or(val, |cur| cur.max(val)));
+        }
+        outcome
     }
 }
 
@@ -5746,15 +6014,19 @@ fn compute_single_step_branches(
     letter: &MonitorLetter,
     vis_mask: u8,
     is_initial: bool,
-) -> Vec<StepBranch> {
+) -> Option<Vec<StepBranch>> {
     if pre_dbm.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let n_dbm = program.num_dbm_clocks;
     let pre_active = pre_ctrl.dbm_active_flags(program);
     let mut mid_dbm = pre_dbm.clone();
-    if !is_initial && !mid_dbm.delay_active_interval(&pre_active, program.min_step_delay(), None) {
-        return Vec::new();
+    if !is_initial {
+        match mid_dbm.try_delay_active_interval(&pre_active, program.min_step_delay(), None) {
+            DbmCloseOutcome::Closed => {}
+            DbmCloseOutcome::Empty => return Some(Vec::new()),
+            DbmCloseOutcome::ArithmeticOverflow => return None,
+        }
     }
 
     let mut sources = vec![None; n_dbm];
@@ -5784,17 +6056,24 @@ fn compute_single_step_branches(
         letter,
         vis_mask,
     };
-    let mut out = Vec::new();
+    let mut out = BranchCollector::new();
     eval_nodes_dfs(&cx, 0, init_work, &mut out);
-    out
+    if out.overflow {
+        None
+    } else {
+        Some(out.branches)
+    }
 }
 
 fn eval_nodes_dfs(
     cx: &StepCx<'_>,
     node_idx: usize,
     mut work: BranchWork,
-    out: &mut Vec<StepBranch>,
+    out: &mut BranchCollector,
 ) {
+    if out.overflow {
+        return;
+    }
     if node_idx == cx.program.nodes.len() {
         // Apply deferred `Previous` updates for all visible streams.
         work.post_ctrl.prev_bits = work.next_prev_bits.clone();
@@ -5937,11 +6216,11 @@ fn eval_nodes_dfs(
             };
             let w128 = i128::from(*window);
             let mut in_win = work.clone();
-            if in_win.tighten_le(dbm_idx, w128) {
+            if out.record_outcome(in_win.tighten_le(dbm_idx, w128)) {
                 in_win.outputs[node_idx] = true;
                 eval_nodes_dfs(cx, node_idx + 1, in_win, out);
             }
-            if work.tighten_ge(dbm_idx, w128 + 1) {
+            if out.record_outcome(work.tighten_ge(dbm_idx, w128 + 1)) {
                 work.outputs[node_idx] = false;
                 eval_nodes_dfs(cx, node_idx + 1, work, out);
             }
@@ -6028,7 +6307,7 @@ fn branch_single_anchor_clock(
     clock_idx: usize,
     window: u64,
     mut work: BranchWork,
-    out: &mut Vec<StepBranch>,
+    out: &mut BranchCollector,
 ) {
     if !cx.pre_ctrl.clock_valid[clock_idx] {
         work.outputs[node_idx] = false;
@@ -6049,7 +6328,7 @@ fn branch_single_anchor_clock(
 
     // Branch 1: anchor stays within `[0, window]`.
     let mut keep = work.clone();
-    if keep.tighten_le(dbm_idx, w128) {
+    if out.record_outcome(keep.tighten_le(dbm_idx, w128)) {
         keep.post_ctrl.clock_valid[clock_idx] = true;
         keep.post_ctrl.clock_active[clock_idx] = true;
         keep.sources[dbm_idx] = Some(dbm_idx);
@@ -6059,7 +6338,7 @@ fn branch_single_anchor_clock(
     }
 
     // Branch 2: anchor expires (`>= window + 1`), permanently dead until next reset.
-    if work.tighten_ge(dbm_idx, w128 + 1) {
+    if out.record_outcome(work.tighten_ge(dbm_idx, w128 + 1)) {
         work.post_ctrl.clock_valid[clock_idx] = false;
         work.post_ctrl.clock_active[clock_idx] = false;
         work.sources[dbm_idx] = None;
@@ -6079,7 +6358,7 @@ fn branch_recency_buffer(
     slot_clocks: &[usize],
     push_n: usize,
     mut work: BranchWork,
-    out: &mut Vec<StepBranch>,
+    out: &mut BranchCollector,
 ) {
     let k_slots = slot_clocks.len();
     let Some(rec_idx) = cx.program.recency_node_map[node_idx] else {
@@ -6117,7 +6396,7 @@ fn branch_recency_buffer(
         if m_prime > 0 {
             let last_kept_clk = slot_clocks[m_prime - 1];
             if let Some(dbm_idx) = cx.program.clocks[last_kept_clk].dbm_index
-                && !br.tighten_le(dbm_idx, w128)
+                && !out.record_outcome(br.tighten_le(dbm_idx, w128))
             {
                 feasible = false;
             }
@@ -6134,7 +6413,7 @@ fn branch_recency_buffer(
         if feasible && m_prime < max_keep {
             let first_exp_clk = slot_clocks[m_prime];
             if let Some(dbm_idx) = cx.program.clocks[first_exp_clk].dbm_index
-                && !br.tighten_ge(dbm_idx, w128 + 1)
+                && !out.record_outcome(br.tighten_ge(dbm_idx, w128 + 1))
             {
                 feasible = false;
             }
@@ -6176,7 +6455,7 @@ fn branch_lru_register(
     slot_clocks: &[usize],
     reg_idx: usize,
     mut work: BranchWork,
-    out: &mut Vec<StepBranch>,
+    out: &mut BranchCollector,
 ) {
     let k_slots = slot_clocks.len();
     if k_slots == 0 {
@@ -6203,7 +6482,7 @@ fn branch_lru_register(
             if m_prime > 0 {
                 let last_clk = slot_clocks[m_prime - 1];
                 if let Some(dbm_idx) = cx.program.clocks[last_clk].dbm_index
-                    && !base.tighten_le(dbm_idx, w128)
+                    && !out.record_outcome(base.tighten_le(dbm_idx, w128))
                 {
                     feasible = false;
                 }
@@ -6219,7 +6498,7 @@ fn branch_lru_register(
             if feasible && m_prime < old_len {
                 let first_exp_clk = slot_clocks[m_prime];
                 if let Some(dbm_idx) = cx.program.clocks[first_exp_clk].dbm_index
-                    && !base.tighten_ge(dbm_idx, w128 + 1)
+                    && !out.record_outcome(base.tighten_ge(dbm_idx, w128 + 1))
                 {
                     feasible = false;
                 }
@@ -6365,8 +6644,11 @@ fn finalize_undecided_clocks_dfs(
     cx: &StepCx<'_>,
     clk_idx: usize,
     mut work: BranchWork,
-    out: &mut Vec<StepBranch>,
+    out: &mut BranchCollector,
 ) {
+    if out.overflow {
+        return;
+    }
     if clk_idx == cx.program.clocks.len() {
         let post_dbm = work.mid_dbm.apply_clock_map(&work.sources);
         if !post_dbm.is_empty() {
@@ -6401,14 +6683,14 @@ fn finalize_undecided_clocks_dfs(
     let w128 = i128::from(w);
 
     let mut stay = work.clone();
-    if stay.tighten_le(dbm_idx, w128) {
+    if out.record_outcome(stay.tighten_le(dbm_idx, w128)) {
         stay.post_ctrl.clock_active[clk_idx] = true;
         stay.sources[dbm_idx] = Some(dbm_idx);
         stay.clock_decided[dbm_idx] = true;
         finalize_undecided_clocks_dfs(cx, clk_idx + 1, stay, out);
     }
 
-    if work.tighten_ge(dbm_idx, w128 + 1) {
+    if out.record_outcome(work.tighten_ge(dbm_idx, w128 + 1)) {
         work.post_ctrl.clock_active[clk_idx] = false;
         if meta.role != ClockRole::StreamPrevious {
             work.post_ctrl.clock_valid[clk_idx] = false;
@@ -6715,9 +6997,11 @@ impl MonitorZoneGraph {
                 continue;
             }
             for &vis_mask in &letter.allowed_vis_masks {
-                let branches = compute_single_step_branches(
+                let Some(branches) = compute_single_step_branches(
                     program, &init_ctrl, &init_dbm, letter, vis_mask, true,
-                );
+                ) else {
+                    return Err("DBM arithmetic overflow during initial zone expansion".to_string());
+                };
                 for br in branches {
                     if arena.len() >= config.max_zones {
                         return Err(format!(
@@ -6769,9 +7053,11 @@ impl MonitorZoneGraph {
                     continue;
                 }
                 for &vis_mask in &letter.allowed_vis_masks {
-                    let branches = compute_single_step_branches(
+                    let Some(branches) = compute_single_step_branches(
                         program, &pre_ctrl, &pre_dbm, letter, vis_mask, false,
-                    );
+                    ) else {
+                        return Err("DBM arithmetic overflow during zone search".to_string());
+                    };
                     for br in branches {
                         let (l_step, u_step) = compute_single_step_delay_bounds(
                             program,
@@ -6949,9 +7235,14 @@ impl MonitorZoneGraph {
                 continue;
             }
             for &vis_mask in &letter.allowed_vis_masks {
-                let branches = compute_single_step_branches(
+                let Some(branches) = compute_single_step_branches(
                     program, &init_ctrl, &init_dbm, letter, vis_mask, true,
-                );
+                ) else {
+                    return MonitorSearchResult::ResourceCapped {
+                        reason: "DBM arithmetic overflow during initial terminal check".to_string(),
+                        explored_zones: self.explored_zones,
+                    };
+                };
                 for br in branches {
                     if is_terminal_bad(letter.id, vis_mask, &br.outputs) {
                         let lru_choices = br
@@ -6990,9 +7281,14 @@ impl MonitorZoneGraph {
                     continue;
                 }
                 for &vis_mask in &letter.allowed_vis_masks {
-                    let branches = compute_single_step_branches(
+                    let Some(branches) = compute_single_step_branches(
                         program, &pre.ctrl, &pre.dbm, letter, vis_mask, false,
-                    );
+                    ) else {
+                        return MonitorSearchResult::ResourceCapped {
+                            reason: "DBM arithmetic overflow during terminal check".to_string(),
+                            explored_zones: self.explored_zones,
+                        };
+                    };
                     for br in branches {
                         if is_terminal_bad(letter.id, vis_mask, &br.outputs) {
                             let (l_step, u_step) = compute_single_step_delay_bounds(
@@ -7107,9 +7403,14 @@ pub fn check_monitor_reachability(
     // Seed step 0 (empty history -> first event, zero preceding delay).
     for letter in alphabet {
         for &vis_mask in &letter.allowed_vis_masks {
-            let branches = compute_single_step_branches(
+            let Some(branches) = compute_single_step_branches(
                 program, &init_ctrl, &init_dbm, letter, vis_mask, true,
-            );
+            ) else {
+                return MonitorSearchResult::ResourceCapped {
+                    reason: "DBM arithmetic overflow during initial zone expansion".to_string(),
+                    explored_zones: arena.len(),
+                };
+            };
             for br in branches {
                 let lru_choices = br
                     .lru_actions
@@ -7180,9 +7481,14 @@ pub fn check_monitor_reachability(
 
         for letter in alphabet {
             for &vis_mask in &letter.allowed_vis_masks {
-                let branches = compute_single_step_branches(
+                let Some(branches) = compute_single_step_branches(
                     program, &pre_ctrl, &pre_dbm, letter, vis_mask, false,
-                );
+                ) else {
+                    return MonitorSearchResult::ResourceCapped {
+                        reason: "DBM arithmetic overflow during zone search".to_string(),
+                        explored_zones: arena.len(),
+                    };
+                };
                 for br in branches {
                     let (l_step, u_step) = compute_single_step_delay_bounds(
                         program,
@@ -7875,7 +8181,7 @@ fn close_and_validate_zones(
                 return None;
             }
             let mut dbm = raw_dbm.clone();
-            if !dbm.close() {
+            if dbm.try_close() != DbmCloseOutcome::Closed {
                 return None;
             }
             closed_vec.push(dbm);
@@ -7902,15 +8208,17 @@ fn verify_zone_history_closure(
         for &vis_mask in &letter.allowed_vis_masks {
             let branches = compute_single_step_branches(
                 program, &init_ctrl, &init_dbm, letter, vis_mask, true,
-            );
+            )?;
             for br in branches {
                 if letter.can_be_terminal {
                     seen.insert((letter.id, vis_mask, br.outputs));
                 }
                 if letter.can_be_history {
                     let mut post = br.post_dbm;
-                    if !post.close() {
-                        continue;
+                    match post.try_close() {
+                        DbmCloseOutcome::Closed => {}
+                        DbmCloseOutcome::Empty => continue,
+                        DbmCloseOutcome::ArithmeticOverflow => return None,
                     }
                     if !zone_is_subsumed(&closed_zones, &br.post_ctrl, &post) {
                         return None;
@@ -7925,15 +8233,17 @@ fn verify_zone_history_closure(
             for letter in alphabet {
                 for &vis_mask in &letter.allowed_vis_masks {
                     let branches =
-                        compute_single_step_branches(program, ctrl, dbm, letter, vis_mask, false);
+                        compute_single_step_branches(program, ctrl, dbm, letter, vis_mask, false)?;
                     for br in branches {
                         if letter.can_be_terminal {
                             seen.insert((letter.id, vis_mask, br.outputs));
                         }
                         if letter.can_be_history {
                             let mut post = br.post_dbm;
-                            if !post.close() {
-                                continue;
+                            match post.try_close() {
+                                DbmCloseOutcome::Closed => {}
+                                DbmCloseOutcome::Empty => continue,
+                                DbmCloseOutcome::ArithmeticOverflow => return None,
                             }
                             if !zone_is_subsumed(&closed_zones, &br.post_ctrl, &post) {
                                 return None;
@@ -7971,17 +8281,21 @@ pub fn verify_zone_invariant(
 
     for letter in alphabet {
         for &vis_mask in &letter.allowed_vis_masks {
-            let branches = compute_single_step_branches(
+            let Some(branches) = compute_single_step_branches(
                 program, &init_ctrl, &init_dbm, letter, vis_mask, true,
-            );
+            ) else {
+                return false;
+            };
             for br in branches {
                 if letter.can_be_terminal && is_terminal_bad(letter.id, vis_mask, &br.outputs) {
                     return false;
                 }
                 if letter.can_be_history {
                     let mut post = br.post_dbm.clone();
-                    if !post.close() {
-                        continue;
+                    match post.try_close() {
+                        DbmCloseOutcome::Closed => {}
+                        DbmCloseOutcome::Empty => continue,
+                        DbmCloseOutcome::ArithmeticOverflow => return false,
                     }
                     if !zone_is_subsumed(&closed_zones, &br.post_ctrl, &post) {
                         return false;
@@ -7995,8 +8309,11 @@ pub fn verify_zone_invariant(
         for dbm in zones {
             for letter in alphabet {
                 for &vis_mask in &letter.allowed_vis_masks {
-                    let branches =
-                        compute_single_step_branches(program, ctrl, dbm, letter, vis_mask, false);
+                    let Some(branches) =
+                        compute_single_step_branches(program, ctrl, dbm, letter, vis_mask, false)
+                    else {
+                        return false;
+                    };
                     for br in branches {
                         if letter.can_be_terminal
                             && is_terminal_bad(letter.id, vis_mask, &br.outputs)
@@ -8005,8 +8322,10 @@ pub fn verify_zone_invariant(
                         }
                         if letter.can_be_history {
                             let mut post = br.post_dbm.clone();
-                            if !post.close() {
-                                continue;
+                            match post.try_close() {
+                                DbmCloseOutcome::Closed => {}
+                                DbmCloseOutcome::Empty => continue,
+                                DbmCloseOutcome::ArithmeticOverflow => return false,
                             }
                             if !zone_is_subsumed(&closed_zones, &br.post_ctrl, &post) {
                                 return false;
@@ -10563,5 +10882,171 @@ mod tests {
             "OtherPresent remains feasible while untracked narrow closed enum retains `high`"
         );
         Ok(())
+    }
+
+    #[test]
+    fn r2_05_dbm_try_close_distinguishes_overflow_from_emptiness() {
+        // Professor R2-05 fixture: satisfiable DBM whose canonical closure D[0,2] overflows i128.
+        let mut dbm = IntDbm::unconstrained(2);
+        dbm.set(0, 1, Bound::finite(Bound::MAX_FINITE));
+        dbm.set(1, 2, Bound::finite(Bound::MAX_FINITE));
+        assert_eq!(dbm.try_close(), DbmCloseOutcome::ArithmeticOverflow);
+        assert!(!dbm.is_empty());
+        assert_eq!(dbm.get(0, 2), Bound::INF);
+        assert!(!dbm.close());
+        assert!(!dbm.is_empty());
+        assert_eq!(dbm.get(0, 1), Bound::finite(Bound::MAX_FINITE));
+        assert_eq!(dbm.get(1, 2), Bound::finite(Bound::MAX_FINITE));
+
+        // Exact boundary overflow at `MAX_FINITE + 1 == i128::MAX` and `MIN_FINITE - 1`.
+        let mut hi_edge = IntDbm::unconstrained(2);
+        hi_edge.set(0, 1, Bound::finite(Bound::MAX_FINITE));
+        hi_edge.set(1, 2, Bound::finite(1));
+        assert_eq!(hi_edge.try_close(), DbmCloseOutcome::ArithmeticOverflow);
+        assert!(!hi_edge.is_empty());
+
+        let mut lo_edge = IntDbm::unconstrained(2);
+        lo_edge.set(0, 1, Bound::finite(Bound::MIN_FINITE));
+        lo_edge.set(1, 2, Bound::finite(-1));
+        assert_eq!(lo_edge.try_close(), DbmCloseOutcome::ArithmeticOverflow);
+        assert!(!lo_edge.is_empty());
+
+        // Positive diagonal entries remain untouched on `ArithmeticOverflow`.
+        let mut pos_diag = IntDbm::unconstrained(2);
+        pos_diag.set(0, 0, Bound::finite(7));
+        pos_diag.set(0, 1, Bound::finite(Bound::MAX_FINITE));
+        pos_diag.set(1, 2, Bound::finite(Bound::MAX_FINITE));
+        assert_eq!(pos_diag.try_close(), DbmCloseOutcome::ArithmeticOverflow);
+        assert_eq!(pos_diag.get(0, 0), Bound::finite(7));
+        assert!(!pos_diag.is_empty());
+
+        // Redundant overflowing path with tighter existing finite bound closes cleanly.
+        let mut redundant = IntDbm::unconstrained(2);
+        redundant.set(0, 1, Bound::finite(Bound::MAX_FINITE));
+        redundant.set(1, 2, Bound::finite(Bound::MAX_FINITE));
+        redundant.set(0, 2, Bound::finite(10));
+        assert_eq!(redundant.try_close(), DbmCloseOutcome::Closed);
+        assert!(!redundant.is_empty());
+        assert_eq!(redundant.get(0, 2), Bound::finite(10));
+
+        // Intermediate overflowing path (k = 1) subsequently tightened by shorter path (k = 3).
+        let mut tightened = IntDbm::unconstrained(3);
+        tightened.set(0, 1, Bound::finite(Bound::MAX_FINITE));
+        tightened.set(1, 2, Bound::finite(Bound::MAX_FINITE));
+        tightened.set(0, 3, Bound::finite(4));
+        tightened.set(3, 2, Bound::finite(6));
+        assert_eq!(tightened.try_close(), DbmCloseOutcome::Closed);
+        assert_eq!(tightened.get(0, 2), Bound::finite(10));
+
+        // Large negative cycle overflowing i128 is detected as Empty.
+        let mut neg_cycle = IntDbm::unconstrained(1);
+        neg_cycle.set(0, 1, Bound::finite(Bound::MIN_FINITE));
+        neg_cycle.set(1, 0, Bound::finite(Bound::MIN_FINITE));
+        assert_eq!(neg_cycle.try_close(), DbmCloseOutcome::Empty);
+        assert!(neg_cycle.is_empty());
+
+        // Negative cycle takes precedence over an unrelated overflowing path.
+        let mut neg_and_overflow = IntDbm::unconstrained(3);
+        neg_and_overflow.set(0, 1, Bound::finite(Bound::MAX_FINITE));
+        neg_and_overflow.set(1, 2, Bound::finite(Bound::MAX_FINITE));
+        neg_and_overflow.set(2, 3, Bound::finite(-1));
+        neg_and_overflow.set(3, 2, Bound::finite(-1));
+        assert_eq!(neg_and_overflow.try_close(), DbmCloseOutcome::Empty);
+        assert!(neg_and_overflow.is_empty());
+
+        // Incremental `constrain_diff` and `delay_interval` preserve non-emptiness on overflow.
+        let mut cd = IntDbm::unconstrained(2);
+        assert!(cd.constrain_diff(0, 1, Bound::MAX_FINITE));
+        assert!(!cd.constrain_diff(1, 2, Bound::MAX_FINITE));
+        assert!(!cd.is_empty());
+        assert_eq!(cd.get(1, 2), Bound::INF);
+        assert_eq!(cd.get(0, 2), Bound::INF);
+
+        let mut dl = IntDbm::unconstrained(1);
+        assert!(dl.constrain_ge(0, Bound::MAX_FINITE));
+        assert!(!dl.delay_interval(1, None));
+        assert!(!dl.is_empty());
+        assert_eq!(dl.lower_bound(0), Some(Bound::MAX_FINITE));
+    }
+
+    #[test]
+    fn r2_05_wide_int_boundary_and_ordering_sanity() {
+        for v in [
+            0i128,
+            1,
+            -1,
+            i128::MAX,
+            i128::MIN,
+            Bound::MAX_FINITE,
+            Bound::MIN_FINITE,
+        ] {
+            let w = WideInt::from_i128(v);
+            assert_eq!(w.to_i128(), Some(v));
+            assert_eq!(w.is_neg(), v < 0);
+        }
+
+        let max_w = WideInt::from_i128(i128::MAX);
+        let one_w = WideInt::from_i128(1);
+        let neg_one_w = WideInt::from_i128(-1);
+        let min_w = WideInt::from_i128(i128::MIN);
+
+        let above_max = max_w.checked_add(one_w).expect("i128::MAX + 1 fits");
+        assert_eq!(above_max.to_i128(), None);
+        assert!(!above_max.is_neg());
+        assert!(above_max > max_w);
+        assert_eq!(above_max.checked_add(neg_one_w), Some(max_w));
+
+        let below_min = min_w.checked_add(neg_one_w).expect("i128::MIN - 1 fits");
+        assert_eq!(below_min.to_i128(), None);
+        assert!(below_min.is_neg());
+        assert!(below_min < min_w);
+        assert_eq!(below_min.checked_add(one_w), Some(min_w));
+
+        let ordered = [
+            WideInt {
+                hi: -2,
+                lo: u128::MAX,
+            },
+            WideInt { hi: -1, lo: 0 },
+            min_w,
+            WideInt::from_i128(-2),
+            neg_one_w,
+            WideInt::ZERO,
+            one_w,
+            max_w,
+            WideInt { hi: 1, lo: 0 },
+        ];
+        for pair in ordered.windows(2) {
+            assert!(pair[0] < pair[1], "{:?} < {:?} failed", pair[0], pair[1]);
+        }
+
+        // Carry into `i128::MIN + (-1) + 1 == i128::MIN` must not spuriously overflow.
+        assert_eq!(
+            WideInt {
+                hi: i128::MIN,
+                lo: 1,
+            }
+            .checked_add(neg_one_w),
+            Some(WideInt {
+                hi: i128::MIN,
+                lo: 0,
+            })
+        );
+        assert_eq!(
+            WideInt {
+                hi: i128::MIN,
+                lo: 0,
+            }
+            .checked_add(neg_one_w),
+            None
+        );
+        assert_eq!(
+            WideInt {
+                hi: i128::MAX,
+                lo: u128::MAX,
+            }
+            .checked_add(one_w),
+            None
+        );
     }
 }

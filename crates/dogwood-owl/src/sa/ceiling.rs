@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
-use cedar_policy::{Policy, PolicySet, Schema};
+use cedar_policy::{Policy, PolicySet, RequestEnv, Schema};
 use cedar_policy_core::ast::{
     BinaryOp, BorrowedRestrictedExpr, EntityType, EntityUID, Expr, ExprKind, Literal,
     Policy as CorePolicy, UnaryOp, Var,
@@ -14,32 +14,49 @@ use cedar_policy_core::validator::ValidatorSchema;
 use cedar_policy_core::validator::types::{EntityKind, EntityLUB, Type};
 use dogwood_symcc::{DecisionMode, Error, RequestEnvSummary, Result};
 
-use super::types::{AccessSummaryResult, SigmaKind, TOP_LABEL};
+use super::static_lattice::policy_matches_env;
+use super::types::{AccessSummaryResult, CubeStatus, SigmaKind, TOP_LABEL};
 
 const MAX_GUARD_NODES: usize = 4096;
 
 /// 控制 Cedar `permit` 红线策略导出行为的显式选项。
+///
+/// 导出的全历史过近似保证 `Allow(P) => Allow(ceiling)` 建立在 `TypedImageDomain`
+/// （实体存储满足 Schema 必填属性约束）之上；若策略对 Schema 必填实体属性执行 `has`
+/// 存在性检查（记录于 `AccessSummaryResult::required_entity_attr_has_tests`），
+/// 缺失或裸作用域实体存储（如 `Entities::empty()`）上的 `has` 返回 `false` 而不报错，
+/// `TypedImageDomain` 下的 UNSAT 剪枝不覆盖此类分支。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CeilingExportOptions {
     /// 是否丢弃立方体中的 `temporal_predicates` 以导出静态过近似红线（默认 `false`）。
     pub project_temporal: bool,
     /// 是否允许导出依赖非空 `single_parent_axioms` 的摘要，并在文档头部追加显式 `// ASSUMPTION` 注释（默认 `false`）。
     pub allow_single_parent_axioms: bool,
+    /// 是否要求导出结果对缺失/裸作用域部分实体存储（如 `Entities::empty()`）保持健全（默认 `false`）。
+    ///
+    /// 启用后，凡 `required_entity_attr_has_tests` 非空的摘要均返回 [`Error::InvalidArgs`]；
+    /// 关闭时在文档头部写入 `// DOMAIN-NOTE (TypedImageDomain only)` 注释标明该前提。
+    pub require_partial_store_soundness: bool,
 }
 
 /// 使用显式 [`CeilingExportOptions`] 与可选 [`Schema`] 将全历史访问摘要导出为标准 Cedar `permit` 红线策略文档。
 ///
-/// 强制校验全历史过近似前置条件（`Allow(P) => Allow(ceiling)`）：
+/// 强制校验 `TypedImageDomain` 下的全历史过近似前置条件（`Allow(P) => Allow(ceiling)`）：
 /// - 拒绝 `SigmaKind::Zero`（仅覆盖零长空历史）；
-/// - 拒绝 `proof_scope` 为 `Some(scope)` 且 `!scope.is_unbounded_global_proof()` 的有界、缩域或契约过近似摘要；
+/// - 拒绝 `proof_scope` 为 `Some(scope)` 且 `!scope.is_unbounded_global_proof()` 的有界、缩域、物理历史受限或契约过近似摘要；
+/// - 拒绝 `proof_scope` 为 `None` 的约束性或空摘要，仅放行截断后保留无约束 `BudgetCappedOverApprox` `TOP` 立方体的语法平凡过近似；
 /// - 拒绝包含非空 `single_parent_axioms` 的摘要，除非 `options.allow_single_parent_axioms == true`
 ///   （启用后在文档头部显式写入 `// ASSUMPTION (single-parent): ...` 注释）；
+/// - 对 `required_entity_attr_has_tests` 非空的摘要：当 `options.require_partial_store_soundness == true`
+///   时返回 [`Error::InvalidArgs`]，否则在文档头部写入 `// DOMAIN-NOTE (TypedImageDomain only)` 注释，
+///   提示 `TypedImageDomain` 的 UNSAT 剪枝不保证覆盖裸作用域或空实体存储（`Entities::empty()`）；
 /// - 当 `options.project_temporal == false` 且任意立方体包含非空 `temporal_predicates` 时返回 [`Error::InvalidArgs`]；
 /// - 若任意非 `"action"`、非 `TOP` 静态谓词键缺少有效的 `static_cedar_exprs` 映射，返回 [`Error::InvalidArgs`]。
 ///
-/// 在 [`DecisionMode::HostStrict`]（或 `proof_scope` 为 `None` 的保守默认口径）下，按语法树布尔极性递归合成
-/// `has` 存在性守卫：正极性原子生成 `(base has attr) && atom`，负极性原子将 `has` 置于否定内侧生成
-/// `!((base has attr) && atom)`，使缺失实体或缺失可选属性在否定作用域下保守放宽为 `true` 且零运行时报错。
+/// 在 [`DecisionMode::HostStrict`]（或语法 `TOP` 摘要 `proof_scope` 为 `None` 的保守默认口径）下，
+/// 对保留立方体按语法树布尔极性递归合成 `has` 存在性守卫：正极性原子生成 `(base has attr) && atom`，
+/// 负极性原子将 `has` 置于否定内侧生成 `!((base has attr) && atom)`，避免保留立方体因缺失实体或可选属性报错；
+/// 该重写仅作用于保留立方体，不恢复因策略对 Schema 必填实体属性执行 `has` 检查而在 `TypedImageDomain` 下已被 UNSAT 剪除的区域。
 /// 返回前通过 [`PolicySet::from_str`] 自校验，失败映射为 [`Error::DogwoodFrontend`]。
 pub fn export_ceiling_with_options(
     results: &[AccessSummaryResult],
@@ -49,10 +66,11 @@ pub fn export_ceiling_with_options(
     export_ceiling_impl(results, schema.map(|s| s.as_ref()), options)
 }
 
-/// 将无时序条件的全历史访问摘要（`Sigma_may` 或纯 Cedar `Sigma_cond`）导出为标准 Cedar `permit` 红线策略文档。
+/// 将无时序条件的全历史访问摘要（`Sigma_may` 或纯 Cedar `Sigma_cond`）导出为标准 Cedar `permit` 红线策略文档（`TypedImageDomain` 口径）。
 ///
-/// 拒绝 `SigmaKind::Zero`、非无界全域 `proof_scope`、非空 `single_parent_axioms` 以及含非空 `temporal_predicates` 的立方体；
-/// 若需显式放宽时序条件或携带单亲前提导出，请改用 [`export_static_projection_ceiling`] 或 [`export_ceiling_with_options`]。
+/// 拒绝 `SigmaKind::Zero`、非无界全域 `proof_scope`、非语法 `TOP` 的缺失 `proof_scope`、非空 `single_parent_axioms` 以及含非空 `temporal_predicates` 的立方体；
+/// 若策略对 Schema 必填实体属性执行 `has` 检查，默认写入 `// DOMAIN-NOTE (TypedImageDomain only)` 注释而不保证覆盖 `Entities::empty()`；
+/// 若需显式放宽时序条件、携带单亲前提或启用 `require_partial_store_soundness`，请改用 [`export_static_projection_ceiling`] 或 [`export_ceiling_with_options`]。
 /// 返回前通过 `PolicySet` 解析自校验，失败映射为 [`Error::DogwoodFrontend`]。
 pub fn export_ceiling(results: &[AccessSummaryResult]) -> Result<String> {
     export_ceiling_with_options(results, None, CeilingExportOptions::default())
@@ -65,6 +83,9 @@ pub fn export_ceiling(results: &[AccessSummaryResult]) -> Result<String> {
 /// - 对于 `Entity`，首次属性读取仍保留极性敏感 `has` 守卫以防实体缺席 `Entities` 触发 `EntityDoesNotExist` 级联拒绝，
 ///   同一实体经正极性 `has` / `hasTag` 证明存在后的其余必选属性省略 `has` 守卫；
 /// - 所有可选属性始终保留显式短路 `has` 守卫。
+///
+/// 若原策略对 Schema 必填实体属性执行 `has` 检查，部分/空实体存储健全性仍受 `required_entity_attr_has_tests` 侧条件约束，
+/// 默认在文档头部追加 `// DOMAIN-NOTE (TypedImageDomain only)` 注释。
 pub fn export_ceiling_with_schema(
     results: &[AccessSummaryResult],
     schema: &Schema,
@@ -74,10 +95,10 @@ pub fn export_ceiling_with_schema(
 
 /// 将全历史访问摘要（`Sigma_may` 或 `Sigma_cond`）导出为安全的静态过近似 Cedar `permit` 红线策略文档。
 ///
-/// 拒绝 `SigmaKind::Zero`、非无界全域 `proof_scope` 与未显式授权的 `single_parent_axioms`。
+/// 拒绝 `SigmaKind::Zero`、非无界全域 `proof_scope`、非语法 `TOP` 的缺失 `proof_scope` 与未显式授权的 `single_parent_axioms`。
 /// 对于携带 `temporal_predicates` 的立方体，丢弃时序合取项仅放宽 `permit` 覆盖面
-/// （恒保持 `Allow(P) => Allow(ceiling)`），并在对应 `permit` 上方附带
-/// `// temporal guard over-approximated: ...` 注释。返回前通过 [`PolicySet::from_str`] 自校验。
+/// （在 `TypedImageDomain` 下恒保持 `Allow(P) => Allow(ceiling)`；若含 `required_entity_attr_has_tests` 则附加 `DOMAIN-NOTE` 注释），
+/// 并在对应 `permit` 上方附带 `// temporal guard over-approximated: ...` 注释。返回前通过 [`PolicySet::from_str`] 自校验。
 pub fn export_static_projection_ceiling(results: &[AccessSummaryResult]) -> Result<String> {
     export_ceiling_with_options(
         results,
@@ -85,17 +106,18 @@ pub fn export_static_projection_ceiling(results: &[AccessSummaryResult]) -> Resu
         CeilingExportOptions {
             project_temporal: true,
             allow_single_parent_axioms: false,
+            require_partial_store_soundness: false,
         },
     )
 }
 
 /// 使用给定 Cedar [`Schema`] 将全历史访问摘要（`Sigma_may` 或 `Sigma_cond`）导出为安全的静态过近似 `permit` 红线策略文档。
 ///
-/// 拒绝 `SigmaKind::Zero`、非无界全域 `proof_scope` 与未显式授权的 `single_parent_axioms`。
+/// 拒绝 `SigmaKind::Zero`、非无界全域 `proof_scope`、非语法 `TOP` 的缺失 `proof_scope` 与未显式授权的 `single_parent_axioms`。
 /// 对于携带 `temporal_predicates` 的立方体，丢弃时序合取项仅放宽 `permit` 覆盖面
-/// （恒保持 `Allow(P) => Allow(ceiling)`），并在对应 `permit` 上方附带
-/// `// temporal guard over-approximated: ...` 注释；同时依据 `schema` 的精确 `is_required`
-/// 元数据省略可证明必选属性的冗余 `has` 守卫。返回前通过 [`PolicySet::from_str`] 自校验。
+/// （在 `TypedImageDomain` 下恒保持 `Allow(P) => Allow(ceiling)`；若含 `required_entity_attr_has_tests` 则附加 `DOMAIN-NOTE` 注释），
+/// 并在对应 `permit` 上方附带 `// temporal guard over-approximated: ...` 注释；同时依据 `schema` 的精确 `is_required`
+/// 元数据省略保留立方体中可证明必选属性的冗余 `has` 守卫。返回前通过 [`PolicySet::from_str`] 自校验。
 pub fn export_static_projection_ceiling_with_schema(
     results: &[AccessSummaryResult],
     schema: &Schema,
@@ -106,6 +128,7 @@ pub fn export_static_projection_ceiling_with_schema(
         CeilingExportOptions {
             project_temporal: true,
             allow_single_parent_axioms: false,
+            require_partial_store_soundness: false,
         },
     )
 }
@@ -777,6 +800,238 @@ fn guard_bool(
     }
 }
 
+fn expr_stays_in_context_records(expr: &Expr, env: &SchemaEnv<'_>) -> bool {
+    match expr.expr_kind() {
+        ExprKind::Var(Var::Context) | ExprKind::Record(_) => true,
+        ExprKind::GetAttr { expr: base, .. } => {
+            matches!(env.infer_type(expr), Some(Type::Record { .. }))
+                && expr_stays_in_context_records(base, env)
+        }
+        _ => false,
+    }
+}
+
+fn record_required_entity_has(
+    base: &Expr,
+    attr: &str,
+    schema: &ValidatorSchema,
+    schema_env: Option<&SchemaEnv<'_>>,
+    all_required_attrs: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    if matches!(
+        base.expr_kind(),
+        ExprKind::Var(Var::Context) | ExprKind::Record(_)
+    ) {
+        return;
+    }
+    let is_required_entity_attr = if let ExprKind::Lit(Literal::EntityUID(uid)) = base.expr_kind() {
+        schema
+            .get_entity_type(uid.entity_type())
+            .and_then(|et| et.attr(attr))
+            .is_some_and(|a| a.is_required)
+    } else if let Some(env) = schema_env
+        && let Some(base_ty) = env.infer_type(base)
+    {
+        match base_ty {
+            Type::Record { .. } if expr_stays_in_context_records(base, env) => false,
+            Type::Entity(EntityKind::Entity(lub)) => match lub.get_single_entity() {
+                Some(ety) => schema
+                    .get_entity_type(ety)
+                    .and_then(|et| et.attr(attr))
+                    .is_some_and(|a| a.is_required),
+                None => all_required_attrs.contains(attr),
+            },
+            _ => all_required_attrs.contains(attr),
+        }
+    } else {
+        all_required_attrs.contains(attr)
+    };
+    if is_required_entity_attr {
+        out.insert(format!("{base} has {attr}"));
+    }
+}
+
+fn walk_expr_for_required_entity_has(
+    expr: &Expr,
+    schema: &ValidatorSchema,
+    schema_env: Option<&SchemaEnv<'_>>,
+    all_required_attrs: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    match expr.expr_kind() {
+        ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Slot(_) | ExprKind::Unknown(_) => {}
+        ExprKind::If {
+            test_expr,
+            then_expr,
+            else_expr,
+        } => {
+            walk_expr_for_required_entity_has(
+                test_expr,
+                schema,
+                schema_env,
+                all_required_attrs,
+                out,
+            );
+            walk_expr_for_required_entity_has(
+                then_expr,
+                schema,
+                schema_env,
+                all_required_attrs,
+                out,
+            );
+            walk_expr_for_required_entity_has(
+                else_expr,
+                schema,
+                schema_env,
+                all_required_attrs,
+                out,
+            );
+        }
+        ExprKind::And { left, right } | ExprKind::Or { left, right } => {
+            walk_expr_for_required_entity_has(left, schema, schema_env, all_required_attrs, out);
+            walk_expr_for_required_entity_has(right, schema, schema_env, all_required_attrs, out);
+        }
+        ExprKind::UnaryApp { arg, .. } => {
+            walk_expr_for_required_entity_has(arg, schema, schema_env, all_required_attrs, out);
+        }
+        ExprKind::BinaryApp { arg1, arg2, .. } => {
+            walk_expr_for_required_entity_has(arg1, schema, schema_env, all_required_attrs, out);
+            walk_expr_for_required_entity_has(arg2, schema, schema_env, all_required_attrs, out);
+        }
+        ExprKind::ExtensionFunctionApp { args, .. } => {
+            for arg in args.iter() {
+                walk_expr_for_required_entity_has(arg, schema, schema_env, all_required_attrs, out);
+            }
+        }
+        ExprKind::GetAttr { expr: base, .. }
+        | ExprKind::Like { expr: base, .. }
+        | ExprKind::Is { expr: base, .. } => {
+            walk_expr_for_required_entity_has(base, schema, schema_env, all_required_attrs, out);
+        }
+        ExprKind::HasAttr { expr: base, attr } => {
+            walk_expr_for_required_entity_has(base, schema, schema_env, all_required_attrs, out);
+            record_required_entity_has(
+                base,
+                attr.as_str(),
+                schema,
+                schema_env,
+                all_required_attrs,
+                out,
+            );
+        }
+        ExprKind::ExtHasAttr { expr: base, attrs } => {
+            walk_expr_for_required_entity_has(base, schema, schema_env, all_required_attrs, out);
+            let mut cur = base.as_ref().clone();
+            record_required_entity_has(
+                &cur,
+                attrs.head.as_str(),
+                schema,
+                schema_env,
+                all_required_attrs,
+                out,
+            );
+            cur = Expr::get_attr(cur, attrs.head.as_str().into());
+            for next_attr in &attrs.tail {
+                record_required_entity_has(
+                    &cur,
+                    next_attr.as_str(),
+                    schema,
+                    schema_env,
+                    all_required_attrs,
+                    out,
+                );
+                cur = Expr::get_attr(cur, next_attr.as_str().into());
+            }
+        }
+        ExprKind::Set(elems) => {
+            for elem in elems.iter() {
+                walk_expr_for_required_entity_has(
+                    elem,
+                    schema,
+                    schema_env,
+                    all_required_attrs,
+                    out,
+                );
+            }
+        }
+        ExprKind::Record(fields) => {
+            for val in fields.values() {
+                walk_expr_for_required_entity_has(val, schema, schema_env, all_required_attrs, out);
+            }
+        }
+    }
+}
+
+fn collect_required_entity_attr_has_tests_impl(
+    policies: &PolicySet,
+    schema: &ValidatorSchema,
+    env: Option<&RequestEnv>,
+) -> Vec<String> {
+    let mut all_required_attrs: BTreeSet<String> = BTreeSet::new();
+    for ety in schema.entity_types() {
+        for (attr_name, attr_ty) in ety.attributes().iter() {
+            if attr_ty.is_required {
+                all_required_attrs.insert(attr_name.to_string());
+            }
+        }
+    }
+    if all_required_attrs.is_empty() {
+        return Vec::new();
+    }
+    let schema_env = env.map(|req_env| {
+        let summary = RequestEnvSummary::from(req_env);
+        SchemaEnv::from_summary(schema, &summary)
+    });
+    let mut out = BTreeSet::new();
+    for policy in policies.policies() {
+        let core_policy: &CorePolicy = policy.as_ref();
+        if let Some(req_env) = env
+            && !policy_matches_env(schema, req_env, core_policy)
+        {
+            continue;
+        }
+        if let Some(cond) = core_policy.non_scope_constraints() {
+            walk_expr_for_required_entity_has(
+                cond,
+                schema,
+                schema_env.as_ref(),
+                &all_required_attrs,
+                &mut out,
+            );
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// 收集策略集中对 Schema 必填实体属性执行 `has` / 嵌套 `has` 检查的去重排序表达式摘要（R2-07）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn collect_required_entity_attr_has_tests(
+    policies: &PolicySet,
+    schema: &ValidatorSchema,
+) -> Vec<String> {
+    collect_required_entity_attr_has_tests_impl(policies, schema, None)
+}
+
+/// 针对单个 [`RequestEnv`] 收集适用策略中对 Schema 必填实体属性执行 `has` 检查的去重排序表达式摘要（R2-07）。
+pub(crate) fn collect_required_entity_attr_has_tests_for_env(
+    policies: &PolicySet,
+    schema: &ValidatorSchema,
+    env: &RequestEnv,
+) -> Vec<String> {
+    collect_required_entity_attr_has_tests_impl(policies, schema, Some(env))
+}
+
+fn is_syntactic_top_over_approx(summary: &AccessSummaryResult) -> bool {
+    summary.truncated
+        && summary.cubes.iter().any(|cube| {
+            cube.status == CubeStatus::BudgetCappedOverApprox
+                && cube.static_cedar_exprs.is_empty()
+                && cube.temporal_predicates.is_empty()
+                && cube.static_predicates.keys().all(|k| k == "action")
+        })
+}
+
 fn export_ceiling_impl(
     results: &[AccessSummaryResult],
     schema: Option<&ValidatorSchema>,
@@ -793,17 +1048,31 @@ fn export_ceiling_impl(
                 summary.env,
             )));
         }
-        if let Some(scope) = &summary.proof_scope
-            && !scope.is_unbounded_global_proof()
-        {
-            return Err(Error::InvalidArgs(format!(
-                "环境 {} 的 proof_scope 非无界全域证明（tier={:?}, requested_domain={:?}, provider_tier={:?}, bound_certificate={:?}），违反全历史过近似契约 Allow(P) => Allow(ceiling)，拒绝导出 Cedar 红线",
-                summary.env,
-                scope.tier_used,
-                scope.requested_domain,
-                scope.provider_tier,
-                scope.bound_certificate,
-            )));
+        match &summary.proof_scope {
+            Some(scope) if !scope.is_unbounded_global_proof() => {
+                return Err(Error::InvalidArgs(format!(
+                    "环境 {} 的 proof_scope 非无界全域证明（tier={:?}, requested_domain={:?}, provider_tier={:?}, max_phys_history={:?}, bound_certificate={:?}），违反全历史过近似契约 Allow(P) => Allow(ceiling)，拒绝导出 Cedar 红线",
+                    summary.env,
+                    scope.tier_used,
+                    scope.requested_domain,
+                    scope.provider_tier,
+                    scope.max_phys_history,
+                    scope.bound_certificate,
+                )));
+            }
+            None if !is_syntactic_top_over_approx(summary) => {
+                return Err(Error::InvalidArgs(format!(
+                    "环境 {} 缺少 proof_scope 且未保留无约束语法 TOP 过近似立方体（BudgetCappedOverApprox），无法验证全历史过近似契约 Allow(P) => Allow(ceiling)，拒绝导出 Cedar 红线",
+                    summary.env,
+                )));
+            }
+            None => {
+                header_comments.push(format!(
+                    "// NOTE (syntactic-top): summary for {} has proof_scope=None (zero-query budget cap) and retains an unrestricted TOP cube.",
+                    sanitize_comment(&summary.env.to_string()),
+                ));
+            }
+            Some(_) => {}
         }
         if !summary.single_parent_axioms.is_empty() {
             if !options.allow_single_parent_axioms {
@@ -820,6 +1089,20 @@ fn export_ceiling_impl(
                     sanitize_comment(axiom),
                 ));
             }
+        }
+        if !summary.required_entity_attr_has_tests.is_empty() {
+            let tests_joined = summary.required_entity_attr_has_tests.join(", ");
+            if options.require_partial_store_soundness {
+                return Err(Error::InvalidArgs(format!(
+                    "环境 {} 的策略对 Schema 必填实体属性执行了 has 存在性检查（{}）；TypedImageDomain 下的 UNSAT 剪枝不覆盖裸作用域或空实体存储（Entities::empty()），拒绝按部分存储健全模式导出红线",
+                    summary.env, tests_joined,
+                )));
+            }
+            let env_label = sanitize_comment(&summary.env.to_string());
+            let sanitized_tests = sanitize_comment(&tests_joined);
+            header_comments.push(format!(
+                "// DOMAIN-NOTE (TypedImageDomain only) [{env_label}]: policy tests schema-required entity attribute via `has` ({sanitized_tests}); not guaranteed to cover bare/empty entity stores.",
+            ));
         }
         if summary.truncated {
             header_comments.push(format!(
@@ -1071,6 +1354,7 @@ mod tests {
             global_minimality_certified: true,
             proof_scope,
             single_parent_axioms: Vec::new(),
+            required_entity_attr_has_tests: Vec::new(),
             minimality_cert: None,
         }
     }
@@ -1156,9 +1440,12 @@ mod tests {
             ),
         ];
 
-        // Default (`proof_scope: None`) treats mode conservatively as HostStrict.
-        let strict_out = export_ceiling(&[sample_summary(None, cubes.clone())])
-            .expect("HostStrict ceiling export succeeds");
+        // Explicit HostStrict unbounded scope synthesizes polarity-sensitive guards.
+        let strict_out = export_ceiling(&[sample_summary(
+            Some(DecisionMode::HostStrict),
+            cubes.clone(),
+        )])
+        .expect("HostStrict ceiling export succeeds");
         assert!(strict_out.contains("HostStrict error-safety over-approximated:"));
         assert!(strict_out.contains("!((context has z_flag) && context.z_flag)"));
         assert!(!strict_out.contains("(context has z_flag) && (!(context.z_flag))"));
@@ -1621,6 +1908,7 @@ mod tests {
                 CeilingExportOptions {
                     project_temporal: true,
                     allow_single_parent_axioms: true,
+                    require_partial_store_soundness: false,
                 },
             ),
             Err(Error::InvalidArgs(_))
@@ -1702,6 +1990,7 @@ mod tests {
             CeilingExportOptions {
                 project_temporal: false,
                 allow_single_parent_axioms: true,
+                require_partial_store_soundness: false,
             },
         )
         .expect("explicit allow_single_parent_axioms succeeds");
@@ -1714,6 +2003,135 @@ mod tests {
         truncated.truncated = true;
         let trunc_out = export_ceiling(&[truncated]).expect("truncated summary remains exportable");
         assert!(trunc_out.contains("// NOTE (truncated):"));
+    }
+
+    #[test]
+    fn r2_06_and_r2_04_proof_scope_gates_and_syntactic_top_over_approx() {
+        // Restrictive `proof_scope: None` summaries (empty default-deny or constrained cube) fail closed.
+        let empty_none = sample_summary(None, Vec::new());
+        assert!(matches!(
+            export_ceiling(&[empty_none]),
+            Err(Error::InvalidArgs(_))
+        ));
+
+        let constrained_none = sample_summary(
+            None,
+            vec![cube_from(
+                &[("principal", "alice")],
+                &[("principal", r#"principal == Demo::User::"alice""#)],
+            )],
+        );
+        assert!(matches!(
+            export_ceiling(&[constrained_none]),
+            Err(Error::InvalidArgs(_))
+        ));
+
+        // Non-truncated VerifiedIrreducible TOP without proof_scope is also rejected.
+        let nontrunc_top = sample_summary(None, vec![cube_from(&[], &[])]);
+        assert!(matches!(
+            export_ceiling(&[nontrunc_top]),
+            Err(Error::InvalidArgs(_))
+        ));
+
+        // Zero-query truncated syntactic TOP (`BudgetCappedOverApprox`) is accepted and emits unrestricted permit.
+        let mut top_cube = cube_from(&[], &[]);
+        top_cube.status = CubeStatus::BudgetCappedOverApprox;
+        top_cube.semantically_minimal = false;
+        let mut syntactic_top = sample_summary(None, vec![top_cube]);
+        syntactic_top.truncated = true;
+        syntactic_top.global_minimality_certified = false;
+        let top_out =
+            export_ceiling(&[syntactic_top]).expect("syntactic TOP over-approx must succeed");
+        assert!(top_out.contains("// NOTE (syntactic-top):"));
+        assert!(top_out.contains(
+            r#"permit(principal is Demo::User, action == Demo::Action::"read", resource is Demo::Doc);"#
+        ));
+        assert!(PolicySet::from_str(&top_out).is_ok());
+
+        // Lowered `max_phys_history = Some(0)` is rejected (R2-04).
+        let mut low_phys_cfg = AnalysisConfig::default();
+        low_phys_cfg.tier2.max_phys_history = 0;
+        let mut low_phys = sample_summary(None, Vec::new());
+        low_phys.proof_scope = Some(ProofScope::from_config(
+            &low_phys_cfg,
+            ProviderModelTier::None,
+            TierLevel::Tier2ExactDecidable,
+        ));
+        let err = export_ceiling(&[low_phys])
+            .expect_err("lowered max_phys_history must be rejected (R2-04)");
+        assert!(matches!(err, Error::InvalidArgs(_)));
+        assert!(err.to_string().contains("max_phys_history=Some(0)"));
+    }
+
+    #[test]
+    fn r2_07_required_entity_attr_has_tests_collection_and_export_gate() {
+        let schema_src = r#"
+            entity User = {
+                level: Long,
+                opt_nick?: String,
+                flag: Bool,
+            };
+            entity Doc;
+            action "Read" appliesTo {
+                principal: [User],
+                resource: [Doc],
+                context: {
+                    flag: Bool,
+                    user?: User,
+                },
+            };
+        "#;
+        let (schema, _) = Schema::from_cedarschema_str(schema_src).expect("valid schema");
+
+        let req_pset = PolicySet::from_str(
+            r#"permit(principal is User, action == Action::"Read", resource is Doc) when { !(principal has level) };"#,
+        )
+        .expect("req policy");
+        let req_tests = collect_required_entity_attr_has_tests(&req_pset, schema.as_ref());
+        assert_eq!(req_tests, vec!["principal has level".to_string()]);
+
+        let opt_pset = PolicySet::from_str(
+            r#"permit(principal is User, action == Action::"Read", resource is Doc) when { !(principal has opt_nick) };"#,
+        )
+        .expect("opt policy");
+        assert!(collect_required_entity_attr_has_tests(&opt_pset, schema.as_ref()).is_empty());
+
+        let ctx_pset = PolicySet::from_str(
+            r#"permit(principal is User, action == Action::"Read", resource is Doc) when { context has flag };"#,
+        )
+        .expect("ctx policy");
+        assert!(collect_required_entity_attr_has_tests(&ctx_pset, schema.as_ref()).is_empty());
+
+        let ctx_entity_pset = PolicySet::from_str(
+            r#"permit(principal is User, action == Action::"Read", resource is Doc) when { context has user && context.user has level };"#,
+        )
+        .expect("ctx entity policy");
+        assert_eq!(
+            collect_required_entity_attr_has_tests(&ctx_entity_pset, schema.as_ref()),
+            vec!["context.user has level".to_string()]
+        );
+
+        let mut summary = sample_summary(Some(DecisionMode::HostStrict), Vec::new());
+        summary.required_entity_attr_has_tests = req_tests;
+
+        let err = export_ceiling_with_options(
+            std::slice::from_ref(&summary),
+            None,
+            CeilingExportOptions {
+                project_temporal: false,
+                allow_single_parent_axioms: false,
+                require_partial_store_soundness: true,
+            },
+        )
+        .expect_err("require_partial_store_soundness must reject required entity has tests");
+        assert!(matches!(err, Error::InvalidArgs(_)));
+        assert!(err.to_string().contains("principal has level"));
+
+        let out = export_ceiling_with_options(&[summary], None, CeilingExportOptions::default())
+            .expect("default TypedImageDomain export succeeds with DOMAIN-NOTE");
+        assert!(out.contains("DOMAIN-NOTE (TypedImageDomain only)"));
+        assert!(out.contains("principal has level"));
+        assert!(PolicySet::from_str(&out).is_ok());
     }
 
     #[tokio::test]

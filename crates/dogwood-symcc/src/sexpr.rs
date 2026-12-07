@@ -219,11 +219,18 @@ pub fn parse_smt_items(src: &str) -> Result<Vec<TopLevelItem>> {
     Ok(items)
 }
 
-/// 解析单个 S-表达式。
+/// 解析单个 S-表达式（要求后续仅包含空白字符或 SMT 行注释）。
 pub fn parse_single_sexpr(src: &str) -> Result<SExpr> {
     let mut i = 0;
     skip_ws_and_comments(src.as_bytes(), &mut i);
-    parse_one_sexpr(src, &mut i)
+    let expr = parse_one_sexpr(src, &mut i)?;
+    skip_ws_and_comments(src.as_bytes(), &mut i);
+    if i < src.len() {
+        return Err(Error::Serialization(format!(
+            "SMT S-表达式末尾存在未消费内容（偏移 {i}）"
+        )));
+    }
+    Ok(expr)
 }
 
 fn skip_ws(bytes: &[u8], i: &mut usize) {
@@ -1376,5 +1383,25 @@ mod tests {
             Some("E1_m0")
         );
         assert_eq!(entity_literal_smt("Demo::Role", "hi\u{30000}", &idx), None);
+    }
+
+    #[test]
+    fn r2_08_parse_single_sexpr_requires_eof() {
+        assert_eq!(
+            parse_single_sexpr("()").expect("empty list"),
+            SExpr::List(Vec::new())
+        );
+        assert_eq!(
+            parse_single_sexpr("() ; trailing comment\n").expect("trailing comment"),
+            SExpr::List(Vec::new())
+        );
+        assert_eq!(
+            parse_single_sexpr("() ; trailing comment without newline")
+                .expect("trailing comment at eof"),
+            SExpr::List(Vec::new())
+        );
+        assert!(parse_single_sexpr("() )").is_err());
+        assert!(parse_single_sexpr("() (x)").is_err());
+        assert!(parse_single_sexpr("x y").is_err());
     }
 }

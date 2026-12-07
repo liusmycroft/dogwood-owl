@@ -378,6 +378,10 @@ pub struct AccessSummaryResult {
     /// 本环境生效的单亲互斥公理（空时省略序列化以保持向后兼容）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub single_parent_axioms: Vec<String>,
+    /// 策略中对 Schema 必填实体属性执行 `has` 存在性检查的表达式摘要（非空时，
+    /// `TypedImageDomain` 下的 UNSAT 剪枝不保证覆盖缺失或裸作用域实体存储如 `Entities::empty()`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_entity_attr_has_tests: Vec<String>,
     /// M2 极小化分离证书（区分删减保持性质与保留立方体不可约性）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimality_cert: Option<MinimalityCertificate>,

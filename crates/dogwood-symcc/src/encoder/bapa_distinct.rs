@@ -242,6 +242,55 @@ pub struct BapaAbstractEvent {
 pub enum BapaMaterializedResult {
     Events(Vec<BapaAbstractEvent>),
     OverBudget { required_events: u128 },
+    InvalidModel(String),
+}
+
+/// Returns canonicalized `MirrorMode::Strict` same-mirror-source field-path groups of size `>= 2`
+/// for `(sig, side_idx)`.
+pub(crate) fn canonical_same_mirror_source_groups(
+    sig: &EventSigInfo,
+    side_idx: usize,
+) -> Vec<Vec<Vec<String>>> {
+    let mut groups: Vec<Vec<Vec<String>>> =
+        super::clock_monitor::same_mirror_source_groups(sig, side_idx)
+            .into_values()
+            .filter(|g| g.len() >= 2)
+            .map(|mut g| {
+                g.sort();
+                g.dedup();
+                g
+            })
+            .filter(|g| g.len() >= 2)
+            .collect();
+    groups.sort();
+    groups
+}
+
+fn effective_side_sort<'a>(
+    sig: &'a EventSigInfo,
+    side_idx: usize,
+    path: &[String],
+) -> Option<&'a TemporalSort> {
+    match sig.side_field_sorts.get(&side_idx) {
+        Some(m) => m.get(path),
+        None => sig.fields.get(path).map(|(so, _)| so),
+    }
+}
+
+fn opt_sorts_equal_canonical(a: Option<&TemporalSort>, b: Option<&TemporalSort>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (
+            Some(TemporalSort::Entity { allowed_types: at }),
+            Some(TemporalSort::Entity { allowed_types: bt }),
+        ) => {
+            let sa: BTreeSet<&str> = at.iter().map(String::as_str).collect();
+            let sb: BTreeSet<&str> = bt.iter().map(String::as_str).collect();
+            sa == sb
+        }
+        (Some(sa), Some(sb)) => sa == sb,
+        _ => false,
+    }
 }
 
 /// Internal description of an observed temporal body collected during classification.
@@ -401,30 +450,160 @@ pub fn analyze_bapa_distinct_leaves_with_mirror(
         }
     }
 
-    // For dual-side queries, split on any optional non-key pin field not shared across sides
-    // so side-specific EventOK stays uniform within every basic class.
+    // R2-03: For multi-side signatures (`valid_sides.len() >= 2`), ensure per-side historical
+    // admission (`side_event_ok`) is uniform within every basic class by splitting on differing
+    // requiredness / pin presence across valid sides and rejecting differing field sorts, enum
+    // member sets, or `MirrorMode::Strict` same-mirror-source groups.
     for &sig_idx in &active_sigs {
         let sig = &universe.signatures[sig_idx];
-        if sig.side_pins.len() > 1 {
-            let kpath = col.key_field_by_sig.get(&sig_idx);
-            for pins in &sig.side_pins {
-                for pin in pins {
-                    let path = pin.field_path().to_vec();
-                    if kpath.is_some_and(|kp| kp == &path) {
-                        continue;
-                    }
-                    let all_have = sig
-                        .side_pins
-                        .iter()
-                        .all(|other| other.iter().any(|q| q.field_path() == path.as_slice()));
-                    let is_req = sig.fields.get(&path).is_some_and(|(_, r)| *r);
-                    if !all_have && !is_req && sig.fields.contains_key(&path) {
-                        non_key_atoms_sets
-                            .entry(sig_idx)
-                            .or_default()
-                            .insert(BapaNonKeyAtom::FieldPresent(path));
-                    }
+        let valid_sides: Vec<usize> = sig
+            .side_valid
+            .iter()
+            .enumerate()
+            .filter_map(|(s_idx, &valid)| valid.then_some(s_idx))
+            .collect();
+        if valid_sides.len() < 2 {
+            continue;
+        }
+        let kpath = col.key_field_by_sig.get(&sig_idx);
+
+        // (a) Differing `side_required_fields` across valid sides.
+        let mut req_paths: BTreeSet<Vec<String>> = BTreeSet::new();
+        for &s in &valid_sides {
+            if let Some(rs) = sig.side_required_fields.get(&s) {
+                req_paths.extend(rs.iter().cloned());
+            }
+        }
+        for path in req_paths {
+            if kpath.is_some_and(|kp| kp == &path) {
+                continue;
+            }
+            let all_req = valid_sides.iter().all(|&s| {
+                sig.side_required_fields
+                    .get(&s)
+                    .is_some_and(|rs| rs.contains(&path))
+            });
+            if !all_req {
+                if !sig.fields.contains_key(&path) || !universe.tracked_fields.contains_key(&path) {
+                    return None;
                 }
+                non_key_atoms_sets
+                    .entry(sig_idx)
+                    .or_default()
+                    .insert(BapaNonKeyAtom::FieldPresent(path));
+            }
+        }
+
+        // (b) Differing effective presence (`side_required_fields` or `side_pins`) across valid
+        //     sides when `mirror != MirrorMode::Unchecked`.
+        if mirror != MirrorMode::Unchecked {
+            let mut pin_or_req_paths: BTreeSet<Vec<String>> = BTreeSet::new();
+            for &s in &valid_sides {
+                if let Some(rs) = sig.side_required_fields.get(&s) {
+                    pin_or_req_paths.extend(rs.iter().cloned());
+                }
+                if let Some(ps) = sig.side_pins.get(s) {
+                    pin_or_req_paths.extend(ps.iter().map(|q| q.field_path().to_vec()));
+                }
+            }
+            for path in pin_or_req_paths {
+                if kpath.is_some_and(|kp| kp == &path) {
+                    continue;
+                }
+                let eff_present_req = |s: usize| -> bool {
+                    sig.side_required_fields
+                        .get(&s)
+                        .is_some_and(|rs| rs.contains(&path))
+                        || sig
+                            .side_pins
+                            .get(s)
+                            .is_some_and(|ps| ps.iter().any(|q| q.field_path() == path.as_slice()))
+                };
+                let any_req = valid_sides.iter().any(|&s| eff_present_req(s));
+                let all_req = valid_sides.iter().all(|&s| eff_present_req(s));
+                if any_req && !all_req {
+                    if !sig.fields.contains_key(&path)
+                        || !universe.tracked_fields.contains_key(&path)
+                    {
+                        return None;
+                    }
+                    non_key_atoms_sets
+                        .entry(sig_idx)
+                        .or_default()
+                        .insert(BapaNonKeyAtom::FieldPresent(path));
+                }
+            }
+        }
+
+        // (c) Differing `side_field_sorts` across valid sides.
+        let mut all_paths: BTreeSet<Vec<String>> = sig.fields.keys().cloned().collect();
+        for &s in &valid_sides {
+            if let Some(sm) = sig.side_field_sorts.get(&s) {
+                all_paths.extend(sm.keys().cloned());
+            }
+        }
+        let mut any_unconstrained_entity = false;
+        let mut referenced_entity_types: BTreeSet<String> = BTreeSet::new();
+        for path in &all_paths {
+            let first_sort = effective_side_sort(sig, valid_sides[0], path);
+            if valid_sides[1..]
+                .iter()
+                .any(|&s| !opt_sorts_equal_canonical(first_sort, effective_side_sort(sig, s, path)))
+            {
+                return None;
+            }
+            if let Some(TemporalSort::Entity { allowed_types }) = first_sort {
+                if allowed_types.is_empty() {
+                    any_unconstrained_entity = true;
+                } else {
+                    referenced_entity_types.extend(allowed_types.iter().cloned());
+                }
+            }
+        }
+
+        // (d) Differing `universe.side_enum_entities` across valid sides for entity types
+        //     referenced by `sig`'s fields (or all enum types when any field accepts any entity).
+        if !universe.side_enum_entities.is_empty()
+            && (any_unconstrained_entity || !referenced_entity_types.is_empty())
+        {
+            let check_types: BTreeSet<String> = if any_unconstrained_entity {
+                valid_sides
+                    .iter()
+                    .filter_map(|&s| universe.side_enum_entities.get(&s))
+                    .flat_map(|m| m.keys().cloned())
+                    .collect()
+            } else {
+                referenced_entity_types
+            };
+            let first_s = valid_sides[0];
+            for ety in &check_types {
+                let first_members: Option<BTreeSet<&str>> = universe
+                    .side_enum_entities
+                    .get(&first_s)
+                    .and_then(|m| m.get(ety))
+                    .map(|v| v.iter().map(String::as_str).collect());
+                let differs = valid_sides[1..].iter().any(|&s| {
+                    let cur: Option<BTreeSet<&str>> = universe
+                        .side_enum_entities
+                        .get(&s)
+                        .and_then(|m| m.get(ety))
+                        .map(|v| v.iter().map(String::as_str).collect());
+                    cur != first_members
+                });
+                if differs {
+                    return None;
+                }
+            }
+        }
+
+        // (e) Differing `MirrorMode::Strict` same-mirror-source groups (size >= 2).
+        if mirror == MirrorMode::Strict {
+            let base_groups = canonical_same_mirror_source_groups(sig, valid_sides[0]);
+            if valid_sides[1..]
+                .iter()
+                .any(|&s| canonical_same_mirror_source_groups(sig, s) != base_groups)
+            {
+                return None;
             }
         }
     }
@@ -3436,6 +3615,8 @@ fn smt_not(expr: &str) -> String {
 
 /// Materialize concrete history events from extracted SMT `get-value` assignments.
 ///
+/// - Returns [`BapaMaterializedResult::InvalidModel`] when any required count, selector, or
+///   active key payload is missing or malformed in `extracted`.
 /// - Returns [`BapaMaterializedResult::OverBudget`] before allocating if total required
 ///   events exceed `max_replay_events`.
 /// - Generates deterministic fresh anonymous keys (`__dw_bapa_0`, `__dw_bapa_1`, ... for
@@ -3452,47 +3633,120 @@ pub fn materialize_bapa_events(
     current_ts: i64,
     max_replay_events: usize,
 ) -> BapaMaterializedResult {
+    match materialize_bapa_events_inner(meta, extracted, current_ts, max_replay_events) {
+        Ok(res) => res,
+        Err(reason) => BapaMaterializedResult::InvalidModel(reason),
+    }
+}
+
+fn materialize_bapa_events_inner(
+    meta: &BapaEncodedMeta,
+    extracted: &BTreeMap<String, String>,
+    current_ts: i64,
+    max_replay_events: usize,
+) -> std::result::Result<BapaMaterializedResult, String> {
     let mut required_events: u128 = 0;
 
+    let mut named_canons: Vec<bool> = Vec::with_capacity(meta.named_key_vars.len());
+    let mut named_mults: Vec<Vec<(usize, u128)>> = Vec::with_capacity(meta.named_key_vars.len());
     for nkv in &meta.named_key_vars {
-        if !read_bool(extracted, &nkv.canon_var) {
-            continue;
+        let canon = try_read_bool(extracted, &nkv.canon_var)?;
+        named_canons.push(canon);
+        let mut counts = Vec::new();
+        if canon {
+            for (&cid, mv) in &nkv.class_mult_vars {
+                let c = try_read_u128(extracted, mv)?;
+                required_events = required_events.saturating_add(c);
+                counts.push((cid, c));
+            }
         }
-        for mv in nkv.class_mult_vars.values() {
-            required_events = required_events.saturating_add(read_u128(extracted, mv));
-        }
+        named_mults.push(counts);
     }
+
+    let mut pool_counts: Vec<(u128, Vec<(usize, u128)>)> =
+        Vec::with_capacity(meta.venn_pools.len());
     for pool in &meta.venn_pools {
-        let n_p = read_u128(extracted, &pool.distinct_var);
-        for mv in pool.class_mult_vars.values() {
-            let m_pe = read_u128(extracted, mv);
+        let n_p = try_read_u128(extracted, &pool.distinct_var)?;
+        if n_p > 0 && pool.class_mult_vars.is_empty() {
+            return Err(format!(
+                "BAPA 模型中 Venn 池 mask={} 的 distinct_var `{}` 为 {n_p}，但无成员基本类",
+                pool.mask, pool.distinct_var
+            ));
+        }
+        let mut counts = Vec::with_capacity(pool.class_mult_vars.len());
+        for (&cid, mv) in &pool.class_mult_vars {
+            let m_pe = try_read_u128(extracted, mv)?;
             let eff = if n_p == 0 { 0 } else { m_pe.max(n_p) };
             required_events = required_events.saturating_add(eff);
+            counts.push((cid, m_pe));
         }
+        pool_counts.push((n_p, counts));
     }
-    for mv in meta.unkeyed_mult_vars.values() {
-        required_events = required_events.saturating_add(read_u128(extracted, mv));
+
+    let mut unkeyed_counts: Vec<(usize, u128)> = Vec::with_capacity(meta.unkeyed_mult_vars.len());
+    for (&cid, mv) in &meta.unkeyed_mult_vars {
+        let c = try_read_u128(extracted, mv)?;
+        required_events = required_events.saturating_add(c);
+        unkeyed_counts.push((cid, c));
     }
 
     if required_events > max_replay_events as u128 {
-        return BapaMaterializedResult::OverBudget { required_events };
+        return Ok(BapaMaterializedResult::OverBudget { required_events });
     }
 
     // Collect all reserved key strings to avoid collisions with fresh anonymous values.
+    let any_anon_pool_active = pool_counts.iter().any(|&(n_p, _)| n_p > 0);
     let mut avoid_keys: BTreeSet<String> = BTreeSet::new();
     let mut resolved_named: Vec<String> = Vec::with_capacity(meta.named_key_vars.len());
-    for nkv in &meta.named_key_vars {
-        let val = decode_named_key_value(nkv, &meta.plan.key_sort, extracted);
+    for (v, nkv) in meta.named_key_vars.iter().enumerate() {
+        let canon = named_canons[v];
+        let has_positive_mult = named_mults[v].iter().any(|&(_, c)| c > 0);
+        let val = if canon && (has_positive_mult || any_anon_pool_active) {
+            let decoded =
+                decode_named_key_value(nkv, &meta.plan.key_sort, extracted).ok_or_else(|| {
+                    format!(
+                        "BAPA 模型缺少或无法解码激活具名键 `{:?}`（query_var={:?}）",
+                        nkv.key, nkv.val_query_var
+                    )
+                })?;
+            Some(decoded)
+        } else if canon {
+            match &nkv.key {
+                BapaNamedKey::ContextPath(_) | BapaNamedKey::ScopePath(_) => {
+                    if let Some(qv) = nkv.val_query_var.as_deref()
+                        && let Some(raw) = extracted.get(qv)
+                    {
+                        let decoded =
+                            decode_key_payload(raw, &meta.plan.key_sort).ok_or_else(|| {
+                                format!("BAPA 模型具名键 `{qv}` 值解码失败（raw=`{raw}`）")
+                            })?;
+                        Some(decoded)
+                    } else {
+                        None
+                    }
+                }
+                _ => decode_named_key_value(nkv, &meta.plan.key_sort, extracted),
+            }
+        } else {
+            decode_named_key_value(nkv, &meta.plan.key_sort, extracted)
+        };
         if let Some(s) = &val {
             avoid_keys.insert(s.clone());
         }
         resolved_named.push(val.unwrap_or_default());
     }
-    let cur_key_concrete = if read_bool(extracted, &meta.cur_key_active_var) {
-        meta.cur_key_query_var
-            .as_deref()
-            .and_then(|qv| extracted.get(qv))
-            .and_then(|raw| decode_key_payload(raw, &meta.plan.key_sort))
+
+    let cur_key_active = try_read_bool(extracted, &meta.cur_key_active_var)?;
+    let cur_key_concrete = if cur_key_active {
+        let qv = meta.cur_key_query_var.as_deref().ok_or_else(|| {
+            "BAPA 模型中 cur_key_active 为 true，但缺少 cur_key_query_var".to_string()
+        })?;
+        let raw = extracted
+            .get(qv)
+            .ok_or_else(|| format!("BAPA 模型缺少当前步键值 `{qv}`"))?;
+        let decoded = decode_key_payload(raw, &meta.plan.key_sort)
+            .ok_or_else(|| format!("BAPA 模型当前步键值 `{qv}` 解码失败（raw=`{raw}`）"))?;
+        Some(decoded)
     } else {
         None
     };
@@ -3500,19 +3754,24 @@ pub fn materialize_bapa_events(
         avoid_keys.insert(ck.clone());
     }
 
-    let cur_key_entity_ty = decode_cur_key_entity_ty(meta, extracted);
+    let cur_key_entity_ty = decode_cur_key_entity_ty(meta, extracted, cur_key_active)?;
     let mut pending: Vec<(usize, usize, String, Option<String>)> =
         Vec::with_capacity(required_events as usize);
 
     // 1. Named-key events.
-    for (v, nkv) in meta.named_key_vars.iter().enumerate() {
-        if !read_bool(extracted, &nkv.canon_var) {
+    for (v, counts) in named_mults.iter().enumerate() {
+        if !named_canons[v] {
             continue;
         }
         let key_str = &resolved_named[v];
-        for (&cid, mv) in &nkv.class_mult_vars {
-            let count = read_u128(extracted, mv) as usize;
-            let bc = &meta.plan.basic_classes[cid];
+        for &(cid, raw_count) in counts {
+            let count = usize::try_from(raw_count)
+                .map_err(|_| format!("BAPA 具名键基本类 {cid} 重数 {raw_count} 超出 usize"))?;
+            let bc = meta
+                .plan
+                .basic_classes
+                .get(cid)
+                .ok_or_else(|| format!("BAPA 模型引用无效基本类编号 {cid}"))?;
             for _ in 0..count {
                 pending.push((bc.bucket_idx, cid, key_str.clone(), None));
             }
@@ -3522,15 +3781,35 @@ pub fn materialize_bapa_events(
     // 2. Anonymous Venn-profile events (1 base event per `(anon_val, e ∈ P)` plus
     //    `m_{P, e} - n_P` duplicate events assigned to the first anonymous value of `P`).
     let mut anon_gen = AnonKeyGen::new(&meta.plan.key_sort, avoid_keys);
-    for pool in &meta.venn_pools {
-        let n_p = read_u128(extracted, &pool.distinct_var) as usize;
-        if n_p == 0 {
+    for (pool, (n_p_raw, counts)) in meta.venn_pools.iter().zip(pool_counts.iter()) {
+        if *n_p_raw == 0 {
+            if let Some(sel) = pool.cur_in_pool_var.as_deref()
+                && (sel == "true" || sel == "false" || extracted.contains_key(sel))
+                && try_read_bool(extracted, sel)?
+            {
+                return Err(format!(
+                    "BAPA 模型中空 Venn 池 mask={} 的选择器 `{sel}` 为 true",
+                    pool.mask
+                ));
+            }
             continue;
         }
-        let reuse_cur = pool
-            .cur_in_pool_var
-            .as_deref()
-            .is_some_and(|s| read_bool(extracted, s));
+        let n_p = usize::try_from(*n_p_raw).map_err(|_| {
+            format!(
+                "BAPA 模型 Venn 池 mask={} 去重计数 {} 超出 usize",
+                pool.mask, n_p_raw
+            )
+        })?;
+        let reuse_cur = match pool.cur_in_pool_var.as_deref() {
+            Some(sel) => try_read_bool(extracted, sel)?,
+            None => false,
+        };
+        if reuse_cur && cur_key_concrete.is_none() {
+            return Err(format!(
+                "BAPA 模型中 Venn 池 mask={} 启用了 cur_in_pool，但当前步键值未激活",
+                pool.mask
+            ));
+        }
         let mut pool_entries: Vec<(String, Option<String>)> = Vec::with_capacity(n_p);
         if reuse_cur && let Some(ck) = &cur_key_concrete {
             let ty = cur_key_entity_ty.clone().or_else(|| pool.entity_ty.clone());
@@ -3543,9 +3822,14 @@ pub fn materialize_bapa_events(
             .first()
             .cloned()
             .unwrap_or_else(|| (String::new(), pool.entity_ty.clone()));
-        for (&cid, mv) in &pool.class_mult_vars {
-            let m_pe = (read_u128(extracted, mv) as usize).max(n_p);
-            let bc = &meta.plan.basic_classes[cid];
+        for &(cid, m_pe_raw) in counts {
+            let m_pe = usize::try_from(m_pe_raw.max(*n_p_raw))
+                .map_err(|_| format!("BAPA 模型 Venn 池基本类 {cid} 重数 {m_pe_raw} 超出 usize"))?;
+            let bc = meta
+                .plan
+                .basic_classes
+                .get(cid)
+                .ok_or_else(|| format!("BAPA 模型引用无效基本类编号 {cid}"))?;
             for (k, ety) in &pool_entries {
                 pending.push((bc.bucket_idx, cid, k.clone(), ety.clone()));
             }
@@ -3556,9 +3840,14 @@ pub fn materialize_bapa_events(
     }
 
     // 3. Unkeyed / absent-key events.
-    for (&cid, mv) in &meta.unkeyed_mult_vars {
-        let count = read_u128(extracted, mv) as usize;
-        let bc = &meta.plan.basic_classes[cid];
+    for (cid, raw_count) in unkeyed_counts {
+        let count = usize::try_from(raw_count)
+            .map_err(|_| format!("BAPA 无键基本类 {cid} 重数 {raw_count} 超出 usize"))?;
+        let bc = meta
+            .plan
+            .basic_classes
+            .get(cid)
+            .ok_or_else(|| format!("BAPA 模型引用无效基本类编号 {cid}"))?;
         for _ in 0..count {
             pending.push((bc.bucket_idx, cid, String::new(), None));
         }
@@ -3568,8 +3857,16 @@ pub fn materialize_bapa_events(
     let mut strict_cursor_by_bucket: BTreeMap<usize, i128> = BTreeMap::new();
     let mut events: Vec<BapaAbstractEvent> = Vec::with_capacity(pending.len());
     for (bucket_idx, class_idx, key_value, entity_ty) in pending {
-        let bc = &meta.plan.basic_classes[class_idx];
-        let bucket = meta.plan.buckets[bucket_idx];
+        let bc = meta
+            .plan
+            .basic_classes
+            .get(class_idx)
+            .ok_or_else(|| format!("BAPA 模型引用无效基本类编号 {class_idx}"))?;
+        let bucket = *meta
+            .plan
+            .buckets
+            .get(bucket_idx)
+            .ok_or_else(|| format!("BAPA 模型引用无效年龄桶编号 {bucket_idx}"))?;
         let ts = allocate_bucket_ts(
             current_ts,
             bucket_idx,
@@ -3598,41 +3895,62 @@ pub fn materialize_bapa_events(
         });
     }
 
-    BapaMaterializedResult::Events(events)
+    Ok(BapaMaterializedResult::Events(events))
 }
 
 fn decode_cur_key_entity_ty(
     meta: &BapaEncodedMeta,
     extracted: &BTreeMap<String, String>,
-) -> Option<String> {
-    if !matches!(&meta.plan.key_sort, BapaKeySort::Entity(_))
-        || !read_bool(extracted, &meta.cur_key_active_var)
-    {
-        return None;
+    cur_key_active: bool,
+) -> std::result::Result<Option<String>, String> {
+    if !matches!(&meta.plan.key_sort, BapaKeySort::Entity(_)) || !cur_key_active {
+        return Ok(None);
     }
-    let cur_sig_id = meta.current_slot.fixed_sig.or_else(|| {
-        extracted
-            .get(&meta.current_slot.sig_var)
-            .and_then(|raw| decode_smt_int(raw))
-            .and_then(|v| usize::try_from(v).ok())
-    })?;
-    let kpath = meta.plan.key_field_by_sig.get(&cur_sig_id)?;
-    let fv = meta.current_slot.fields.get(kpath)?;
-    if !read_bool(extracted, &fv.pres_var) {
-        return None;
+    let cur_sig_id = match meta.current_slot.fixed_sig {
+        Some(id) => id,
+        None => {
+            let raw_id = try_read_u128(extracted, &meta.current_slot.sig_var)?;
+            usize::try_from(raw_id).map_err(|_| {
+                format!(
+                    "BAPA 模型当前步签名编号 `{}` 值 {raw_id} 超出 usize",
+                    meta.current_slot.sig_var
+                )
+            })?
+        }
+    };
+    let Some(kpath) = meta.plan.key_field_by_sig.get(&cur_sig_id) else {
+        return Ok(None);
+    };
+    let Some(fv) = meta.current_slot.fields.get(kpath) else {
+        return Ok(None);
+    };
+    if !try_read_bool(extracted, &fv.pres_var)? {
+        return Ok(None);
     }
-    if let Some(tv) = fv.ty_var.as_deref()
-        && let Some(raw) = extracted.get(tv)
-        && let Ok(SExpr::StringLit(s) | SExpr::Symbol(s)) = parse_single_sexpr(raw)
-    {
-        return Some(s);
+    if let Some(tv) = fv.ty_var.as_deref() {
+        let raw = extracted
+            .get(tv)
+            .ok_or_else(|| format!("BAPA 模型缺少当前步实体键类型 `{tv}`"))?;
+        match parse_single_sexpr(raw) {
+            Ok(SExpr::StringLit(s) | SExpr::Symbol(s)) => return Ok(Some(s)),
+            Ok(SExpr::List(_)) => {
+                return Err(format!(
+                    "BAPA 模型当前步实体键类型 `{tv}` 非字符串或符号（raw=`{raw}`）"
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "BAPA 模型当前步实体键类型 `{tv}` 解析失败（raw=`{raw}`）: {e}"
+                ));
+            }
+        }
     }
     if let TemporalSort::Entity { allowed_types } = &fv.sort
         && allowed_types.len() == 1
     {
-        return allowed_types.first().cloned();
+        return Ok(allowed_types.first().cloned());
     }
-    None
+    Ok(None)
 }
 
 fn allocate_bucket_ts(
@@ -3696,22 +4014,56 @@ impl AnonKeyGen {
     }
 }
 
-fn read_u128(extracted: &BTreeMap<String, String>, var: &str) -> u128 {
-    extracted
+fn try_read_u128(
+    extracted: &BTreeMap<String, String>,
+    var: &str,
+) -> std::result::Result<u128, String> {
+    let raw = extracted
         .get(var)
-        .and_then(|raw| decode_smt_int(raw))
-        .and_then(|v| u128::try_from(v).ok())
-        .unwrap_or(0)
+        .ok_or_else(|| format!("BAPA 模型缺少整数字段 `{var}`"))?;
+    let sx = parse_single_sexpr(raw)
+        .map_err(|e| format!("BAPA 模型整数字段 `{var}` 解析失败（raw=`{raw}`）: {e}"))?;
+    match sx {
+        SExpr::Symbol(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s
+            .parse::<u128>()
+            .map_err(|_| format!("BAPA 模型整数字段 `{var}` 超出 u128 范围（raw=`{raw}`）")),
+        SExpr::List(items) if items.len() == 2 && items[0].as_symbol() == Some("-") => {
+            if let SExpr::Symbol(s) = &items[1]
+                && !s.is_empty()
+                && s.bytes().all(|b| b == b'0')
+            {
+                return Ok(0);
+            }
+            Err(format!(
+                "BAPA 模型整数字段 `{var}` 为负值或非法（raw=`{raw}`）"
+            ))
+        }
+        _ => Err(format!(
+            "BAPA 模型整数字段 `{var}` 非非负整数（raw=`{raw}`）"
+        )),
+    }
 }
 
-fn read_bool(extracted: &BTreeMap<String, String>, var: &str) -> bool {
+fn try_read_bool(
+    extracted: &BTreeMap<String, String>,
+    var: &str,
+) -> std::result::Result<bool, String> {
     if var == "true" {
-        return true;
+        return Ok(true);
     }
     if var == "false" {
-        return false;
+        return Ok(false);
     }
-    extracted.get(var).is_some_and(|raw| raw.trim() == "true")
+    let raw = extracted
+        .get(var)
+        .ok_or_else(|| format!("BAPA 模型缺少布尔字段 `{var}`"))?;
+    match raw.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!(
+            "BAPA 模型布尔字段 `{var}` 非合法布尔值（raw=`{other}`）"
+        )),
+    }
 }
 
 fn decode_named_key_value(
@@ -4129,6 +4481,15 @@ mod tests {
         assert_eq!(joint.entity_ty.as_deref(), Some("Ns2::User"));
 
         let mut extracted = BTreeMap::new();
+        for pool in &meta.venn_pools {
+            extracted.insert(pool.distinct_var.clone(), "0".to_string());
+            for mv in pool.class_mult_vars.values() {
+                extracted.insert(mv.clone(), "0".to_string());
+            }
+            if let Some(sel) = &pool.cur_in_pool_var {
+                extracted.insert(sel.clone(), "false".to_string());
+            }
+        }
         extracted.insert(joint.distinct_var.clone(), "1".to_string());
         for mv in joint.class_mult_vars.values() {
             extracted.insert(mv.clone(), "1".to_string());
@@ -4659,5 +5020,630 @@ mod tests {
             &mut em_over,
         );
         assert!(!em_over.unsupported_reasons.is_empty());
+    }
+
+    #[test]
+    fn r2_02_materialize_bapa_events_rejects_missing_or_malformed_values() {
+        let mut plan = empty_plan(BapaKeySort::String);
+        plan.basic_classes = vec![BapaBasicClass {
+            id: 0,
+            bucket_idx: 0,
+            sig_idx: 0,
+            non_key_pred_bits: 0,
+            has_key_field: false,
+            key_field_optional: false,
+        }];
+        let mut em = SmtEmitter::new(80);
+        let mut meta = empty_bapa_meta(&plan, "ts".to_string(), &mut em);
+        meta.unkeyed_mult_vars.insert(0, "m".to_string());
+
+        // Professor R2-02 minimal counterexample: empty extracted map must fail, not yield `Events(vec![])`.
+        assert!(matches!(
+            materialize_bapa_events(&meta, &BTreeMap::new(), 100, 1),
+            BapaMaterializedResult::InvalidModel(_)
+        ));
+        assert_eq!(
+            materialize_bapa_events(&meta, &BTreeMap::from([("m".into(), "0".into())]), 100, 1),
+            BapaMaterializedResult::Events(Vec::new())
+        );
+        for bad in [
+            "(- 1)",
+            "-1",
+            "abc",
+            "true",
+            "340282366920938463463374607431768211456",
+            "0 1",
+        ] {
+            assert!(
+                matches!(
+                    materialize_bapa_events(
+                        &meta,
+                        &BTreeMap::from([("m".into(), bad.into())]),
+                        100,
+                        4,
+                    ),
+                    BapaMaterializedResult::InvalidModel(_)
+                ),
+                "expected InvalidModel for m={bad}"
+            );
+        }
+
+        // Missing or malformed canonical selector / active named key value.
+        let mut nk_meta = empty_bapa_meta(&plan, "ts".to_string(), &mut em);
+        nk_meta.named_key_vars.push(BapaNamedKeyVars {
+            key_idx: 0,
+            key: BapaNamedKey::ContextPath(vec!["user".into()]),
+            canon_var: "nk_canon".to_string(),
+            val_query_var: Some("nk_q".to_string()),
+            class_mult_vars: BTreeMap::from([(0, "nk_m".to_string())]),
+            class_present_vars: BTreeMap::new(),
+        });
+        assert!(matches!(
+            materialize_bapa_events(&nk_meta, &BTreeMap::new(), 100, 4),
+            BapaMaterializedResult::InvalidModel(_)
+        ));
+        assert!(matches!(
+            materialize_bapa_events(
+                &nk_meta,
+                &BTreeMap::from([("nk_canon".into(), "maybe".into())]),
+                100,
+                4,
+            ),
+            BapaMaterializedResult::InvalidModel(_)
+        ));
+        assert!(matches!(
+            materialize_bapa_events(
+                &nk_meta,
+                &BTreeMap::from([
+                    ("nk_canon".into(), "true".into()),
+                    ("nk_m".into(), "1".into()),
+                ]),
+                100,
+                4,
+            ),
+            BapaMaterializedResult::InvalidModel(_)
+        ));
+        assert!(matches!(
+            materialize_bapa_events(
+                &nk_meta,
+                &BTreeMap::from([
+                    ("nk_canon".into(), "true".into()),
+                    ("nk_m".into(), "1".into()),
+                    ("nk_q".into(), "\"alice\"".into()),
+                ]),
+                100,
+                4,
+            ),
+            BapaMaterializedResult::Events(ref evs) if evs.len() == 1 && evs[0].key_value == "alice"
+        ));
+
+        // Missing cur_key_active_var or cur_key_query_var when active.
+        let mut cur_meta = empty_bapa_meta(&plan, "ts".to_string(), &mut em);
+        cur_meta.cur_key_active_var = "cur_act".to_string();
+        cur_meta.cur_key_query_var = Some("cur_q".to_string());
+        assert!(matches!(
+            materialize_bapa_events(&cur_meta, &BTreeMap::new(), 100, 4),
+            BapaMaterializedResult::InvalidModel(_)
+        ));
+        assert!(matches!(
+            materialize_bapa_events(
+                &cur_meta,
+                &BTreeMap::from([("cur_act".into(), "true".into())]),
+                100,
+                4,
+            ),
+            BapaMaterializedResult::InvalidModel(_)
+        ));
+
+        // Active Venn pool missing `cur_in_pool_var`.
+        let mut pool_meta = empty_bapa_meta(&plan, "ts".to_string(), &mut em);
+        pool_meta.venn_pools.push(BapaVennPoolVars {
+            mask: 0b1,
+            distinct_var: "np".to_string(),
+            class_mult_vars: BTreeMap::from([(0, "mp".to_string())]),
+            cur_in_pool_var: Some("cur_sel".to_string()),
+            entity_ty: None,
+        });
+        assert!(matches!(
+            materialize_bapa_events(
+                &pool_meta,
+                &BTreeMap::from([("np".into(), "1".into()), ("mp".into(), "1".into())]),
+                100,
+                4,
+            ),
+            BapaMaterializedResult::InvalidModel(_)
+        ));
+
+        // Active canonical named key with zero multiplicity must still supply `val_query_var`
+        // when an anonymous Venn pool is active (so `avoid_keys` cannot miss an alias).
+        let mut alias_meta = empty_bapa_meta(&plan, "ts".to_string(), &mut em);
+        alias_meta.named_key_vars.push(BapaNamedKeyVars {
+            key_idx: 0,
+            key: BapaNamedKey::ContextPath(vec!["excluded_id".to_string()]),
+            canon_var: "nk_canon".to_string(),
+            val_query_var: Some("nk_q".to_string()),
+            class_mult_vars: BTreeMap::from([(0, "nk_m".to_string())]),
+            class_present_vars: BTreeMap::new(),
+        });
+        alias_meta.venn_pools.push(BapaVennPoolVars {
+            mask: 0b1,
+            distinct_var: "np".to_string(),
+            class_mult_vars: BTreeMap::from([(0, "mp".to_string())]),
+            cur_in_pool_var: None,
+            entity_ty: None,
+        });
+        assert!(matches!(
+            materialize_bapa_events(
+                &alias_meta,
+                &BTreeMap::from([
+                    ("nk_canon".into(), "true".into()),
+                    ("nk_m".into(), "0".into()),
+                    ("np".into(), "1".into()),
+                    ("mp".into(), "1".into()),
+                ]),
+                100,
+                4,
+            ),
+            BapaMaterializedResult::InvalidModel(_)
+        ));
+    }
+
+    #[test]
+    fn r2_03_dual_bapa_uniformity_guards_pins_sorts_enums_and_strict_mirrors() {
+        let schema_src = r#"
+            namespace BapaU {
+                entity Agent;
+                entity Gateway;
+                action "Approve" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: { approver: String, x: Long, y: Long } },
+                };
+                action "Release" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: { x: Long, y: Long } },
+                };
+            }
+        "#;
+        let pol_src = r#"
+            permit(principal is BapaU::Agent, action == BapaU::Action::"Release", resource is BapaU::Gateway)
+            when temporal {
+                exists (d: Long). (
+                    (count_distinct_within(u, 1h, BapaU::Action::"Approve"::notice{ input.approver: u })) == d
+                    && d >= 2
+                )
+            };
+        "#;
+        let ps = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let cfg = AnalysisConfig::default();
+
+        // (b) `side_pins` compared across `valid_sides` ONLY, and ignored under `Unchecked`.
+        let svc_pinned = ServiceSchema::builder()
+            .event_schema_str(
+                r#"max_window = 24h
+                decision event <A>::request { ...inputs(A), }
+                event <A>::notice { ...inputs(A), pin tag: Long = context.input.x, }
+                "#,
+            )
+            .build()
+            .expect("svc_pinned");
+        let svc_unpinned = ServiceSchema::builder()
+            .event_schema_str(
+                r#"max_window = 24h
+                decision event <A>::request { ...inputs(A), }
+                event <A>::notice { ...inputs(A), tag: Long, }
+                "#,
+            )
+            .build()
+            .expect("svc_unpinned");
+        let b_pin = CompiledDogwoodBundle::from_source(pol_src, &svc_pinned, &ps, &cfg).expect("p");
+        let b_unp =
+            CompiledDogwoodBundle::from_source(pol_src, &svc_unpinned, &ps, &cfg).expect("u");
+        let rel_env = b_pin
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Release"))
+            .expect("Release")
+            .env();
+        let u_pin_diff = EventUniverse::build(&[&b_pin, &b_unp], rel_env);
+        let plan_strict = analyze_bapa_distinct_leaves_with_mirror(
+            b_unp.executable_leaves(),
+            &u_pin_diff,
+            cfg.clock,
+            MirrorMode::Strict,
+        )
+        .expect("splits on asymmetric pin");
+        let approve_id = u_pin_diff
+            .signatures
+            .iter()
+            .find(|s| s.action == "Approve" && s.kind == "notice")
+            .expect("Approve::notice")
+            .id;
+        assert!(
+            plan_strict.non_key_atoms_by_sig[&approve_id]
+                .contains(&BapaNonKeyAtom::FieldPresent(vec!["tag".into()]))
+        );
+        let plan_unchecked = analyze_bapa_distinct_leaves_with_mirror(
+            b_unp.executable_leaves(),
+            &u_pin_diff,
+            cfg.clock,
+            MirrorMode::Unchecked,
+        )
+        .expect("unchecked ignores pins");
+        assert!(plan_unchecked.non_key_atoms_by_sig[&approve_id].is_empty());
+
+        // Invalid side (index 1 = false) must not cause spurious splitting when valid sides match.
+        let mut u_invalid_mid = u_pin_diff.clone();
+        u_invalid_mid.side_partition_keys.push(Vec::new());
+        u_invalid_mid.side_unlogged_isolation.push(false);
+        let sig_mid = &mut u_invalid_mid.signatures[approve_id];
+        sig_mid.side_valid = vec![true, false, true];
+        let pin_s0 = sig_mid.side_pins[0].clone();
+        sig_mid.side_pins = vec![pin_s0.clone(), Vec::new(), pin_s0];
+        let req_s0 = sig_mid
+            .side_required_fields
+            .get(&0)
+            .cloned()
+            .unwrap_or_default();
+        sig_mid.side_required_fields.insert(2, req_s0);
+        if let Some(sorts_s0) = sig_mid.side_field_sorts.get(&0).cloned() {
+            sig_mid.side_field_sorts.insert(2, sorts_s0);
+        }
+        let plan_mid = analyze_bapa_distinct_leaves_with_mirror(
+            b_unp.executable_leaves(),
+            &u_invalid_mid,
+            cfg.clock,
+            MirrorMode::Strict,
+        )
+        .expect("invalid side ignored");
+        assert!(plan_mid.non_key_atoms_by_sig[&approve_id].is_empty());
+
+        // (a) Missing `sig.fields` or `universe.tracked_fields` entry for an asymmetric required
+        //     field falls back to `None`.
+        let mut u_missing_req = EventUniverse::build(&[&b_unp, &b_unp], rel_env);
+        u_missing_req.signatures[approve_id]
+            .side_required_fields
+            .entry(1)
+            .or_default()
+            .insert(vec!["ghost".into()]);
+        assert!(
+            analyze_bapa_distinct_leaves_with_mirror(
+                b_unp.executable_leaves(),
+                &u_missing_req,
+                cfg.clock,
+                MirrorMode::Strict,
+            )
+            .is_none()
+        );
+        let mut u_untracked_req = EventUniverse::build(&[&b_unp, &b_unp], rel_env);
+        let badge_path = vec!["badge".to_string()];
+        u_untracked_req.signatures[approve_id]
+            .fields
+            .insert(badge_path.clone(), (TemporalSort::String, false));
+        u_untracked_req.signatures[approve_id]
+            .side_required_fields
+            .entry(1)
+            .or_default()
+            .insert(badge_path.clone());
+        u_untracked_req.tracked_fields.remove(&badge_path);
+        assert!(
+            analyze_bapa_distinct_leaves_with_mirror(
+                b_unp.executable_leaves(),
+                &u_untracked_req,
+                cfg.clock,
+                MirrorMode::Strict,
+            )
+            .is_none()
+        );
+
+        // (c) Differing `side_field_sorts` (allowed_types set difference) returns `None`,
+        //     while reordered identical sets remain accepted.
+        let mut u_sort_diff = EventUniverse::build(&[&b_unp, &b_unp], rel_env);
+        let role_path = vec!["role".to_string()];
+        u_sort_diff.signatures[approve_id].fields.insert(
+            role_path.clone(),
+            (
+                TemporalSort::Entity {
+                    allowed_types: vec!["BapaU::A".into(), "BapaU::B".into()],
+                },
+                false,
+            ),
+        );
+        u_sort_diff.signatures[approve_id]
+            .side_field_sorts
+            .entry(0)
+            .or_default()
+            .insert(
+                role_path.clone(),
+                TemporalSort::Entity {
+                    allowed_types: vec!["BapaU::A".into()],
+                },
+            );
+        u_sort_diff.signatures[approve_id]
+            .side_field_sorts
+            .entry(1)
+            .or_default()
+            .insert(
+                role_path.clone(),
+                TemporalSort::Entity {
+                    allowed_types: vec!["BapaU::A".into(), "BapaU::B".into()],
+                },
+            );
+        assert!(
+            analyze_bapa_distinct_leaves_with_mirror(
+                b_unp.executable_leaves(),
+                &u_sort_diff,
+                cfg.clock,
+                MirrorMode::Strict,
+            )
+            .is_none()
+        );
+        u_sort_diff.signatures[approve_id]
+            .side_field_sorts
+            .entry(0)
+            .or_default()
+            .insert(
+                role_path.clone(),
+                TemporalSort::Entity {
+                    allowed_types: vec!["BapaU::B".into(), "BapaU::A".into()],
+                },
+            );
+        assert!(
+            analyze_bapa_distinct_leaves_with_mirror(
+                b_unp.executable_leaves(),
+                &u_sort_diff,
+                cfg.clock,
+                MirrorMode::Strict,
+            )
+            .is_some()
+        );
+
+        // (d) Differing `side_enum_entities` for a referenced entity type returns `None`.
+        u_sort_diff
+            .side_enum_entities
+            .insert(0, BTreeMap::from([("BapaU::A".into(), vec!["e1".into()])]));
+        u_sort_diff.side_enum_entities.insert(
+            1,
+            BTreeMap::from([("BapaU::A".into(), vec!["e1".into(), "e2".into()])]),
+        );
+        assert!(
+            analyze_bapa_distinct_leaves_with_mirror(
+                b_unp.executable_leaves(),
+                &u_sort_diff,
+                cfg.clock,
+                MirrorMode::Strict,
+            )
+            .is_none()
+        );
+
+        // (e) Differing `Strict` same-mirror-source groups returns `None` under `Strict`,
+        //     while remaining accepted under `Current` and `Unchecked`.
+        let svc_same_grp = ServiceSchema::builder()
+            .event_schema_str(
+                r#"max_window = 24h
+                decision event <A>::request { ...inputs(A), }
+                event <A>::notice {
+                    ...inputs(A),
+                    pin a: Long = context.input.x,
+                    pin b: Long = context.input.x,
+                }
+                "#,
+            )
+            .build()
+            .expect("svc_same_grp");
+        let svc_diff_grp = ServiceSchema::builder()
+            .event_schema_str(
+                r#"max_window = 24h
+                decision event <A>::request { ...inputs(A), }
+                event <A>::notice {
+                    ...inputs(A),
+                    pin a: Long = context.input.x,
+                    pin b: Long = context.input.y,
+                }
+                "#,
+            )
+            .build()
+            .expect("svc_diff_grp");
+        let b_sg =
+            CompiledDogwoodBundle::from_source(pol_src, &svc_same_grp, &ps, &cfg).expect("sg");
+        let b_dg =
+            CompiledDogwoodBundle::from_source(pol_src, &svc_diff_grp, &ps, &cfg).expect("dg");
+        let u_grp = EventUniverse::build(&[&b_sg, &b_dg], rel_env);
+        assert!(
+            analyze_bapa_distinct_leaves_with_mirror(
+                b_sg.executable_leaves(),
+                &u_grp,
+                cfg.clock,
+                MirrorMode::Strict,
+            )
+            .is_none()
+        );
+        assert!(
+            analyze_bapa_distinct_leaves_with_mirror(
+                b_sg.executable_leaves(),
+                &u_grp,
+                cfg.clock,
+                MirrorMode::Current,
+            )
+            .is_some()
+        );
+        assert!(
+            analyze_bapa_distinct_leaves_with_mirror(
+                b_sg.executable_leaves(),
+                &u_grp,
+                cfg.clock,
+                MirrorMode::Unchecked,
+            )
+            .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn r2_03_dual_bapa_asymmetric_required_field_finds_verified_counterexample() {
+        let lhs_schema = r#"
+            namespace Bapa {
+                entity Agent;
+                entity Gateway;
+                action "Approve" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: { approver: String, badge?: String } },
+                };
+                action "Release" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: {} },
+                };
+            }
+        "#;
+        let rhs_schema = lhs_schema.replace("badge?: String", "badge: String");
+        let events_src = r#"max_window = 24h
+            decision event <A>::request {
+                ...inputs(A),
+            }
+            event <A>::notice {
+                ...inputs(A),
+            }
+        "#;
+        let lhs_src = r#"
+            permit(principal is Bapa::Agent, action == Bapa::Action::"Release", resource is Bapa::Gateway)
+            when temporal {
+                exists (d: Long). (
+                    (count_distinct_within(u, 1h, Bapa::Action::"Approve"::notice{ input.approver: u })) == d
+                    && d == 2
+                )
+            };
+        "#;
+        let rhs_src = lhs_src.replace("d == 2", "d == 1");
+        let cfg = AnalysisConfig::default();
+        let svc = ServiceSchema::builder()
+            .event_schema_str(events_src)
+            .build()
+            .expect("svc");
+        let ps_lhs = PolicySchema::from_cedarschema_str(lhs_schema).expect("lhs schema");
+        let ps_rhs = PolicySchema::from_cedarschema_str(&rhs_schema).expect("rhs schema");
+        let lhs = CompiledDogwoodBundle::from_source(lhs_src, &svc, &ps_lhs, &cfg).expect("lhs");
+        let rhs = CompiledDogwoodBundle::from_source(&rhs_src, &svc, &ps_rhs, &cfg).expect("rhs");
+
+        // Confirm BAPA splits `Approve::notice` on `input.badge` presence into two keyed classes.
+        let rel_env = lhs
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Release"))
+            .expect("Release env")
+            .env();
+        let univ = EventUniverse::build(&[&lhs, &rhs], rel_env);
+        let mut combined_leaves = lhs.executable_leaves().to_vec();
+        combined_leaves.extend_from_slice(rhs.executable_leaves());
+        let plan = analyze_bapa_distinct_leaves_with_mirror(
+            &combined_leaves,
+            &univ,
+            cfg.clock,
+            cfg.mirror,
+        )
+        .expect("dual BAPA plan");
+        let approve_id = univ
+            .signatures
+            .iter()
+            .find(|s| s.action == "Approve" && s.kind == "notice")
+            .expect("Approve::notice")
+            .id;
+        assert_eq!(
+            plan.non_key_atoms_by_sig[&approve_id],
+            vec![BapaNonKeyAtom::FieldPresent(vec![
+                "input".into(),
+                "badge".into()
+            ])]
+        );
+        assert_eq!(plan.basic_classes.len(), 2);
+
+        let rep = crate::verifier::compare_bundles(
+            &lhs,
+            &rhs,
+            crate::tier::ComparisonKind::Disjoint,
+            crate::witness::DeploymentSchedule::ColdStart,
+            &cfg,
+        )
+        .await
+        .expect("compare_bundles");
+        assert!(
+            !rep.passed,
+            "R2-03 counterexample must not prove Disjoint: {rep:?}"
+        );
+        let release_out = rep
+            .env_outcomes
+            .iter()
+            .find(|e| e.env.action.contains("Release"))
+            .expect("Release outcome");
+        match &release_out.outcome {
+            crate::tier::CheckOutcome::Counterexample { witness } => {
+                assert_eq!(
+                    witness.status,
+                    crate::witness::WitnessStatus::VerifiedReplay
+                );
+            }
+            other => {
+                panic!("expected VerifiedReplay Counterexample for R2-03 fixture, got {other:?}")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_04_bapa_zero_max_phys_history_is_not_unbounded_global_proof() {
+        let schema_src = r#"
+            namespace Bapa {
+                entity Agent;
+                entity Gateway;
+                action "Approve" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: { approver: String, badge?: String } },
+                };
+                action "Release" appliesTo {
+                    principal: [Agent],
+                    resource: [Gateway],
+                    context: { input: {} },
+                };
+            }
+        "#;
+        let events_src = r#"max_window = 24h
+            decision event <A>::request {
+                ...inputs(A),
+            }
+            event <A>::notice {
+                ...inputs(A),
+            }
+        "#;
+        let pol_src = r#"
+            permit(principal is Bapa::Agent, action == Bapa::Action::"Release", resource is Bapa::Gateway)
+            when temporal {
+                exists (d: Long). (
+                    (count_distinct_within(u, 1h, Bapa::Action::"Approve"::notice{ input.approver: u })) == d
+                    && d >= 2
+                )
+            };
+        "#;
+        let mut cfg = AnalysisConfig::default();
+        cfg.tier2.max_phys_history = 0;
+        let svc = ServiceSchema::builder()
+            .event_schema_str(events_src)
+            .build()
+            .expect("svc");
+        let ps = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let bundle = CompiledDogwoodBundle::from_source(pol_src, &svc, &ps, &cfg).expect("bundle");
+
+        let outcome = crate::check_always_denies(&bundle, &cfg)
+            .await
+            .expect("check_always_denies");
+        match outcome {
+            crate::tier::CheckOutcome::Proved { scope } => {
+                assert_eq!(scope.max_phys_history, Some(0));
+                assert!(scope.is_phys_history_restricted());
+                assert!(!scope.is_unbounded_global_proof());
+                assert!(scope.is_bounded_or_unbounded_proof_without_narrowing());
+            }
+            other => panic!("expected Proved under max_phys_history = 0, got {other:?}"),
+        }
     }
 }

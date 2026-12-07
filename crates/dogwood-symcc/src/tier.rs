@@ -16,8 +16,8 @@ use crate::classifier::{
     BoundCertificate, LeafPolarity, QueryContributionSpec, all_leaves_bipolar,
     build_sound_slot_schedule, classify_mem0_pair, classify_mem0_single, compute_integer_cone_j,
     compute_sound_flat_bound, derive_proven_sum_field_bounds,
-    derive_proven_sum_field_bounds_with_universe, domain_was_narrowed, effective_symbolic_domain,
-    scan_comparison_leaf_polarities,
+    derive_proven_sum_field_bounds_with_universe_and_mirror, domain_was_narrowed,
+    effective_symbolic_domain, scan_comparison_leaf_polarities,
 };
 use crate::config::{
     AnalysisConfig, ClockDiscipline, DecisionMode, EngineMode, MirrorMode, QueryDomain,
@@ -289,6 +289,11 @@ impl ProofScope {
         self.requested_domain.is_some()
     }
 
+    pub fn is_phys_history_restricted(&self) -> bool {
+        self.max_phys_history
+            .is_some_and(|cap| cap < crate::config::DEFAULT_MAX_PHYS_HISTORY)
+    }
+
     pub fn is_unbounded_global_proof(&self) -> bool {
         !matches!(self.tier_used, TierLevel::Tier3BoundedK(_))
             && self
@@ -297,6 +302,7 @@ impl ProofScope {
                 .is_none_or(|c| c.is_unbounded_complete())
             && !self.is_domain_narrowed()
             && !matches!(self.provider_tier, ProviderModelTier::ContractOverApprox)
+            && !self.is_phys_history_restricted()
     }
 
     pub fn is_bounded_or_unbounded_proof_without_narrowing(&self) -> bool {
@@ -834,7 +840,9 @@ pub(crate) fn compute_extended_flat_schedule(
         stats.windows.len() + 1 + usize::from(config.clock == ClockDiscipline::Arrival);
 
     let mut box_analysis = match universe {
-        Some(u) => derive_proven_sum_field_bounds_with_universe(leaves, u),
+        Some(u) => {
+            derive_proven_sum_field_bounds_with_universe_and_mirror(leaves, u, config.mirror)
+        }
         None => derive_proven_sum_field_bounds(leaves),
     };
     if universe.is_none() {
@@ -3064,5 +3072,68 @@ mod tests {
             TierLevel::Tier3BoundedK(cfg_no_mem0.max_history_k)
         );
         Ok(())
+    }
+
+    #[test]
+    fn r2_04_phys_history_restriction_gates_unbounded_global_proof() {
+        let default_cfg = AnalysisConfig::default();
+        assert_eq!(
+            default_cfg.tier2.max_phys_history,
+            crate::config::DEFAULT_MAX_PHYS_HISTORY
+        );
+        let env = RequestEnvSummary {
+            principal: "Owl::Agent".into(),
+            action: r#"Owl::Action::"Transfer""#.into(),
+            resource: "Owl::Gateway".into(),
+        };
+
+        let global_scope = ProofScope::from_config(
+            &default_cfg,
+            ProviderModelTier::None,
+            TierLevel::Tier2ExactDecidable,
+        );
+        assert_eq!(
+            global_scope.max_phys_history,
+            Some(crate::config::DEFAULT_MAX_PHYS_HISTORY)
+        );
+        assert!(!global_scope.is_phys_history_restricted());
+        assert!(global_scope.is_unbounded_global_proof());
+        assert!(global_scope.is_bounded_or_unbounded_proof_without_narrowing());
+
+        for cap in [0u64, 42u64] {
+            let mut restricted_cfg = AnalysisConfig::default();
+            restricted_cfg.tier2.max_phys_history = cap;
+            let scope = ProofScope::from_config(
+                &restricted_cfg,
+                ProviderModelTier::None,
+                TierLevel::Tier2ExactDecidable,
+            );
+            assert_eq!(scope.max_phys_history, Some(cap));
+            assert!(scope.is_phys_history_restricted());
+            assert!(!scope.is_unbounded_global_proof());
+            assert!(scope.is_bounded_or_unbounded_proof_without_narrowing());
+
+            let rep = ComparisonReport::from_env_outcomes(
+                ComparisonKind::Implies,
+                vec![EnvComparisonOutcome {
+                    env: env.clone(),
+                    outcome: CheckOutcome::Proved {
+                        scope: scope.clone(),
+                    },
+                }],
+            );
+            assert!(!rep.passed);
+            assert!(rep.inconclusive);
+            assert!(rep.all_proved_allowing_bounded());
+
+            let merged_lr = global_scope.clone().merged(scope.clone());
+            let merged_rl = scope.merged(global_scope.clone());
+            assert_eq!(merged_lr.max_phys_history, Some(cap));
+            assert_eq!(merged_rl.max_phys_history, Some(cap));
+            assert!(merged_lr.is_phys_history_restricted());
+            assert!(merged_rl.is_phys_history_restricted());
+            assert!(!merged_lr.is_unbounded_global_proof());
+            assert!(!merged_rl.is_unbounded_global_proof());
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! Stratified Abstraction（CAV 2020 + `cedar-owl` 全量对齐）集成验收测试套件。
 //!
-//! 覆盖 12 项核心验收场景（含独立时序嵌套窗口链早停测试，共 13 个 `#[tokio::test]` 用例）：
+//! 覆盖 13 项核心验收场景（含独立时序嵌套窗口链早停与 R2-07/R2-04 门禁测试，共 14 个 `#[tokio::test]` 用例）：
 //! 1. CAV 2020 Fig. 1 精确 3 条重叠立方体、无 `other`、强引理查询界与形式化 `check_implies` 覆盖证明；
 //! 2. IPv4/IPv6 嵌套 CIDR 前缀树（深度 >= 2）与边界 IP 原生重放探测；
 //! 3. 多组 DAG 成员未声明单亲时的 Option A 单子节点退化与无漏报覆盖；
@@ -12,7 +12,8 @@
 //! 9. 整数区间非穷举隐式残余早停（`alice` 单条无 `level` 条件，`bob` 保留 `level >= 10`）；
 //! 10. `focus_dims` 白名单、`max_dims` 优先级截断与 `max_queries` 超预算安全过近似；
 //! 11. `SaTraceReport` 完整记录 `bfs_query`、`finding_accepted`、`disjoint_refined` 与 `dequeue_pruned`；
-//! 12. 基于确定性 `xorshift64*` 的 1,200 随机请求健全性与单立方体不可约性采样，以及时序嵌套窗口链早停与双出口 ceiling 导出。
+//! 12. 基于确定性 `xorshift64*` 的 1,200 随机请求健全性与单立方体不可约性采样，以及时序嵌套窗口链早停与双出口 ceiling 导出；
+//! 13. R2-07 必填实体属性 `has` 存在性检查的局部存储导出门禁与 R2-04 受限 `max_phys_history` 全局门禁。
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -21,7 +22,7 @@ use cedar_policy::{
     Authorizer, Context, Decision, Entities, EntityUid, PolicySet, Request, Schema, ValidationMode,
     Validator,
 };
-use dogwood_language::{PolicySchema, ServiceSchema};
+use dogwood_language::{Authorizer as DogwoodAuthorizer, Event, PolicySchema, ServiceSchema};
 use dogwood_owl::sa::{
     AccessSummaryBudget, AccessSummaryResult, BfsStepTrace, CeilingExportOptions, CubeStatus,
     DimensionTrace, EnvTrace, LatticeNodeTrace, SaTraceReport, SigmaKind, SummaryCube,
@@ -29,8 +30,8 @@ use dogwood_owl::sa::{
     summarize_access, summarize_access_with_trace,
 };
 use dogwood_symcc::{
-    AnalysisConfig, CheckOutcome, CompiledDogwoodBundle, DecisionMode, DeploymentSchedule,
-    WitnessStatus, check_implies,
+    AnalysisConfig, CheckOutcome, CompiledDogwoodBundle, DecisionKind, DecisionMode,
+    DeploymentSchedule, ProofScope, WitnessStatus, apply_decision_mode, check_implies,
 };
 
 // ---------------------------------------------------------------------------
@@ -178,6 +179,7 @@ fn export_and_validate_ceiling(
             CeilingExportOptions {
                 project_temporal: false,
                 allow_single_parent_axioms: true,
+                require_partial_store_soundness: false,
             },
         )
         .expect("显式授权单亲前提时 export_ceiling_with_options 必须成功")
@@ -1822,6 +1824,13 @@ impl XorShift64Star {
 }
 
 fn single_cube_ceiling(res: &AccessSummaryResult, cube: &SummaryCube) -> (String, PolicySet) {
+    assert!(
+        res.proof_scope
+            .as_ref()
+            .is_some_and(ProofScope::is_unbounded_global_proof),
+        "单立方体导出要求来源摘要携带无界全局 proof_scope: {:?}",
+        res.proof_scope
+    );
     let mini = AccessSummaryResult {
         env: res.env.clone(),
         sigma_kind: res.sigma_kind,
@@ -1830,9 +1839,10 @@ fn single_cube_ceiling(res: &AccessSummaryResult, cube: &SummaryCube) -> (String
         queries_used: 0,
         truncated: false,
         global_minimality_certified: true,
-        proof_scope: None,
+        proof_scope: res.proof_scope.clone(),
         single_parent_axioms: res.single_parent_axioms.clone(),
         minimality_cert: None,
+        required_entity_attr_has_tests: Vec::new(),
     };
     let src = export_ceiling(&[mini]).expect("单立方体 export_ceiling 必须成功");
     let pset = PolicySet::from_str(&src)
@@ -2184,5 +2194,150 @@ async fn nested_temporal_window_chain_early_stop() {
     assert!(
         implies.passed,
         "原时序策略必须蕴含静态投影 ceiling:\n{implies}\n{proj_src}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 13. R2-07 & R2-04：必填属性 has 局部存储门禁与受限 max_phys_history 门禁
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn r2_required_attr_has_partial_store_and_restricted_max_phys_history_gates() {
+    // (a) R2-07：Schema 声明必填属性 User.level: Long，策略测试 `!(principal has level)`。
+    const R2_07_SCHEMA: &str = r#"
+    entity User { level: Long };
+    entity Doc;
+    action "Read" appliesTo { principal: [User], resource: [Doc], context: {} };
+    "#;
+    const R2_07_POLICY: &str = r#"
+    permit(principal is User, action == Action::"Read", resource is Doc)
+    when { !(principal has level) };
+    "#;
+
+    let cfg = AnalysisConfig::default();
+    let bundle = compile_bundle(R2_07_SCHEMA, R2_07_POLICY, &cfg);
+
+    // 原生 Dogwood 在无实体记录（裸作用域实体 / 空实体存储）下无错误返回 Allow。
+    let bare_event = Event::builder_for(&["Action"], "Read", "request")
+        .timestamp(1)
+        .principal_for("User", "u")
+        .resource_for("Doc", "d")
+        .build();
+    let mut dogwood_az = DogwoodAuthorizer::builder(bundle.lowered().clone())
+        .mirror_rule(cfg.mirror.as_mirror_rule())
+        .build()
+        .expect("原生 Dogwood Authorizer 构建成功");
+    let resp = dogwood_az
+        .submit(&bare_event)
+        .expect("裸作用域 Read 事件应通过事件符合性检查")
+        .expect("Read 决策事件必须返回 Response");
+    let (native_decision, native_errors) = apply_decision_mode(&resp, cfg.decision_mode);
+    assert!(
+        native_errors.is_empty(),
+        "!(principal has level) 在裸作用域实体上不应产生错误: {native_errors:?}"
+    );
+    assert_eq!(
+        native_decision,
+        DecisionKind::Allow,
+        "R2-07: 原生 Dogwood 在裸作用域实体（空实体存储）下必须 Allow"
+    );
+
+    // SA 摘要在 TypedImageDomain 下证明 UNSAT（0 条立方体），并记录 required_entity_attr_has_tests。
+    let results = summarize_access(
+        &bundle,
+        SigmaKind::May,
+        &AccessSummaryBudget::default(),
+        &cfg,
+    )
+    .await
+    .expect("R2-07 策略摘要成功");
+    assert_eq!(results.len(), 1);
+    let summary = &results[0];
+    assert!(
+        summary.cubes.is_empty(),
+        "TypedImageDomain 下 !(principal has level) 应为 UNSAT（0 条立方体）: {summary}"
+    );
+    assert!(
+        !summary.required_entity_attr_has_tests.is_empty(),
+        "R2-07: 摘要必须记录对 Schema 必填实体属性的 has 存在性检查"
+    );
+
+    // 开启 require_partial_store_soundness 时必须拒绝导出。
+    let strict_export = export_ceiling_with_options(
+        &results,
+        None,
+        CeilingExportOptions {
+            project_temporal: false,
+            allow_single_parent_axioms: false,
+            require_partial_store_soundness: true,
+        },
+    );
+    assert!(
+        strict_export.is_err(),
+        "R2-07: require_partial_store_soundness=true 必须拒绝含必填属性 has 检查的摘要: {strict_export:?}"
+    );
+
+    // 默认 export_ceiling 成功导出并附带 DOMAIN-NOTE (TypedImageDomain only) 注释。
+    let default_ceiling =
+        export_ceiling(&results).expect("默认 export_ceiling 应成功导出并附域提示注释");
+    assert!(
+        default_ceiling.contains("DOMAIN-NOTE (TypedImageDomain only)"),
+        "R2-07: 默认导出的 ceiling 必须包含 `DOMAIN-NOTE (TypedImageDomain only)` 注释:\n{default_ceiling}"
+    );
+    let default_pset = PolicySet::from_str(&default_ceiling)
+        .unwrap_or_else(|e| panic!("默认导出 ceiling 解析失败: {e}\n{default_ceiling}"));
+    let r2_07_schema = parse_cedar_schema(R2_07_SCHEMA);
+    validate_cedar_strict(&r2_07_schema, &default_pset, &default_ceiling);
+
+    // (b) R2-04：下调 max_phys_history = 0 产出的受限 proof_scope 严禁通过全局门禁与红线导出。
+    const R2_04_SCHEMA: &str = r#"
+    namespace Demo {
+        entity Agent;
+        entity Acc;
+        action "Approve" appliesTo { principal: [Agent], resource: [Acc] };
+        action "Transfer" appliesTo { principal: [Agent], resource: [Acc] };
+    }
+    "#;
+    const R2_04_POLICY: &str = r#"
+    permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Acc)
+    when temporal {
+        exists (c: Long). (
+            (count_within(1h, Demo::Action::"Approve"::request{})) == c
+            && c >= 2
+        )
+    };
+    "#;
+
+    let mut cfg_zero = AnalysisConfig::default();
+    cfg_zero.tier2.max_phys_history = 0;
+    let temporal_bundle = compile_bundle(R2_04_SCHEMA, R2_04_POLICY, &cfg_zero);
+    let restricted_results = summarize_access(
+        &temporal_bundle,
+        SigmaKind::May,
+        &AccessSummaryBudget::default(),
+        &cfg_zero,
+    )
+    .await
+    .expect("max_phys_history=0 摘要执行成功");
+    let transfer_res = restricted_results
+        .iter()
+        .find(|r| r.env.action.contains("Transfer"))
+        .expect("结果应包含 Transfer 环境");
+    let scope = transfer_res
+        .proof_scope
+        .as_ref()
+        .expect("R2-04: Transfer 摘要必须携带 proof_scope");
+    assert_eq!(scope.max_phys_history, Some(0));
+    assert!(
+        scope.is_phys_history_restricted(),
+        "R2-04: max_phys_history=0 必须置 is_phys_history_restricted() == true: {scope:?}"
+    );
+    assert!(
+        !scope.is_unbounded_global_proof(),
+        "R2-04: max_phys_history=0 必须置 is_unbounded_global_proof() == false: {scope:?}"
+    );
+    assert!(
+        export_ceiling(&restricted_results).is_err(),
+        "R2-04: export_ceiling 必须拒绝 max_phys_history=0 产出的受限摘要"
     );
 }

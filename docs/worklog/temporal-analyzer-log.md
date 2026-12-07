@@ -744,3 +744,76 @@ Agent：`99ddfdbb-661e-489b-8522-de62892c598e`。
   6. `sa/types.rs:504` 未折叠 tag UUF（过近似）。
   7. `queries.rs:7187-7234` 配额竞态回放未调用 `ReplayVerifier` 时钟检查（由 `queries.rs:6192-6199` 闭桶约束保证不可达）。
   8. 杂项：`solver.rs:765` 单次路径备注、基准 provenance 记录基线 `7299c15`（采样自提交前工作树）、基准 16 行未显式列出 `inconclusive=true`、`export_ceiling` 与 `project_cond_to_may` 接受 `proof_scope: None`（仅预算截断 `TOP` 立方体路径产生）。
+
+## 12. 第二轮 Professor（codex/gpt-6.2-astra）增量落盘审查、四路并行修复与独立签收（2026-12-08）
+
+### 12.1 基线与增量落盘评审过程
+
+- 基线提交：`b68128c1c8ab71a34ce7fa0bb138222bb8cd423a`（短哈希 `b68128c`，第一轮 `P0`–`P4` 修复与第 11 节工作日志推送至 `origin/master`，共 37 文件 `+23733 / -5820`）。
+- 增量落盘机制：Codex 额度恢复后，派出 `Professor` 代理（`codex/gpt-6.2-astra`，`thinkingOptionId: xhigh`，`98243448-4a14-44ec-ba5e-3ebf9244e890`；避开两次触发服务端风险门禁的 `gpt-6.2-sol`），按健全性优先级依次审查 10 条路线，并预先初始化 `docs/worklog/professor-review-b68128c.md` 作为唯一可写文件，强制每发现一条候选/已核实问题或每完成一条路线即刻 `cat >>` 追加检查点。
+- 执行结果：共执行 225 步后于 `2026-12-08T01:14:16+08:00` 触及 Codex 用量上限（`06:03` 恢复），因实时增量落盘，全部 10 条审查路线检查点与 14 条发现（`R2-01`–`R2-14`，180 行、32,496 字节）完整保留且未触碰任何源码文件。中止前最后排查的 `rhai-1.27.0` `Bool`/`String` 序比较经对照 `rhai-1.27.0/src/func/builtin.rs:351-389` 确认与 `rhai_compiler.rs` 一致（无新增缺陷）。
+- 核实结论：14 条发现全部属实（0 误报），含 **3 条 `P0-Soundness`**（`R2-03`、`R2-04`、`R2-07`）、**8 条 `P1-Precision-or-API`**（`R2-02`、`R2-05`、`R2-06`、`R2-08`、`R2-09`、`R2-12`、`R2-13`、`R2-14`）与 **3 条 `P3-Paper-Math-Gap`**（`R2-01`、`R2-10`、`R2-11`）。
+
+### 12.2 四路互不交叠并行修复包（`R2-A`..`R2-D`）
+
+预冻结跨文件公开接口契约后，并行派出 4 名 `Worker`（`antigravity/gemini-4-neon-xhigh`，`modeId: full-access`，禁跑 `cargo` 仅做 `rustfmt --edition 2024 --check`），17 个文件**首次合入即零错误零警告通过 `clippy`（`7.42s`）与 `rustfmt`**：
+
+- **`R2-A`（`1650cc1c`）**：`config.rs`、`tier.rs`、`classifier.rs`、`encoder/bapa_distinct.rs`、`witness.rs`、`sexpr.rs`
+  - `R2-04`（`P0-Soundness`）：`config.rs` 导出 `DEFAULT_MAX_PHYS_HISTORY: u64 = (1u64 << 62) - 1` 并加 64 位编译期断言 `size_of::<dogwood_language::Event>() >= 4`；`tier.rs` 新增 `ProofScope::is_phys_history_restricted()` 并在 `is_unbounded_global_proof()` 中强制 `!self.is_phys_history_restricted()`（保留 `is_bounded_or_unbounded_proof_without_narrowing` 兼容 `--allow-bounded-bmc`）。
+  - `R2-01`（`P3`）：在 `bapa_distinct.rs` 导出 `pub(crate) fn canonical_same_mirror_source_groups`，在 `classifier.rs` 新增 `derive_proven_sum_field_bounds_with_universe_and_mirror`（无 `mirror` 参数接口保守默认 `MirrorMode::Strict`），凡 `MirrorMode::Strict` 下同镜像源组大小 `>= 2` 与 `sum_fields_per_sig` 相交即调用 `st.reject_box(...)` 安全回退至 `IntegerCone`（同时消除双求和字段对角耦合与兄弟字段非凸谓词空洞）；`tier.rs` 透传 `config.mirror`。
+  - `R2-03`（`P0-Soundness`）：`analyze_bapa_distinct_leaves_with_mirror` 对所有 `valid_sides.len() >= 2` 的活跃历史签名统一校齐 `side_event_ok(..., None)`：将差异非键 `side_required_fields` 与（`mirror != Unchecked` 时）`side_pins` 切分为 `FieldPresent` 原子（字段不在 `sig.fields` 或 `universe.tracked_fields` 时返回 `None`），对差异 `side_field_sorts`（规范无序实体类型集比较）、`side_enum_entities` 及 `Strict` 下差异 `same_mirror_source_groups`（大小 `>= 2`）返回 `None` 安全回退 `Tier3BoundedK`。实证复现 `Professor` 的 `badge?: String` vs `badge: String` `Disjoint` 反例，现产出 `VerifiedReplay` 反例而非伪 `Proved`。
+  - `R2-02`（`P1`）：新增 `BapaMaterializedResult::InvalidModel(String)`；`materialize_bapa_events` 全面替换为严格 `try_read_u128` / `try_read_bool` / 键值解码并缓存首遍解码结果，彻底消除静默 `.unwrap_or(0)` 与 `.is_some_and(...)`；`witness.rs` 将 `InvalidModel` 传播为 `Err(Error::Serialization(...))`。
+  - `R2-08`（`P1`）：`sexpr.rs::parse_single_sexpr` 解析后跳过空白与注释并强制校验 EOF，拒绝 `() )` 与 `() (x)` 等尾部未消费内容。
+- **`R2-B`（`4cc89e15`）**：`encoder/clock_monitor.rs`、`encoder/parikh.rs`
+  - `R2-05`（`P1`）：新增二补码 256 位有符号整数 `WideInt`（`hi: i128, lo: u128`）与 `DbmCloseOutcome { Closed, Empty, ArithmeticOverflow }`；`IntDbm::try_close` 在拷贝缓冲上先走 `i128` 快路径，遇溢出无缝切换精确 `WideInt` Floyd–Warshall 闭包（精确识别负环为 `Empty`、忽略冗余较大候选、仅当最终规范项超出 `[MIN_FINITE, MAX_FINITE]` 时在不破坏/不标空 `self.entries` 下返回 `ArithmeticOverflow`）；`BranchCollector` 与全部 DFS/BFS/不变式校验点将 `ArithmeticOverflow` 传播为 `ResourceCapped` / `false`（降级 `Unknown`），不再静默跳过后继区。
+  - `R2-09`（`P1`）：`parikh::stratify_by_buckets` 改为返回 `Result<ParikhAutomaton, String>`，以 `num_base_states.checked_mul(r)` 阻断状态积溢出/回绕。
+  - `R2-12`（`P1`）：在 `validate_parikh_automaton`、`encode_parikh_image` 与 `reconstruct_eulerian_trail` 统一拒绝重复 `ParikhEdge::id`。
+  - `R2-13`（`P1`）：新增 `ParikhTrailResult::UnrepresentableFlow(String)`，在 `reconstruct_eulerian_trail` 中以精确无符号 256 位 `U256` 先完整校验端点、唯一 ID、Kirchhoff 守恒、桶交接、可达性与接受态，再区分 `InvalidFlow`、`UnrepresentableFlow` 与精确 `OverBudget`。`parikh.rs` 保持独立库未自动路由。
+- **`R2-C`（`c0e59f47`）**：`sa/types.rs`、`sa/engine.rs`、`sa/enhancements.rs`、`sa/ceiling.rs`、`perimeter.rs`、`cli.rs`
+  - `R2-06`（`P1`）：`project_cond_to_may` 将 `has_unbounded_scope` 改为 `.is_some_and(ProofScope::is_unbounded_global_proof)` 并新增 `MISSING_PROOF_SCOPE_PROJECTION_NOTE`；`export_ceiling_impl` 仅在 `is_syntactic_top_over_approx(summary)`（截断且保留无约束 `TOP` `BudgetCappedOverApprox` 立方体）时放行 `proof_scope: None`（并加 `// NOTE (syntactic-top)` 注释），拒绝一切受限缺失作用域摘要，同时在 `Err` 诊断中输出 `max_phys_history`。
+  - `R2-14`（`P1`）：`project_cond_to_may` 移除 `w.verdicts.is_empty() ||` 豁免，要求 `!w.verdicts.is_empty()` 且全部判决为 `DecisionKind::Allow`。
+  - `R2-07`（`P0-Soundness` for Theorem 8(2)）：`AccessSummaryResult` 新增向后兼容字段 `required_entity_attr_has_tests: Vec<String>`（`#[serde(default, skip_serializing_if = "Vec::is_empty")]`）；`CeilingExportOptions` 新增 `require_partial_store_soundness: bool`（默认 `false`）；`ceiling.rs` 实现 `collect_required_entity_attr_has_tests` / `_for_env`（递归扫描 `HasAttr` 与展开 `ExtHasAttr`，排除顶层 `Var::Context` 与纯上下文记录链，捕获 `principal`/`resource`/`context.user`/`context.rec.user` 等对 Schema 必填实体属性的 `has` 检查）；`engine.rs` 在全部 6 处 `AccessSummaryResult` 构造点填充并在 `enhancements.rs` 透传；`export_ceiling_impl` 在 `require_partial_store_soundness == true` 时返回 `Err`，默认模式下输出 `// DOMAIN-NOTE (TypedImageDomain only)` 头部注释；同步更新 `cli.rs` 字面量。
+  - `R2-10`（`P3`）：更新 `perimeter.rs::project_leaves_linear` 文档注释，如实区分 `O(|M_r|)` 记忆化 DAG 节点访问与 `O(k log k)` 有序映射查找及键名字符串比较开销。
+- **`R2-D`（`01b0c86d`）**：`docs/specs/math-model.md`、`tests/temporal_analyzer_acceptance.rs`、`tests/sa_stratified_abstraction.rs`
+  - 全面同步 `math-model.md` 对齐 `R2-01`..`R2-14`（含 `R2-11` 将定理 5 Frobenius 加速准确限定于单控制态自环 `post_ctrl == pre_ctrl` 并如实标注 `verify_unsat_invariant` 为共享普通后继转移的可执行 DBM 闭包校验；`R2-07` 在定理 8(2) 补充“无必填实体属性 `has` 检查”显式前提并给出 `!(principal has level)` 最小反例）。
+  - 更新 `temporal_analyzer_acceptance.rs`（`max_phys_history = 42 / 0` 断言 `is_phys_history_restricted()` 与 `!is_unbounded_global_proof()`；`stratify_by_buckets(...).expect(...)`）与 `sa_stratified_abstraction.rs`（新增 `R2-07` 与 `R2-04` 端到端集成测试）。
+- 集成微调：首遍测试仅 2 处失败——`sa::engine::tests::p3_witness_lifting_reduces_queries_and_preserves_exact_cover` 因 `AccessSummaryResult` 新增 1 个 `Vec<String>` 导致 debug 线程栈越界（在 `engine.rs` 为 `summarize_single_env_with_lattice` 与 `run_witness_lifting_phase` 补充 3 处 `Box::pin(...)` 解决），`bapa_distinct::tests::r2_03_dual_bapa_uniformity_guards_...` 改用 `b_unp.executable_leaves()` 排除 `b_pin` 自动下沉 `FieldEq` 干扰。
+
+### 12.3 独立只读签收审查（`Reviewer` `570d76df`，`antigravity/gemini-4-carbon`，`high`）
+
+- 先行派出的 `Engineer`（`55dd6859`，`antigravity/claude-opus-5-5`）在第 1 步触发第三方额度上限（约 3h34m 后恢复），随即切换由 `Reviewer`（`570d76df`，199 步只读审查）完成签收；全文归档于 `docs/worklog/reviewer-r2-signoff.md`（82 行、23,966 字节）。
+- Pass 1（`2026-12-08T02:27:02+08:00`）：`NEEDS FIXES` — 13/14 项 `FIXED`、`WideInt`/`U256`/`Box::pin`/Hygiene 全部 `VERIFIED`，检出 1 项 Major（`R2-04` 消费者旁路：`classifier.rs::map_to_greenlight_verdict` 未检查 `scope.is_phys_history_restricted()` 且存在性 `NotVerified` 未校验 `is_unbounded_global_proof()`；`perimeter.rs` 告警与原因文案缺 `max_phys_history` 说明）与 2 项 Minor（`bapa_distinct.rs` 活跃匿名 Venn 池下零重数激活具名键缺失 `val_query_var` 时跳过 `avoid_keys`；`analyze_bapa_distinct_leaves_with_mirror` 仅检查 `sig.fields` 未检查 `universe.tracked_fields`）。
+- 三处缺陷全部在 `classifier.rs`、`perimeter.rs`、`bapa_distinct.rs` 精确修复并补充回归断言。
+- Pass 2（`2026-12-08T02:32:12+08:00`）：**`PASS`**（14/14 项 `FIXED`，0 Critical、0 Major、0 Minor 残留，非测试生产代码 0 新增 `unwrap`/`expect`/`panic!`/`todo!`/`unimplemented!`/`unreachable!`）。
+
+### 12.4 关键实证发现与工程经验
+
+1. **增量检查点落盘彻底解决高推理代理额度中断丢进度问题**：强制 `Professor` 在独立 `.md` 日志按路线与单条发现实时 `cat >>` 落盘，使其在 225 步触及额度时完整保留 14 条高信噪比发现（100% 属实、含 3 条跨模型漏检的 `P0-Soundness`）。
+2. **多模型家族交叉审查的互补价值**：`R2-03`（双侧 BAPA 历史动作必填差异）、`R2-04`（`max_phys_history` 调低旁路全局证明）与 `R2-07`（`!(principal has level)` 在 `Entities::empty()` 下脱离 `TypedImageDomain` UNSAT）均穿透了第一轮 Gemini 与 Claude 审查，由 `codex/gpt-6.2-astra` 精准检出；随后 `gemini-4-carbon` 独立签收又进一步捕获 `map_to_greenlight_verdict` 旁路与 2 处库边界细节。
+3. **`TypedImageDomain` UNSAT 剪枝与部分/空实体存储的本质界限**：`has` 存在性检查对缺属性/裸实体返回 `false` 而非抛错，故 `HostStrict` fail-closed 无法覆盖 `!(e has req_attr)`；必须在代码与论文定理 8(2) 中显式引入“无必填实体属性 `has` 检查”前提并提供 `require_partial_store_soundness` 导出门禁。
+4. **全局证明谓词禁止手动复制**：`map_to_greenlight_verdict` 因手工复制 `ProofScope` 字段判断而在新增 `is_phys_history_restricted()` 后出现旁路，所有上层消费点应统一复用 `ProofScope::is_unbounded_global_proof()`。
+5. **预冻结接口契约 + 零交叠四路并发的稳定性**：4 名 `Worker` 不跑 `cargo` 并发编辑 17 个文件，首次合入即 0 编译错误、0 `clippy` 警告、0 `rustfmt` 差异。
+6. **异步状态机栈帧对结构字段增长极度敏感**：`AccessSummaryResult` 仅新增 1 个 `Vec<String>` 便在 2 MiB debug 线程栈上再次触发 Cedar `recursion limit reached`，大型 SA 异步入口均应默认 `Box::pin(...)`。
+
+### 12.5 验证结果与改动统计
+
+- `rustfmt --edition 2024 --check`（全部已改动 `.rs` 文件）：通过（0 diff）。
+- `CVC5=/home/lius/.local/bin/cvc5 cargo clippy --workspace --all-targets --locked -- -D warnings`：通过（0 warnings，`2.28s`）。
+- 最终 Pass-2 单遍 `CVC5=/home/lius/.local/bin/cvc5 cargo test --workspace --locked --no-fail-fast`：**`370 passed, 0 failed, 2 ignored`**（耗时 `1m23.413s`，较 `b68128c` 净增 `+17` 项第二轮回归测试，较 `7299c15` 累计净增 `+63` 项）：
+
+| 测试目标 | 结果（pass / fail / ignored） | 耗时 |
+| :--- | :--- | ---: |
+| `dogwood-owl` lib | `81 / 0 / 0` | `9.03s` |
+| `dogwood-owl` bin (`main.rs`) | `0 / 0 / 0` | `0.00s` |
+| `phase4_e2e_and_properties` | `13 / 0 / 0` | `0.62s` |
+| `phase5_benchmarks` | `1 / 0 / 1` | `0.26s` |
+| `phase5_differential_fuzz` | `8 / 0 / 1` | `18.47s` |
+| `sa_stratified_abstraction` | `14 / 0 / 0` | `0.75s` |
+| `temporal_analyzer_acceptance` | `10 / 0 / 0` | `3.00s` |
+| `dogwood-symcc` lib | `228 / 0 / 0` | `34.49s` |
+| `integration_and_diff` | `15 / 0 / 0` | `7.34s` |
+| Doc-tests（`dogwood_owl` / `dogwood_symcc`） | `0 / 0 / 0` | `0.00s` |
+
+- Release 6,400 迹差分模糊测试复跑（`cargo test --release --locked -p dogwood-owl --test phase5_differential_fuzz -- --ignored --nocapture`，耗时 `17.73s`，总含编译 `52.53s`，种子 `0x5a5e2026d0600f05`）：`1 passed`，`6,400` 迹、`52,622` 事件、`236` 次求解、`48/48` `VerifiedReplay` 见证、`3,792` 次 `cedar_policy::Authorizer` 红线核验（`0` 失配）、`10` 次跨层 BMC 核验（`0` 失配）、`0` 健全性失配，刷新 `docs/benchmarks/phase5-fuzz-summary.json`。
+- 相对 `b68128c` 改动统计（不含本工作日志）：`18` 个已跟踪文件修改（`3302 insertions(+), 387 deletions(-)`），新增 2 份归档审计文档（`docs/worklog/professor-review-b68128c.md`、`docs/worklog/reviewer-r2-signoff.md`）；`Cargo.toml`、`Cargo.lock`、`crates/*/Cargo.toml`、`../cedar-owl`、`../dogwood` 保持未改动。
+- 既定延后边界不变：`encoder/parikh.rs` 保持独立验证库未自动路由；`DecodedCedarState` 不解码 Cedar v4 实体 `tags`（`dogwood-language` v1.2.0 `EntityRecord` 无 `tags` 字段）。

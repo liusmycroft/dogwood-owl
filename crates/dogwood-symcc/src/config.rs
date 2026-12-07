@@ -198,6 +198,15 @@ impl fmt::Display for QueryDomain {
     }
 }
 
+/// 默认物理历史长度防回绕上界 $M_{\rm phys} = 2^{62} - 1$。
+///
+/// 在 64 位目标平台上，每条具体 `dogwood_language::Event` 至少占用 4 字节，
+/// 因此 $2^{62}$ 条事件超出 64 位有符号分配空间（`isize::MAX`）。
+pub const DEFAULT_MAX_PHYS_HISTORY: u64 = (1u64 << 62) - 1;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<dogwood_language::Event>() >= 4);
+
 /// Tier-2 扁平重数、可判定时序路由与 Provider 求解配置（落实 P0–P5 统一裁决）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -228,7 +237,7 @@ impl Default for Tier2Config {
     fn default() -> Self {
         Self {
             lazy_slot_widening: true,
-            max_phys_history: (1u64 << 62) - 1,
+            max_phys_history: DEFAULT_MAX_PHYS_HISTORY,
             shrink_delta_from_literals: false,
             enable_convex_box_bound: true,
             mem0_complete_k_cap: 64,
