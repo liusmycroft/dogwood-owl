@@ -278,9 +278,8 @@ impl CompiledDogwoodBundle {
         }
 
         let mut sorted_policies: Vec<&Policy> = cedar_pset.policies().collect();
-        sorted_policies.sort_by(|a, b| {
-            AsRef::<str>::as_ref(a.id()).cmp(AsRef::<str>::as_ref(b.id()))
-        });
+        sorted_policies
+            .sort_by(|a, b| AsRef::<str>::as_ref(a.id()).cmp(AsRef::<str>::as_ref(b.id())));
 
         let mut envs = Vec::with_capacity(req_envs.len());
         for env in req_envs {
@@ -659,22 +658,19 @@ fn computes_with_timepoint(term: &TemporalTerm, scope: &BinderScope) -> bool {
 fn scope_from_core(c: &PrincipalOrResourceConstraint) -> LeafScopeConstraint {
     match c {
         PrincipalOrResourceConstraint::Any => LeafScopeConstraint::Any,
-        PrincipalOrResourceConstraint::Is(ty)
-        | PrincipalOrResourceConstraint::IsIn(ty, _) => LeafScopeConstraint::IsType {
-            entity_type: ty.to_string(),
+        PrincipalOrResourceConstraint::Is(ty) | PrincipalOrResourceConstraint::IsIn(ty, _) => {
+            LeafScopeConstraint::IsType {
+                entity_type: ty.to_string(),
+            }
+        }
+        PrincipalOrResourceConstraint::Eq(EntityReference::EUID(uid)) => LeafScopeConstraint::Uid {
+            entity_type: uid.entity_type().to_string(),
+            membership: false,
         },
-        PrincipalOrResourceConstraint::Eq(EntityReference::EUID(uid)) => {
-            LeafScopeConstraint::Uid {
-                entity_type: uid.entity_type().to_string(),
-                membership: false,
-            }
-        }
-        PrincipalOrResourceConstraint::In(EntityReference::EUID(uid)) => {
-            LeafScopeConstraint::Uid {
-                entity_type: uid.entity_type().to_string(),
-                membership: true,
-            }
-        }
+        PrincipalOrResourceConstraint::In(EntityReference::EUID(uid)) => LeafScopeConstraint::Uid {
+            entity_type: uid.entity_type().to_string(),
+            membership: true,
+        },
         PrincipalOrResourceConstraint::Eq(EntityReference::Slot(_))
         | PrincipalOrResourceConstraint::In(EntityReference::Slot(_)) => LeafScopeConstraint::Any,
     }
@@ -956,7 +952,11 @@ mod tests {
         let bundle = CompiledDogwoodBundle::from_source(src, &service, &policy_schema, &cfg)
             .expect("带时序子句的合法 Dogwood 策略应零拷贝编译成功");
 
-        assert_eq!(bundle.envs().len(), 2, "Demo schema 含 Approve 与 Transfer 两个 RequestEnv");
+        assert_eq!(
+            bundle.envs().len(),
+            2,
+            "Demo schema 含 Approve 与 Transfer 两个 RequestEnv"
+        );
         assert_eq!(bundle.executable_leaves().len(), 1);
         assert_eq!(bundle.max_horizon_secs(), 600);
         assert!(bundle.executable_leaves()[0].relativized);
@@ -1192,8 +1192,9 @@ mod tests {
                 }
             };
         "#;
-        let err_neg = CompiledDogwoodBundle::from_source(neg_window_src, &service, &policy_schema, &cfg)
-            .expect_err("负窗口策略必须在入口被拒绝");
+        let err_neg =
+            CompiledDogwoodBundle::from_source(neg_window_src, &service, &policy_schema, &cfg)
+                .expect_err("负窗口策略必须在入口被拒绝");
         assert!(
             matches!(
                 err_neg,

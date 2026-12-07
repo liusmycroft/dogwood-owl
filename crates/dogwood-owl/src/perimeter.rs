@@ -49,6 +49,10 @@ pub struct ResourcePerimeter {
 }
 
 /// 网络与 Provider 外联周界配置（$I_{\rm net}$）。
+///
+/// 当同时配置 `expected_vpcs` 与 `expected_cidrs` 时按合取（`vpc_ok && cidr_ok`）检验；
+/// 省略 `vpc_attr` / `source_ip_attr` 且上下文存在多个候选字段路径时，同样对全部自动发现路径取合取，
+/// 防止仅约束单一辅助字段（如 `proxyIp`）而放行未受限主字段（如 `sourceIp`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NetworkPerimeter {
@@ -132,32 +136,56 @@ pub async fn check_data_perimeter(
     if !perimeter.identity.trusted_orgs.is_empty()
         || !perimeter.identity.delegation_actions.is_empty()
     {
-        check_identity_dimension(bundle, perimeter, config, &mut violations, &mut dimension_scopes)
-            .await?;
+        check_identity_dimension(
+            bundle,
+            perimeter,
+            config,
+            &mut violations,
+            &mut dimension_scopes,
+        )
+        .await?;
     }
     if !perimeter.resource.trusted_owners.is_empty() {
-        check_resource_dimension(bundle, perimeter, config, &mut violations, &mut dimension_scopes)
-            .await?;
+        check_resource_dimension(
+            bundle,
+            perimeter,
+            config,
+            &mut violations,
+            &mut dimension_scopes,
+        )
+        .await?;
     }
     if !perimeter.network.trusted_providers.is_empty()
         || perimeter.network.block_all_providers
         || !perimeter.network.expected_vpcs.is_empty()
         || !perimeter.network.expected_cidrs.is_empty()
     {
-        check_network_dimension(bundle, perimeter, config, &mut violations, &mut dimension_scopes)
-            .await?;
+        check_network_dimension(
+            bundle,
+            perimeter,
+            config,
+            &mut violations,
+            &mut dimension_scopes,
+        )
+        .await?;
     }
     if !perimeter.flow.sensitive_sinks.is_empty()
         && (!perimeter.flow.trusted_approvals.is_empty()
             || !perimeter.flow.untrusted_sources.is_empty())
     {
-        check_flow_dimension(bundle, perimeter, config, &mut violations, &mut dimension_scopes)
-            .await?;
+        check_flow_dimension(
+            bundle,
+            perimeter,
+            config,
+            &mut violations,
+            &mut dimension_scopes,
+        )
+        .await?;
     }
 
     let mut warnings = Vec::new();
     for (dim, scope) in &dimension_scopes {
-        if let Some(k) = scope.history_bound {
+        if let TierLevel::Tier3BoundedK(k) = scope.tier_used {
             warnings.push(format!(
                 "有界证明告警：数据周界维度 `{dim}` 处于 {:?}（K={k}）有界检验作用域，仅证明长度 <= {k} 历史内无越界",
                 scope.tier_used
@@ -179,22 +207,41 @@ pub async fn run_static_defect_checks(
     perimeter: Option<&PerimeterConfig>,
     config: &AnalysisConfig,
 ) -> Result<Vec<DefectFinding>> {
+    let (findings, _) = run_static_defect_checks_with_warnings(bundle, perimeter, config).await?;
+    Ok(findings)
+}
+
+/// 运行 6 类 Dogwood 专属静态缺陷全量诊断，并收集求解 `Unknown` / 有界未决告警（落实 M-3、m-4、S30）。
+pub async fn run_static_defect_checks_with_warnings(
+    bundle: &CompiledDogwoodBundle,
+    perimeter: Option<&PerimeterConfig>,
+    config: &AnalysisConfig,
+) -> Result<(Vec<DefectFinding>, Vec<String>)> {
     config.validate()?;
     let mut findings = Vec::new();
-    findings.extend(check_temporal_guard_degeneracy(bundle, config).await?);
+    let mut warnings = Vec::new();
+    findings.extend(check_temporal_guard_degeneracy_into(bundle, config, &mut warnings).await?);
 
     if let Some(p) = perimeter
         && !p.expected_isolation_keys.is_empty()
     {
         findings.extend(
-            check_cross_partition_state_bleed(bundle, &p.expected_isolation_keys, config).await?,
+            check_cross_partition_state_bleed_into(
+                bundle,
+                &p.expected_isolation_keys,
+                config,
+                &mut warnings,
+            )
+            .await?,
         );
     }
 
     let exemptions = perimeter
         .map(|p| p.static_exemptions.as_slice())
         .unwrap_or(&[]);
-    findings.extend(check_unconditional_permit_bypass(bundle, exemptions, config).await?);
+    findings.extend(
+        check_unconditional_permit_bypass_into(bundle, exemptions, config, &mut warnings).await?,
+    );
     findings.extend(check_shadowed_forbid(bundle, config).await?);
 
     if let Some(p) = perimeter
@@ -206,17 +253,27 @@ pub async fn run_static_defect_checks(
                 &p.quota_rules,
                 &p.expected_isolation_keys,
                 config,
+                &mut warnings,
             )
             .await?,
         );
     }
-    Ok(findings)
+    Ok((findings, warnings))
 }
 
 /// 缺陷 #1/#2：跨全部可达 `RequestEnv` 检查不可满足或恒真冗余时序守卫（落实 M-3）。
 pub async fn check_temporal_guard_degeneracy(
     bundle: &CompiledDogwoodBundle,
     config: &AnalysisConfig,
+) -> Result<Vec<DefectFinding>> {
+    let mut warnings = Vec::new();
+    check_temporal_guard_degeneracy_into(bundle, config, &mut warnings).await
+}
+
+async fn check_temporal_guard_degeneracy_into(
+    bundle: &CompiledDogwoodBundle,
+    config: &AnalysisConfig,
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<DefectFinding>> {
     config.validate()?;
     if bundle.executable_leaves().is_empty() {
@@ -240,6 +297,7 @@ pub async fn check_temporal_guard_degeneracy(
         if referenced.len() >= 2 {
             let mut static_reach_envs: Vec<RequestEnvSummary> = Vec::new();
             let mut rule_unsat_envs: Vec<RequestEnvSummary> = Vec::new();
+            let mut has_unknown_env = false;
             let mut rule_scope: Option<ProofScope> = None;
             for env_bundle in bundle.envs() {
                 if !bundle.env_has_decision_sig(env_bundle) {
@@ -251,20 +309,13 @@ pub async fn check_temporal_guard_degeneracy(
                 if m_r == Term::from(false) {
                     continue;
                 }
+                let env_sum = env_bundle.env_summary().clone();
                 let ctx_term = &env_bundle.symenv().request.context;
                 let static_sat = if referenced.len() <= 8 {
                     let s_r = existential_project_leaves(&m_r, ctx_term, &referenced);
-                    s_r != Term::from(false)
-                        && term_satisfiable_in_mode(
-                            bundle,
-                            env_bundle,
-                            &s_r,
-                            EnvQueryMode::ZeroHistory,
-                            config,
-                        )
-                        .await?
+                    static_term_satisfiable(bundle, env_bundle, &s_r, config).await?
                 } else {
-                    term_satisfiable_in_mode(
+                    match term_satisfiable_in_mode(
                         bundle,
                         env_bundle,
                         &m_r,
@@ -272,11 +323,24 @@ pub async fn check_temporal_guard_degeneracy(
                         config,
                     )
                     .await?
+                    {
+                        TermSat::Unknown(reason) if reason.contains("Tier-1 过近似可满足") => {
+                            TermSat::Sat
+                        }
+                        other => other,
+                    }
                 };
-                if !static_sat {
-                    continue;
+                match static_sat {
+                    TermSat::Unsat => continue,
+                    TermSat::Unknown(reason) => {
+                        has_unknown_env = true;
+                        warnings.push(format!(
+                            "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} @ {env_sum}: 静态可达性检验返回 unknown: {reason}"
+                        ));
+                        continue;
+                    }
+                    TermSat::Sat => {}
                 }
-                let env_sum = env_bundle.env_summary().clone();
                 static_reach_envs.push(env_sum.clone());
                 let q_rule = CustomEnvQuery {
                     target_terms: vec![m_r],
@@ -285,19 +349,43 @@ pub async fn check_temporal_guard_degeneracy(
                     expect_error: false,
                     expected_leaves: BTreeMap::new(),
                 };
-                if let CheckOutcome::Proved { scope } =
-                    solve_env_custom_query(bundle, env_bundle, &q_rule, config).await?
-                    && is_global_proof(&scope)
-                {
-                    rule_unsat_envs.push(env_sum);
-                    rule_scope = Some(merge_scope(rule_scope, scope));
+                match solve_env_custom_query(bundle, env_bundle, &q_rule, config).await {
+                    Ok(CheckOutcome::Proved { scope }) if is_global_proof(&scope) => {
+                        rule_unsat_envs.push(env_sum);
+                        ProofScope::merge_into(&mut rule_scope, scope);
+                    }
+                    Ok(CheckOutcome::Proved { scope }) => {
+                        has_unknown_env = true;
+                        warnings.push(format!(
+                            "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} @ {env_sum}: {BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}），无法全局判定不可满足",
+                            scope.tier_used, scope.history_bound
+                        ));
+                    }
+                    Ok(CheckOutcome::Counterexample { .. } | CheckOutcome::SymbolicSat { .. }) => {}
+                    Ok(CheckOutcome::Unknown { reason }) => {
+                        has_unknown_env = true;
+                        warnings.push(format!(
+                            "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} @ {env_sum}: {reason}"
+                        ));
+                    }
+                    Err(Error::ReplayMismatch { step, detail }) => {
+                        has_unknown_env = true;
+                        warnings.push(format!(
+                            "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} @ {env_sum}: 重放失配（step={step}）: {detail}"
+                        ));
+                    }
+                    Err(err) => return Err(err),
                 }
             }
             if !rule_unsat_envs.is_empty() {
-                let all_envs = rule_unsat_envs.len() == static_reach_envs.len();
+                let all_envs = !has_unknown_env && rule_unsat_envs.len() == static_reach_envs.len();
                 findings.push(DefectFinding {
                     kind: DefectKind::UnsatisfiableTemporalGuard,
-                    severity: if all_envs { Severity::High } else { Severity::Info },
+                    severity: if all_envs {
+                        Severity::High
+                    } else {
+                        Severity::Info
+                    },
                     policy_id: Some(pid.clone()),
                     leaf_id: None,
                     envs: rule_unsat_envs,
@@ -319,6 +407,7 @@ pub async fn check_temporal_guard_degeneracy(
             let mut reachable_envs: Vec<RequestEnvSummary> = Vec::new();
             let mut unsat_true_envs: Vec<RequestEnvSummary> = Vec::new();
             let mut unsat_false_envs: Vec<RequestEnvSummary> = Vec::new();
+            let mut has_unknown_reach_env = false;
             let mut true_scope: Option<ProofScope> = None;
             let mut false_scope: Option<ProofScope> = None;
 
@@ -344,35 +433,51 @@ pub async fn check_temporal_guard_degeneracy(
                 if read_term == Term::from(false) {
                     continue;
                 }
-                let mut read_sat = term_satisfiable_in_mode(
-                    bundle,
-                    env_bundle,
-                    &read_term,
-                    EnvQueryMode::ZeroHistory,
-                    config,
-                )
-                .await?;
-                if !read_sat && referenced.len() >= 2 {
-                    read_sat = term_satisfiable_in_mode(
+                let env_sum = env_bundle.env_summary().clone();
+                let read_sat = if referenced.len() == 1 {
+                    static_term_satisfiable(bundle, env_bundle, &read_term, config).await?
+                } else {
+                    match term_satisfiable_in_mode(
                         bundle,
                         env_bundle,
                         &read_term,
-                        EnvQueryMode::ExactOrBounded,
+                        EnvQueryMode::ZeroHistory,
                         config,
                     )
-                    .await?;
-                }
-                if !read_sat {
-                    continue;
+                    .await?
+                    {
+                        TermSat::Sat => TermSat::Sat,
+                        TermSat::Unsat => TermSat::Unsat,
+                        TermSat::Unknown(zero_reason)
+                            if zero_reason.starts_with(BOUNDED_PROOF_REASON_PREFIX) =>
+                        {
+                            term_satisfiable_in_mode(
+                                bundle,
+                                env_bundle,
+                                &read_term,
+                                EnvQueryMode::ExactOrBounded,
+                                config,
+                            )
+                            .await?
+                        }
+                        TermSat::Unknown(zero_reason) => TermSat::Unknown(zero_reason),
+                    }
+                };
+                match read_sat {
+                    TermSat::Unsat => continue,
+                    TermSat::Unknown(reason) => {
+                        has_unknown_reach_env = true;
+                        warnings.push(format!(
+                            "缺陷检查未决 [TemporalGuardDegeneracy] policy={pid} leaf={leaf_id} @ {env_sum}: 读取前件可达性检验返回 unknown: {reason}"
+                        ));
+                        continue;
+                    }
+                    TermSat::Sat => {}
                 }
 
-                let env_sum = env_bundle.env_summary().clone();
                 reachable_envs.push(env_sum.clone());
 
-                let leaf_term = term_factory::record_get(
-                    ctx_term.clone(),
-                    &Attr::new(leaf_id),
-                );
+                let leaf_term = term_factory::record_get(ctx_term.clone(), &Attr::new(leaf_id));
                 let q_true = CustomEnvQuery {
                     target_terms: vec![read_term.clone(), leaf_term.clone()],
                     mode: EnvQueryMode::ExactOrBounded,
@@ -380,12 +485,23 @@ pub async fn check_temporal_guard_degeneracy(
                     expect_error: false,
                     expected_leaves: BTreeMap::from([(leaf_id.clone(), true)]),
                 };
-                if let CheckOutcome::Proved { scope } =
-                    solve_env_custom_query(bundle, env_bundle, &q_true, config).await?
-                    && is_global_proof(&scope)
-                {
-                    unsat_true_envs.push(env_sum.clone());
-                    true_scope = Some(merge_scope(true_scope, scope));
+                match solve_env_custom_query(bundle, env_bundle, &q_true, config).await? {
+                    CheckOutcome::Proved { scope } if is_global_proof(&scope) => {
+                        unsat_true_envs.push(env_sum.clone());
+                        ProofScope::merge_into(&mut true_scope, scope);
+                    }
+                    CheckOutcome::Proved { scope } => {
+                        warnings.push(format!(
+                            "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} leaf={leaf_id} @ {env_sum}: {BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}），无法全局判定不可满足",
+                            scope.tier_used, scope.history_bound
+                        ));
+                    }
+                    CheckOutcome::Counterexample { .. } | CheckOutcome::SymbolicSat { .. } => {}
+                    CheckOutcome::Unknown { reason } => {
+                        warnings.push(format!(
+                            "缺陷检查未决 [UnsatisfiableTemporalGuard] policy={pid} leaf={leaf_id} @ {env_sum}: {reason}"
+                        ));
+                    }
                 }
 
                 let q_false = CustomEnvQuery {
@@ -395,20 +511,36 @@ pub async fn check_temporal_guard_degeneracy(
                     expect_error: false,
                     expected_leaves: BTreeMap::from([(leaf_id.clone(), false)]),
                 };
-                if let CheckOutcome::Proved { scope } =
-                    solve_env_custom_query(bundle, env_bundle, &q_false, config).await?
-                    && is_global_proof(&scope)
-                {
-                    unsat_false_envs.push(env_sum);
-                    false_scope = Some(merge_scope(false_scope, scope));
+                match solve_env_custom_query(bundle, env_bundle, &q_false, config).await? {
+                    CheckOutcome::Proved { scope } if is_global_proof(&scope) => {
+                        unsat_false_envs.push(env_sum);
+                        ProofScope::merge_into(&mut false_scope, scope);
+                    }
+                    CheckOutcome::Proved { scope } => {
+                        warnings.push(format!(
+                            "缺陷检查未决 [RedundantTemporalGuard] policy={pid} leaf={leaf_id} @ {env_sum}: {BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}），无法全局判定恒真",
+                            scope.tier_used, scope.history_bound
+                        ));
+                    }
+                    CheckOutcome::Counterexample { .. } | CheckOutcome::SymbolicSat { .. } => {}
+                    CheckOutcome::Unknown { reason } => {
+                        warnings.push(format!(
+                            "缺陷检查未决 [RedundantTemporalGuard] policy={pid} leaf={leaf_id} @ {env_sum}: {reason}"
+                        ));
+                    }
                 }
             }
 
             if !unsat_true_envs.is_empty() {
-                let all_envs = unsat_true_envs.len() == reachable_envs.len();
+                let all_envs =
+                    !has_unknown_reach_env && unsat_true_envs.len() == reachable_envs.len();
                 findings.push(DefectFinding {
                     kind: DefectKind::UnsatisfiableTemporalGuard,
-                    severity: if all_envs { Severity::High } else { Severity::Info },
+                    severity: if all_envs {
+                        Severity::High
+                    } else {
+                        Severity::Info
+                    },
                     policy_id: Some(pid.clone()),
                     leaf_id: Some(leaf_id.clone()),
                     envs: unsat_true_envs,
@@ -422,15 +554,22 @@ pub async fn check_temporal_guard_degeneracy(
                 });
             }
             if !unsat_false_envs.is_empty() {
-                let all_envs = unsat_false_envs.len() == reachable_envs.len();
+                let all_envs =
+                    !has_unknown_reach_env && unsat_false_envs.len() == reachable_envs.len();
                 findings.push(DefectFinding {
                     kind: DefectKind::RedundantTemporalGuard,
-                    severity: if all_envs { Severity::High } else { Severity::Info },
+                    severity: if all_envs {
+                        Severity::High
+                    } else {
+                        Severity::Info
+                    },
                     policy_id: Some(pid.clone()),
                     leaf_id: Some(leaf_id.clone()),
                     envs: unsat_false_envs,
                     message: if all_envs {
-                        format!("规则 `{pid}` 的时序叶 `{leaf_id}` 在全部可达环境恒为真（冗余守卫）")
+                        format!(
+                            "规则 `{pid}` 的时序叶 `{leaf_id}` 在全部可达环境恒为真（冗余守卫）"
+                        )
                     } else {
                         format!("规则 `{pid}` 的时序叶 `{leaf_id}` 在部分可达环境恒为真")
                     },
@@ -448,6 +587,16 @@ pub async fn check_cross_partition_state_bleed(
     bundle: &CompiledDogwoodBundle,
     expected_keys: &[Vec<String>],
     config: &AnalysisConfig,
+) -> Result<Vec<DefectFinding>> {
+    let mut warnings = Vec::new();
+    check_cross_partition_state_bleed_into(bundle, expected_keys, config, &mut warnings).await
+}
+
+async fn check_cross_partition_state_bleed_into(
+    bundle: &CompiledDogwoodBundle,
+    expected_keys: &[Vec<String>],
+    config: &AnalysisConfig,
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<DefectFinding>> {
     config.validate()?;
     if expected_keys.is_empty() || bundle.executable_leaves().is_empty() {
@@ -498,7 +647,13 @@ pub async fn check_cross_partition_state_bleed(
                     witnesses: witness.into_iter().collect(),
                 });
             }
-            CheckOutcome::Unknown { .. } => {}
+            CheckOutcome::Unknown { reason } => {
+                warnings.push(format!(
+                    "缺陷检查未决 [CrossPartitionStateBleed] @ {}（期望隔离键 [{}]）: {reason}",
+                    env_bundle.env_summary(),
+                    key_desc.join(", ")
+                ));
+            }
         }
     }
     Ok(findings)
@@ -509,6 +664,16 @@ pub async fn check_unconditional_permit_bypass(
     bundle: &CompiledDogwoodBundle,
     exemptions: &[StaticExemptionDecl],
     config: &AnalysisConfig,
+) -> Result<Vec<DefectFinding>> {
+    let mut warnings = Vec::new();
+    check_unconditional_permit_bypass_into(bundle, exemptions, config, &mut warnings).await
+}
+
+async fn check_unconditional_permit_bypass_into(
+    bundle: &CompiledDogwoodBundle,
+    exemptions: &[StaticExemptionDecl],
+    config: &AnalysisConfig,
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<DefectFinding>> {
     config.validate()?;
     if bundle.executable_leaves().is_empty() {
@@ -567,17 +732,18 @@ pub async fn check_unconditional_permit_bypass(
             let applicable_uncond: Vec<&Policy> = unconditional_permits
                 .iter()
                 .copied()
-                .filter(|p| {
-                    env_bundle.rule_match_term(p.id().as_ref()) != Some(Term::from(false))
-                })
+                .filter(|p| env_bundle.rule_match_term(p.id().as_ref()) != Some(Term::from(false)))
                 .collect();
             if applicable_uncond.is_empty() {
                 continue;
             }
 
             let guard_failed = term_factory::and(s_g.clone(), term_factory::not(m_g));
-            let a_rest =
-                bundle.compile_pset_decision_term(&pset_without_rg, env_bundle.env(), config.decision_mode)?;
+            let a_rest = bundle.compile_pset_decision_term(
+                &pset_without_rg,
+                env_bundle.env(),
+                config.decision_mode,
+            )?;
             let env_sum = env_bundle.env_summary().clone();
 
             // 1. 检查全覆盖遮蔽：S_g && !T_g && !A_{P \ {r_g}} 全局 UNSAT，且 S_g && !T_g 可满足。
@@ -603,25 +769,16 @@ pub async fn check_unconditional_permit_bypass(
                     };
                     outcome = solve_env_custom_query(bundle, env_bundle, &q2, config).await?;
                 }
-                if !matches!(outcome, CheckOutcome::Proved { .. }) {
-                    let witnesses = match outcome {
-                        CheckOutcome::Counterexample { witness } => vec![witness],
-                        CheckOutcome::SymbolicSat { witness, .. } => witness.into_iter().collect(),
-                        _ => Vec::new(),
-                    };
-                    findings.push(DefectFinding {
-                        kind: DefectKind::UnconditionalPermitBypassingTemporalGuard,
-                        severity: Severity::High,
-                        policy_id: Some(rg_id.clone()),
-                        leaf_id: None,
-                        envs: vec![env_sum],
-                        message: format!(
-                            "规则 `{rg_id}` 的时序护栏被无条件 permit 规则全量遮蔽，即使时序条件不满足也会全部放行"
-                        ),
-                        proof_scope: Some(scope),
-                        witnesses,
-                    });
-                    continue;
+                match classify_full_shadow_bypass_outcome(&rg_id, env_sum, scope, outcome) {
+                    FullShadowOutcome::Bypass(finding) => {
+                        findings.push(*finding);
+                        continue;
+                    }
+                    FullShadowOutcome::Inconclusive(warning) => {
+                        warnings.push(warning);
+                        continue;
+                    }
+                    FullShadowOutcome::NoBypass => continue,
                 }
             }
 
@@ -655,7 +812,8 @@ pub async fn check_unconditional_permit_bypass(
                 }
                 match outcome {
                     CheckOutcome::Counterexample { witness } => {
-                        let exempted = is_exemption_declared(exemptions, &rg_id, &rb_id, r_g, r_bypass);
+                        let exempted =
+                            is_exemption_declared(exemptions, &rg_id, &rb_id, r_g, r_bypass);
                         findings.push(DefectFinding {
                             kind: DefectKind::UnconditionalPermitBypassingTemporalGuard,
                             severity: if exempted { Severity::Info } else { Severity::Medium },
@@ -676,7 +834,8 @@ pub async fn check_unconditional_permit_bypass(
                         });
                     }
                     CheckOutcome::SymbolicSat { scope, witness, .. } => {
-                        let exempted = is_exemption_declared(exemptions, &rg_id, &rb_id, r_g, r_bypass);
+                        let exempted =
+                            is_exemption_declared(exemptions, &rg_id, &rb_id, r_g, r_bypass);
                         findings.push(DefectFinding {
                             kind: DefectKind::UnconditionalPermitBypassingTemporalGuard,
                             severity: if exempted { Severity::Info } else { Severity::Medium },
@@ -690,7 +849,12 @@ pub async fn check_unconditional_permit_bypass(
                             witnesses: witness.into_iter().collect(),
                         });
                     }
-                    _ => {}
+                    CheckOutcome::Proved { .. } => {}
+                    CheckOutcome::Unknown { reason } => {
+                        warnings.push(format!(
+                            "缺陷检查未决 [UnconditionalPermitBypassingTemporalGuard] policy={rg_id} bypass={rb_id} @ {env_sum}: {reason}"
+                        ));
+                    }
                 }
             }
         }
@@ -758,7 +922,15 @@ pub async fn check_response_based_rate_limit_race(
         .iter()
         .map(|pk| pk.field_path.clone())
         .collect();
-    check_response_based_rate_limit_race_with_keys(bundle, quota_rules, &default_keys, config).await
+    let mut warnings = Vec::new();
+    check_response_based_rate_limit_race_with_keys(
+        bundle,
+        quota_rules,
+        &default_keys,
+        config,
+        &mut warnings,
+    )
+    .await
 }
 
 async fn check_response_based_rate_limit_race_with_keys(
@@ -766,6 +938,7 @@ async fn check_response_based_rate_limit_race_with_keys(
     quota_rules: &[QuotaRuleConfig],
     isolation_keys: &[Vec<String>],
     config: &AnalysisConfig,
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<DefectFinding>> {
     config.validate()?;
     if quota_rules.is_empty() {
@@ -831,7 +1004,15 @@ async fn check_response_based_rate_limit_race_with_keys(
                         witnesses: witness.into_iter().collect(),
                     });
                 }
-                CheckOutcome::Unknown { .. } => {}
+                CheckOutcome::Unknown { reason } => {
+                    warnings.push(format!(
+                        "缺陷检查未决 [ResponseBasedRateLimitRace] action=`{}` @ {}（上限 {}，窗口 {}s）: {reason}",
+                        rule.request_action,
+                        env_bundle.env_summary(),
+                        rule.intended_limit,
+                        rule.window_secs
+                    ));
+                }
             }
         }
     }
@@ -891,7 +1072,7 @@ async fn check_identity_dimension(
         };
 
         match outcome {
-            CheckOutcome::Proved { scope } => best_scope = Some(merge_scope(best_scope, scope)),
+            CheckOutcome::Proved { scope } => ProofScope::merge_into(&mut best_scope, scope),
             other => violations.push(PerimeterViolation {
                 dimension: PerimeterDimension::Identity,
                 env: env_sum,
@@ -919,11 +1100,8 @@ async fn check_resource_dimension(
             continue;
         }
         let env_sum = env_bundle.env_summary().clone();
-        let trusted_res = build_trusted_resource_term(
-            &perimeter.resource,
-            &env_sum.action,
-            env_bundle.symenv(),
-        );
+        let trusted_res =
+            build_trusted_resource_term(&perimeter.resource, &env_sum.action, env_bundle.symenv());
         let viol = term_factory::and(
             env_bundle.decision_term(config.decision_mode).clone(),
             term_factory::not(trusted_res),
@@ -936,7 +1114,7 @@ async fn check_resource_dimension(
             expected_leaves: BTreeMap::new(),
         };
         match solve_env_custom_query(bundle, env_bundle, &q, config).await? {
-            CheckOutcome::Proved { scope } => best_scope = Some(merge_scope(best_scope, scope)),
+            CheckOutcome::Proved { scope } => ProofScope::merge_into(&mut best_scope, scope),
             other => violations.push(PerimeterViolation {
                 dimension: PerimeterDimension::Resource,
                 env: env_sum,
@@ -1034,7 +1212,7 @@ async fn check_network_dimension(
                 };
                 match solve_env_custom_query(bundle, env_bundle, &q, config).await? {
                     CheckOutcome::Proved { scope } => {
-                        best_scope = Some(merge_scope(best_scope, scope));
+                        ProofScope::merge_into(&mut best_scope, scope);
                     }
                     other => violations.push(PerimeterViolation {
                         dimension: PerimeterDimension::Network,
@@ -1048,10 +1226,14 @@ async fn check_network_dimension(
             }
         }
         if !untrusted_by_env {
-            best_scope = Some(merge_scope(
-                best_scope,
-                ProofScope::from_config(config, ProviderModelTier::None, TierLevel::Tier0ZeroHistory),
-            ));
+            ProofScope::merge_into(
+                &mut best_scope,
+                ProofScope::from_config(
+                    config,
+                    ProviderModelTier::None,
+                    TierLevel::Tier0ZeroHistory,
+                ),
+            );
         }
     }
 
@@ -1080,7 +1262,7 @@ async fn check_network_dimension(
                 expected_leaves: BTreeMap::new(),
             };
             match solve_env_custom_query(bundle, env_bundle, &q, config).await? {
-                CheckOutcome::Proved { scope } => best_scope = Some(merge_scope(best_scope, scope)),
+                CheckOutcome::Proved { scope } => ProofScope::merge_into(&mut best_scope, scope),
                 other => violations.push(PerimeterViolation {
                     dimension: PerimeterDimension::Network,
                     env: env_bundle.env_summary().clone(),
@@ -1129,7 +1311,7 @@ async fn check_flow_dimension(
             approval_trusted_org_attr: None,
         };
         match solve_flow_perimeter_query(bundle, env_bundle, &spec, config).await? {
-            CheckOutcome::Proved { scope } => best_scope = Some(merge_scope(best_scope, scope)),
+            CheckOutcome::Proved { scope } => ProofScope::merge_into(&mut best_scope, scope),
             other => violations.push(PerimeterViolation {
                 dimension: PerimeterDimension::Flow,
                 env: env_sum,
@@ -1175,9 +1357,13 @@ async fn check_single_forbid_shadowed(
             &ctx.policy_schema,
             config,
         )?;
-        let report =
-            check_equivalent(bundle, &bundle_without, DeploymentSchedule::ColdStart, config)
-                .await?;
+        let report = check_equivalent(
+            bundle,
+            &bundle_without,
+            DeploymentSchedule::ColdStart,
+            config,
+        )
+        .await?;
         if !report.passed {
             return Ok(None);
         }
@@ -1185,7 +1371,7 @@ async fn check_single_forbid_shadowed(
         for entry in report.env_outcomes {
             match entry.outcome {
                 CheckOutcome::Proved { scope } if is_global_proof(&scope) => {
-                    best = Some(merge_scope(best, scope));
+                    ProofScope::merge_into(&mut best, scope);
                 }
                 _ => return Ok(None),
             }
@@ -1208,8 +1394,11 @@ async fn check_single_forbid_shadowed(
             config.decision_mode,
         )?;
         let xor_term = term_factory::not(term_factory::eq(a_orig, a_without));
-        match oracle.over_unsat(env_bundle.env_summary(), &xor_term).await? {
-            Some(scope) => best = Some(merge_scope(best, scope)),
+        match oracle
+            .over_unsat(env_bundle.env_summary(), &xor_term)
+            .await?
+        {
+            Some(scope) => ProofScope::merge_into(&mut best, scope),
             None => return Ok(None),
         }
     }
@@ -1232,16 +1421,71 @@ fn collect_referenced_leaves(policy: &Policy, leaf_ids: &BTreeSet<&str>) -> Vec<
     found.into_iter().collect()
 }
 
+const BOUNDED_PROOF_REASON_PREFIX: &str = "仅获得有界证明";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TermSat {
+    Sat,
+    Unsat,
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FullShadowOutcome {
+    Bypass(Box<DefectFinding>),
+    Inconclusive(String),
+    NoBypass,
+}
+
+fn classify_full_shadow_bypass_outcome(
+    rg_id: &str,
+    env_sum: RequestEnvSummary,
+    shadow_scope: ProofScope,
+    outcome: CheckOutcome,
+) -> FullShadowOutcome {
+    let witnesses = match outcome {
+        CheckOutcome::Counterexample { witness } => vec![witness],
+        CheckOutcome::SymbolicSat { witness, .. } => witness.into_iter().collect(),
+        CheckOutcome::Unknown { reason } => {
+            return FullShadowOutcome::Inconclusive(format!(
+                "缺陷检查未决 [UnconditionalPermitBypassingTemporalGuard] policy={rg_id} @ {env_sum}: 全覆盖遮蔽可满足性检验返回 unknown: {reason}"
+            ));
+        }
+        CheckOutcome::Proved { scope } if !is_global_proof(&scope) => {
+            return FullShadowOutcome::Inconclusive(format!(
+                "缺陷检查未决 [UnconditionalPermitBypassingTemporalGuard] policy={rg_id} @ {env_sum}: 全覆盖遮蔽可满足性{BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}）",
+                scope.tier_used, scope.history_bound
+            ));
+        }
+        CheckOutcome::Proved { .. } => return FullShadowOutcome::NoBypass,
+    };
+    FullShadowOutcome::Bypass(Box::new(DefectFinding {
+        kind: DefectKind::UnconditionalPermitBypassingTemporalGuard,
+        severity: Severity::High,
+        policy_id: Some(rg_id.to_string()),
+        leaf_id: None,
+        envs: vec![env_sum],
+        message: format!(
+            "规则 `{rg_id}` 的时序护栏被无条件 permit 规则全量遮蔽，即使时序条件不满足也会全部放行"
+        ),
+        proof_scope: Some(shadow_scope),
+        witnesses,
+    }))
+}
+
 async fn term_satisfiable_in_mode(
     bundle: &CompiledDogwoodBundle,
     env_bundle: &CompiledEnvBundle,
     term: &Term,
     mode: EnvQueryMode,
     config: &AnalysisConfig,
-) -> Result<bool> {
+) -> Result<TermSat> {
     if *term == Term::from(false) {
-        return Ok(false);
+        return Ok(TermSat::Unsat);
     }
+    // `solve_env_custom_query` 内部以 `allow_pre_cedar_fail_closed = false` 执行，
+    // 已对已编译非可选 Provider 施加 `(not err_smt)` 守卫（S11）；
+    // 若仍出现残余 `ReplayMismatch`，保守降级为 `TermSat::Unknown` 避免中断缺陷检查。
     let q = CustomEnvQuery {
         target_terms: vec![term.clone()],
         mode,
@@ -1249,10 +1493,51 @@ async fn term_satisfiable_in_mode(
         expect_error: false,
         expected_leaves: BTreeMap::new(),
     };
-    Ok(!matches!(
-        solve_env_custom_query(bundle, env_bundle, &q, config).await?,
-        CheckOutcome::Proved { .. }
-    ))
+    match solve_env_custom_query(bundle, env_bundle, &q, config).await {
+        Ok(CheckOutcome::Proved { scope }) if is_global_proof(&scope) => Ok(TermSat::Unsat),
+        Ok(CheckOutcome::Proved { scope }) => Ok(TermSat::Unknown(format!(
+            "{BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}），无法全局判定不可满足",
+            scope.tier_used, scope.history_bound
+        ))),
+        Ok(CheckOutcome::Counterexample { .. } | CheckOutcome::SymbolicSat { .. }) => {
+            Ok(TermSat::Sat)
+        }
+        Ok(CheckOutcome::Unknown { reason }) => Ok(TermSat::Unknown(reason)),
+        Err(Error::ReplayMismatch { step, detail }) => Ok(TermSat::Unknown(format!(
+            "重放失配（step={step}，可能由可失败 Provider pre-Cedar fail-closed 引起）: {detail}"
+        ))),
+        Err(err) => Err(err),
+    }
+}
+
+async fn static_term_satisfiable(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    term: &Term,
+    config: &AnalysisConfig,
+) -> Result<TermSat> {
+    match term_satisfiable_in_mode(bundle, env_bundle, term, EnvQueryMode::ZeroHistory, config)
+        .await?
+    {
+        TermSat::Sat => Ok(TermSat::Sat),
+        TermSat::Unsat => Ok(TermSat::Unsat),
+        TermSat::Unknown(zero_reason) if zero_reason.starts_with(BOUNDED_PROOF_REASON_PREFIX) => {
+            match term_satisfiable_in_mode(
+                bundle,
+                env_bundle,
+                term,
+                EnvQueryMode::OverApproxTier1,
+                config,
+            )
+            .await?
+            {
+                TermSat::Unsat => Ok(TermSat::Unsat),
+                TermSat::Sat => Ok(TermSat::Sat),
+                TermSat::Unknown(_) => Ok(TermSat::Unknown(zero_reason)),
+            }
+        }
+        TermSat::Unknown(zero_reason) => Ok(TermSat::Unknown(zero_reason)),
+    }
 }
 
 /// 通过编译期 Shannon 余因子计算精确位置读取前件 `Read_{r,l} = M_r[b_l=T] XOR M_r[b_l=F]`。
@@ -1342,39 +1627,42 @@ fn subst_leaf_in_term_rec(
     out
 }
 
-fn rebuild_term_app(op: &Op, mut args: Vec<Term>, ret_ty: &TermType) -> Term {
-    match (op, args.len()) {
-        (Op::Not, 1) => term_factory::not(args.pop().expect("一元参数")),
-        (Op::And, 2) => {
-            let b = args.pop().expect("二元右参数");
-            let a = args.pop().expect("二元左参数");
-            term_factory::and(a, b)
-        }
-        (Op::Or, 2) => {
-            let b = args.pop().expect("二元右参数");
-            let a = args.pop().expect("二元左参数");
-            term_factory::or(a, b)
-        }
-        (Op::Eq, 2) => {
-            let b = args.pop().expect("二元右参数");
-            let a = args.pop().expect("二元左参数");
-            term_factory::eq(a, b)
-        }
-        (Op::Ite, 3) => {
-            let e = args.pop().expect("三元分支");
-            let t = args.pop().expect("三元分支");
-            let c = args.pop().expect("三元条件");
-            term_factory::ite(c, t, e)
-        }
-        (Op::OptionGet, 1) => term_factory::option_get(args.pop().expect("一元参数")),
-        (Op::RecordGet(attr), 1) => {
-            term_factory::record_get(args.pop().expect("一元参数"), attr)
-        }
-        _ => Term::App {
-            op: op.clone(),
-            args: Arc::new(args),
-            ret_ty: ret_ty.clone(),
+fn rebuild_term_app(op: &Op, args: Vec<Term>, ret_ty: &TermType) -> Term {
+    let fallback = |args: Vec<Term>| Term::App {
+        op: op.clone(),
+        args: Arc::new(args),
+        ret_ty: ret_ty.clone(),
+    };
+    match op {
+        Op::Not => match <[Term; 1]>::try_from(args) {
+            Ok([a]) => term_factory::not(a),
+            Err(args) => fallback(args),
         },
+        Op::And => match <[Term; 2]>::try_from(args) {
+            Ok([a, b]) => term_factory::and(a, b),
+            Err(args) => fallback(args),
+        },
+        Op::Or => match <[Term; 2]>::try_from(args) {
+            Ok([a, b]) => term_factory::or(a, b),
+            Err(args) => fallback(args),
+        },
+        Op::Eq => match <[Term; 2]>::try_from(args) {
+            Ok([a, b]) => term_factory::eq(a, b),
+            Err(args) => fallback(args),
+        },
+        Op::Ite => match <[Term; 3]>::try_from(args) {
+            Ok([c, t, e]) => term_factory::ite(c, t, e),
+            Err(args) => fallback(args),
+        },
+        Op::OptionGet => match <[Term; 1]>::try_from(args) {
+            Ok([a]) => term_factory::option_get(a),
+            Err(args) => fallback(args),
+        },
+        Op::RecordGet(attr) => match <[Term; 1]>::try_from(args) {
+            Ok([a]) => term_factory::record_get(a, attr),
+            Err(args) => fallback(args),
+        },
+        _ => fallback(args),
     }
 }
 
@@ -1434,29 +1722,11 @@ fn is_exemption_declared(
 }
 
 fn is_global_proof(scope: &ProofScope) -> bool {
-    scope.history_bound.is_none()
-        || matches!(
-            scope.tier_used,
-            TierLevel::Tier0ZeroHistory
-                | TierLevel::Tier1AbstractOver
-                | TierLevel::Tier2ExactDecidable
-        )
-}
-
-fn merge_scope(prev: Option<ProofScope>, next: ProofScope) -> ProofScope {
-    match prev {
-        None => next,
-        Some(mut p) => {
-            if next.tier_used > p.tier_used {
-                p.tier_used = next.tier_used;
-                p.history_bound = next.history_bound;
-            }
-            if next.provider_tier == ProviderModelTier::UninterpretedCongruence {
-                p.provider_tier = ProviderModelTier::UninterpretedCongruence;
-            }
-            p
-        }
-    }
+    !matches!(scope.tier_used, TierLevel::Tier3BoundedK(_))
+        && scope
+            .bound_certificate
+            .as_ref()
+            .is_none_or(|c| c.is_unbounded_complete())
 }
 
 // ---------------------------------------------------------------------------
@@ -1467,11 +1737,7 @@ fn action_spec_matches(env_action: &str, spec: &str) -> bool {
     if env_action == spec {
         return true;
     }
-    if let Some(bare) = env_action
-        .rsplit("::")
-        .next()
-        .map(|s| s.trim_matches('"'))
-    {
+    if let Some(bare) = env_action.rsplit("::").next().map(|s| s.trim_matches('"')) {
         return bare == spec || format!("\"{bare}\"") == spec;
     }
     false
@@ -1508,7 +1774,11 @@ fn entity_eq_or_in_term(var_term: &Term, target_uid: &EntityUid, symenv: &SymEnv
     res
 }
 
-fn resolve_record_path_term(mut cur: Term, path: &[String], symenv: &SymEnv) -> Option<(Term, Option<Term>)> {
+fn resolve_record_path_term(
+    mut cur: Term,
+    path: &[String],
+    symenv: &SymEnv,
+) -> Option<(Term, Option<Term>)> {
     let mut pres: Option<Term> = None;
     for seg in path {
         if let TermType::Option { ty } = cur.type_of() {
@@ -1779,9 +2049,17 @@ fn build_cedar_ip_in_range_term(
         "permit(principal, action == {action_str}, resource) when {{ {} }};",
         guards.join(" && ")
     );
-    let pol = Policy::parse(None, src)
-        .map_err(|e| Error::ConfigParse(format!("NetworkPerimeter CIDR `{cidr}` 策略解析失败: {e}")))?;
+    let pol = Policy::parse(None, src).map_err(|e| {
+        Error::ConfigParse(format!("NetworkPerimeter CIDR `{cidr}` 策略解析失败: {e}"))
+    })?;
     bundle.compile_policy_match_term(&pol, env_bundle.env())
+}
+
+fn conjoin_opt_term(acc: &mut Option<Term>, term: Term) {
+    *acc = Some(match acc.take() {
+        Some(prev) => term_factory::and(prev, term),
+        None => term,
+    });
 }
 
 fn build_network_context_ok_term(
@@ -1793,7 +2071,7 @@ fn build_network_context_ok_term(
 ) -> Result<Term> {
     let symenv = env_bundle.symenv();
     let ctx = &symenv.request.context;
-    let mut acc = Term::from(false);
+    let mut combined: Option<Term> = None;
 
     if !net.expected_vpcs.is_empty() {
         // 落实规则 T1：自动扫描严格排除 context.input.* 不可信模型入参子树。
@@ -1810,20 +2088,25 @@ fn build_network_context_ok_term(
             .map(|p| p.iter().map(|s| (*s).to_string()).collect())
             .collect()
         };
+        let mut vpc_ok: Option<Term> = None;
         for path in vpc_paths {
             if let Some((val_t, pres_t)) = resolve_record_path_term(ctx.clone(), &path, symenv)
                 && val_t.type_of() == TermType::String
             {
+                let mut path_ok = Term::from(false);
                 for vpc in &net.expected_vpcs {
                     let eq = term_factory::eq(val_t.clone(), Term::from(Attr::new(vpc)));
                     let guarded = match &pres_t {
                         Some(p) => term_factory::and(p.clone(), eq),
                         None => eq,
                     };
-                    acc = term_factory::or(acc, guarded);
+                    path_ok = term_factory::or(path_ok, guarded);
                 }
+                // 多候选 VPC 路径取合取，避免仅校验单一路径时另一路径失控（S22）。
+                conjoin_opt_term(&mut vpc_ok, path_ok);
             }
         }
+        conjoin_opt_term(&mut combined, vpc_ok.unwrap_or_else(|| Term::from(false)));
     }
 
     if !net.expected_cidrs.is_empty() {
@@ -1834,14 +2117,19 @@ fn build_network_context_ok_term(
             collect_ip_context_paths(&ctx.type_of(), &mut Vec::new(), &mut discovered);
             discovered
         };
+        let mut cidr_ok: Option<Term> = None;
         for ip_path in ip_paths {
+            let mut path_ok = Term::from(false);
             for cidr in &net.expected_cidrs {
                 let m = build_cedar_ip_in_range_term(bundle, env_bundle, &ip_path, cidr)?;
-                acc = term_factory::or(acc, m);
+                path_ok = term_factory::or(path_ok, m);
             }
+            // 多候选 IP 路径取合取，防止攻击者仅满足 proxyIp 而绕过 sourceIp（S22）。
+            conjoin_opt_term(&mut cidr_ok, path_ok);
         }
+        conjoin_opt_term(&mut combined, cidr_ok.unwrap_or_else(|| Term::from(false)));
     }
-    Ok(acc)
+    Ok(combined.unwrap_or_else(|| Term::from(false)))
 }
 
 fn collect_ip_context_paths(ty: &TermType, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
@@ -1914,7 +2202,7 @@ mod tests {
     use std::path::PathBuf;
 
     use dogwood_language::{PolicySchema, ProviderDeclarations, ServiceSchema};
-    use dogwood_symcc::WitnessStatus;
+    use dogwood_symcc::{BoundCertificate, WitnessStatus};
 
     use super::*;
     use crate::report::ValidateReport;
@@ -1956,8 +2244,12 @@ mod tests {
         let cfg = AnalysisConfig::default();
 
         // 1. 缺陷版 events.dwschema（缺失 sessionId 对称 pin）：检出 CrossPartitionStateBleed 与 Flow 越界。
-        let (buggy_bundle, perim) =
-            load_fixture_with("06_cross_partition_state_bleed", "events.dwschema", None, &cfg);
+        let (buggy_bundle, perim) = load_fixture_with(
+            "06_cross_partition_state_bleed",
+            "events.dwschema",
+            None,
+            &cfg,
+        );
         let buggy_findings = run_static_defect_checks(&buggy_bundle, Some(&perim), &cfg)
             .await
             .expect("静态缺陷检查执行成功");
@@ -2001,7 +2293,10 @@ mod tests {
         let fixed_perim = check_data_perimeter(&fixed_bundle, &perim_fixed, &cfg)
             .await
             .expect("修复版 06 周界检查执行成功");
-        assert!(fixed_perim.clean, "修复版 06 Flow 周界必须干净通过: {fixed_perim}");
+        assert!(
+            fixed_perim.clean,
+            "修复版 06 Flow 周界必须干净通过: {fixed_perim}"
+        );
     }
 
     #[tokio::test]
@@ -2057,11 +2352,16 @@ mod tests {
                 .any(|w| w.status == WitnessStatus::VerifiedReplay)
         );
         assert!(
-            findings.iter().all(|f| f.kind != DefectKind::ShadowedForbid),
+            findings
+                .iter()
+                .all(|f| f.kind != DefectKind::ShadowedForbid),
             "R5 Taint::Score forbid 不应被误报为 ShadowedForbid"
         );
         let val_rep = ValidateReport::from_findings(findings.clone(), Vec::new());
-        assert!(!val_rep.clean, "未豁免的 Medium 缺陷应使 ValidateReport::clean = false");
+        assert!(
+            !val_rep.clean,
+            "未豁免的 Medium 缺陷应使 ValidateReport::clean = false"
+        );
 
         // 3. 显式声明 static_exemptions 后降级为 Info，ValidateReport::clean = true。
         let guarded_pid = bypass.policy_id.clone().expect("含 guarded policy_id");
@@ -2083,7 +2383,10 @@ mod tests {
             .expect("豁免后仍保留 Info 提示项");
         assert_eq!(bypass_info.severity, Severity::Info);
         let val_exempt = ValidateReport::from_findings(findings_exempt, Vec::new());
-        assert!(val_exempt.clean, "仅有 Info 豁免提示项时 ValidateReport::clean 应为 true");
+        assert!(
+            val_exempt.clean,
+            "仅有 Info 豁免提示项时 ValidateReport::clean 应为 true"
+        );
     }
 
     #[tokio::test]
@@ -2109,7 +2412,8 @@ mod tests {
         assert_eq!(w.status, WitnessStatus::VerifiedReplay);
         assert_eq!(w.events.len(), 3, "3 个并发在途 Call::request 绕过上限 2");
 
-        // 2. 修复版（计 Call::request <= 2）：必须证明无竞态。
+        // 2a. 未 pin `input.user` 时，按 `input.user: context.input.user` 计数存在真实镜像漂移绕过
+        // （S20 修复后不再对未 pin 字段强加 Strict 镜像，原生重放 VerifiedReplay 确认 logged="A" != ctx=""）。
         let dir = fixture_dir("08_quota_race_and_invalid_window/race");
         let ps = PolicySchema::from_cedarschema_str(
             &fs::read_to_string(dir.join("actions.cedarschema")).unwrap(),
@@ -2119,7 +2423,7 @@ mod tests {
             .event_schema_str(&fs::read_to_string(dir.join("events.dwschema")).unwrap())
             .build()
             .unwrap();
-        let fixed_src = r#"
+        let unpinned_user_src = r#"
             permit (principal, action == Owl::Action::"Call", resource)
             when temporal {
                 exists (n: Long). (
@@ -2129,15 +2433,47 @@ mod tests {
                 )
             };
         "#;
-        let fixed_bundle = CompiledDogwoodBundle::from_source(fixed_src, &ss, &ps, &cfg).unwrap();
-        let fixed_findings = run_static_defect_checks(&fixed_bundle, Some(&perim), &cfg)
+        let unpinned_bundle =
+            CompiledDogwoodBundle::from_source(unpinned_user_src, &ss, &ps, &cfg).unwrap();
+        let unpinned_findings = run_static_defect_checks(&unpinned_bundle, Some(&perim), &cfg)
             .await
-            .expect("修复版配额检查成功");
+            .expect("未 pin input.user 配额检查成功");
+        let unpinned_race = unpinned_findings
+            .iter()
+            .find(|f| f.kind == DefectKind::ResponseBasedRateLimitRace)
+            .expect("未 pin input.user 应检出真实 VerifiedReplay 绕过");
+        assert_eq!(
+            unpinned_race.witnesses[0].status,
+            WitnessStatus::VerifiedReplay
+        );
+
+        // 2b. 真正修复版（按已 pin 的 callerPrincipal 统计 Call::request <= 2）：无界证明无竞态且零告警。
+        let fixed_src = r#"
+            permit (principal, action == Owl::Action::"Call", resource)
+            when temporal {
+                exists (n: Long). (
+                    (count for (t: Timepoint). where (
+                        formerly within 1h (Owl::Action::"Call"::request{} && tp(t))
+                    )) == n && n <= 2
+                )
+            };
+        "#;
+        let fixed_bundle = CompiledDogwoodBundle::from_source(fixed_src, &ss, &ps, &cfg).unwrap();
+        let (fixed_findings, fixed_warnings) =
+            run_static_defect_checks_with_warnings(&fixed_bundle, Some(&perim), &cfg)
+                .await
+                .expect("修复版配额检查成功");
         assert!(
             fixed_findings
                 .iter()
                 .all(|f| f.kind != DefectKind::ResponseBasedRateLimitRace),
-            "统计 Call::request 的配额策略必须证明无竞态: {fixed_findings:?}"
+            "统计已 pin Call::request 的配额策略须证明无竞态: {fixed_findings:?}"
+        );
+        assert!(
+            fixed_warnings
+                .iter()
+                .all(|w| !w.contains("ResponseBasedRateLimitRace")),
+            "匹配 expected_isolation_keys=[callerPrincipal] 的修复版不应产生未决告警: {fixed_warnings:?}"
         );
 
         // 3. 大配额混合重数槽（intended_limit = 50）：验证闭合重数槽 m=49 + 双并发在途槽。
@@ -2154,12 +2490,16 @@ mod tests {
         let big_bundle = CompiledDogwoodBundle::from_source(big_src, &ss, &ps, &cfg).unwrap();
         let mut big_perim = perim.clone();
         big_perim.quota_rules[0].intended_limit = 50;
-        let big_race = check_response_based_rate_limit_race(&big_bundle, &big_perim.quota_rules, &cfg)
-            .await
-            .expect("大上限混合配额检查成功");
+        let big_race =
+            check_response_based_rate_limit_race(&big_bundle, &big_perim.quota_rules, &cfg)
+                .await
+                .expect("大上限混合配额检查成功");
         assert_eq!(big_race.len(), 1);
         assert_eq!(big_race[0].severity, Severity::High);
-        assert_eq!(big_race[0].witnesses[0].status, WitnessStatus::VerifiedReplay);
+        assert_eq!(
+            big_race[0].witnesses[0].status,
+            WitnessStatus::VerifiedReplay
+        );
     }
 
     #[tokio::test]
@@ -2222,13 +2562,15 @@ mod tests {
         assert!(
             findings
                 .iter()
-                .any(|f| f.kind == DefectKind::UnsatisfiableTemporalGuard && f.severity == Severity::High),
+                .any(|f| f.kind == DefectKind::UnsatisfiableTemporalGuard
+                    && f.severity == Severity::High),
             "应检出 High 级 UnsatisfiableTemporalGuard: {findings:?}"
         );
         assert!(
             findings
                 .iter()
-                .any(|f| f.kind == DefectKind::RedundantTemporalGuard && f.severity == Severity::High),
+                .any(|f| f.kind == DefectKind::RedundantTemporalGuard
+                    && f.severity == Severity::High),
             "应检出 High 级 RedundantTemporalGuard: {findings:?}"
         );
         assert!(
@@ -2272,7 +2614,10 @@ mod tests {
         let strict_rep = check_data_perimeter(&strict_bundle, &perim, &cfg)
             .await
             .expect("严格周界检查成功");
-        assert!(strict_rep.clean, "严格策略应通过 Identity/Resource/Network 三维周界: {strict_rep}");
+        assert!(
+            strict_rep.clean,
+            "严格策略应通过 Identity/Resource/Network 三维周界: {strict_rep}"
+        );
 
         let loose_src = r#"
             permit(principal, action == Corp::Action::"Read", resource);
@@ -2327,11 +2672,16 @@ mod tests {
         let rep = check_data_perimeter(&buggy_bundle, &perim, &cfg)
             .await
             .expect("Identity 委托检查执行成功");
-        assert!(!rep.clean, "外部未授信主体被拒 Delegate 后放行 Transfer 必须检出 Identity 越界");
+        assert!(
+            !rep.clean,
+            "外部未授信主体被拒 Delegate 后放行 Transfer 必须检出 Identity 越界"
+        );
         let id_v = rep
             .violations
             .iter()
-            .find(|v| v.dimension == PerimeterDimension::Identity && v.env.action.contains("Transfer"))
+            .find(|v| {
+                v.dimension == PerimeterDimension::Identity && v.env.action.contains("Transfer")
+            })
             .expect("Transfer 必须检出 Identity 越界");
         assert!(
             matches!(
@@ -2388,7 +2738,10 @@ mod tests {
         let flow_rep = check_data_perimeter(&flow_bundle, &flow_perim, &cfg)
             .await
             .expect("空隔离键 Flow 检查执行成功");
-        assert!(!flow_rep.clean, "空隔离键下无主体/资源绑定或未获准审批须检出 Flow 越界");
+        assert!(
+            !flow_rep.clean,
+            "空隔离键下无主体/资源绑定或未获准审批须检出 Flow 越界"
+        );
 
         // 4. SubmitDomain 模式下核验后置重放掩码过滤：拒收事件不触发误报 ReplayMismatch。
         let submit_cfg = AnalysisConfig {
@@ -2438,7 +2791,10 @@ mod tests {
         let ok_rep = check_data_perimeter(&ok_bundle, &cidr_perim, &cfg)
             .await
             .expect("可选 ipaddr 检查执行成功");
-        assert!(ok_rep.clean, "合规可选 sourceIp 策略必须通过 Network 周界: {ok_rep}");
+        assert!(
+            ok_rep.clean,
+            "合规可选 sourceIp 策略必须通过 Network 周界: {ok_rep}"
+        );
 
         // 2. 非法 CIDR 必须显式返回 Error::ConfigParse，严禁静默吞错。
         let bad_cidr_perim = PerimeterConfig {
@@ -2451,7 +2807,10 @@ mod tests {
         let err = check_data_perimeter(&ok_bundle, &bad_cidr_perim, &cfg)
             .await
             .expect_err("非法 CIDR 必须报错");
-        assert!(matches!(err, Error::ConfigParse(_)), "期望 ConfigParse，实际得到: {err:?}");
+        assert!(
+            matches!(err, Error::ConfigParse(_)),
+            "期望 ConfigParse，实际得到: {err:?}"
+        );
 
         // 3. 规则 T1：策略仅检查不可信模型入参 context.input.targetIp / context.input.vpc 必须检出 Network 越界。
         let spoof_src = r#"
@@ -2462,7 +2821,10 @@ mod tests {
         let spoof_ip_rep = check_data_perimeter(&spoof_bundle, &cidr_perim, &cfg)
             .await
             .expect("T1 CIDR 检查执行成功");
-        assert!(!spoof_ip_rep.clean, "不可信 context.input.targetIp 严禁满足 Network CIDR 周界");
+        assert!(
+            !spoof_ip_rep.clean,
+            "不可信 context.input.targetIp 严禁满足 Network CIDR 周界"
+        );
 
         let vpc_perim = PerimeterConfig {
             network: NetworkPerimeter {
@@ -2474,7 +2836,10 @@ mod tests {
         let spoof_vpc_rep = check_data_perimeter(&spoof_bundle, &vpc_perim, &cfg)
             .await
             .expect("T1 VPC 检查执行成功");
-        assert!(!spoof_vpc_rep.clean, "不可信 context.input.vpc 严禁满足 Network VPC 周界");
+        assert!(
+            !spoof_vpc_rep.clean,
+            "不可信 context.input.vpc 严禁满足 Network VPC 周界"
+        );
 
         // 显式将 source_ip_attr 指向 context.input.* 须返回 ConfigParse 违背 T1 错误。
         let bad_attr_perim = PerimeterConfig {
@@ -2650,7 +3015,11 @@ mod tests {
         let res_w = check_response_based_rate_limit_race(&buggy_w, &rule_w, &cfg)
             .await
             .expect("加权配额竞态检查成功");
-        assert_eq!(res_w.len(), 1, "3 笔并发加权越界必须检出 ResponseBasedRateLimitRace");
+        assert_eq!(
+            res_w.len(),
+            1,
+            "3 笔并发加权越界必须检出 ResponseBasedRateLimitRace"
+        );
         assert_eq!(res_w[0].witnesses[0].status, WitnessStatus::VerifiedReplay);
         assert!(res_w[0].witnesses[0].events.len() >= 3);
 
@@ -2689,13 +3058,72 @@ mod tests {
         .await
         .expect("修复版加权配额直查成功");
         assert!(
-            matches!(fixed_raw, CheckOutcome::Proved { .. }),
-            "按 Call::request 求和的加权配额须在毫秒级直接 Proved（非 Unknown 超时），实际: {fixed_raw:?}"
+            matches!(fixed_raw, CheckOutcome::Unknown { .. }),
+            "未守卫 `a > 0` 的 Call::request 有符号求和允许负权重抵消（S6），须保守返回 Unknown，实际: {fixed_raw:?}"
         );
         let res_fixed = check_response_based_rate_limit_race(&fixed_w, &rule_w, &cfg)
             .await
             .expect("修复版加权配额检查成功");
-        assert!(res_fixed.is_empty(), "按 Call::request 求和的配额策略须证明无竞态: {res_fixed:?}");
+        assert!(
+            res_fixed.is_empty(),
+            "按 Call::request 求和的配额策略不应误报竞态: {res_fixed:?}"
+        );
+
+        // 正权重守卫（`a > 0`）排除了 Observe-Before-Decide 负权重抵消，须直接返回 Proved。
+        let fixed_w_guarded_src = r#"
+            permit(principal, action == Qr::Action::"Call", resource)
+            when {
+                context.input.amount <= 40
+                && temporal {
+                    (sum a for (t: Timepoint), (a: Long). where (
+                        formerly within 1h ((Qr::Action::"Call"::request{ input.amount: a } && a > 0) && tp(t))
+                    )) <= 100
+                }
+            };
+        "#;
+        let fixed_w_guarded =
+            CompiledDogwoodBundle::from_source(fixed_w_guarded_src, &ss, &ps, &cfg).unwrap();
+        let fixed_guarded_env = fixed_w_guarded
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Call"))
+            .expect("含 Call 环境");
+        let fixed_guarded_raw = solve_quota_race_query(
+            &fixed_w_guarded,
+            fixed_guarded_env,
+            &QuotaRaceQuerySpec {
+                completion_action: "Qr::Action::\"Call\"::response".into(),
+                intended_limit: 100,
+                window_secs: 3600,
+                weight_field: Some(vec!["input".into(), "amount".into()]),
+                isolation_keys: vec![vec!["callerPrincipal".into()]],
+            },
+            &cfg,
+        )
+        .await
+        .expect("正权重守卫加权配额直查成功");
+        assert!(
+            matches!(fixed_guarded_raw, CheckOutcome::Proved { .. }),
+            "带 `a > 0` 守卫的 Call::request 加权配额须直接 Proved，实际: {fixed_guarded_raw:?}"
+        );
+        let mut guarded_warnings = Vec::new();
+        let res_fixed_guarded = check_response_based_rate_limit_race_with_keys(
+            &fixed_w_guarded,
+            &rule_w,
+            &[vec!["callerPrincipal".into()]],
+            &cfg,
+            &mut guarded_warnings,
+        )
+        .await
+        .expect("正权重守卫加权配额检查成功");
+        assert!(
+            res_fixed_guarded.is_empty(),
+            "正权重守卫配额策略须证明无竞态: {res_fixed_guarded:?}"
+        );
+        assert!(
+            guarded_warnings.is_empty(),
+            "已 Proved 的正权重守卫策略不应产生未决告警: {guarded_warnings:?}"
+        );
 
         // 场景 ②：intended_limit == 0 且需前置 Approve 才放行，ExactOrBounded 须检出越界。
         let zero_src = r#"
@@ -2713,7 +3141,11 @@ mod tests {
         let res_zero = check_response_based_rate_limit_race(&zero_b, &rule_zero, &cfg)
             .await
             .expect("零上限检查成功");
-        assert_eq!(res_zero.len(), 1, "intended_limit=0 且前置 Approve 可放行必须检出越界");
+        assert_eq!(
+            res_zero.len(),
+            1,
+            "intended_limit=0 且前置 Approve 可放行必须检出越界"
+        );
 
         // 场景 ③：StrictTicks + 前置 Approve + 仅计 Call::response < 2 须成功产出窗内全 Allow 竞态见证。
         let strict_cfg = AnalysisConfig {
@@ -2831,10 +3263,10 @@ mod tests {
 
         // 2. 复现 M-3 无效 critical_params 路径返回显式 ConfigParse 错误。
         let mut bad_perim = perim.clone();
-        bad_perim
-            .flow
-            .critical_params
-            .insert("Fl::Action::\"Exfil\"".into(), vec!["context.input.missingField".into()]);
+        bad_perim.flow.critical_params.insert(
+            "Fl::Action::\"Exfil\"".into(),
+            vec!["context.input.missingField".into()],
+        );
         assert!(matches!(
             check_data_perimeter(&taint_b, &bad_perim, &cfg).await,
             Err(Error::ConfigParse(_))
@@ -2851,8 +3283,23 @@ mod tests {
                 }
             };
         "#;
+        // 3a. 默认配置下，`!ExternalRead since within 1h Cleanse` 命中 F_mem0 无界精确证明。
         let tier3_b = CompiledDogwoodBundle::from_source(tier3_safe_src, &ss, &ps, &cfg).unwrap();
-        let tier3_rep = check_data_perimeter(&tier3_b, &perim, &cfg)
+        let exact_rep = check_data_perimeter(&tier3_b, &perim, &cfg)
+            .await
+            .expect("F_mem0 无界 Flow 检查成功");
+        assert!(exact_rep.clean, "exact_rep = {exact_rep:?}");
+        let exact_scope = exact_rep
+            .dimension_scopes
+            .get("flow")
+            .expect("记录 flow 证明作用域");
+        assert_eq!(exact_scope.history_bound, None, "F_mem0 应签发无界证明");
+
+        // 3b. 回退 Tier-3 有界模式无越界时，须诚实记录 Tier3BoundedK 作用域与有界证明告警。
+        let mut cfg_bounded = cfg.clone();
+        cfg_bounded.tier2.mem0_complete_k_cap = 0;
+        cfg_bounded.tier2.enable_clock_monitor = false;
+        let tier3_rep = check_data_perimeter(&tier3_b, &perim, &cfg_bounded)
             .await
             .expect("Tier-3 Flow 检查成功");
         assert!(tier3_rep.clean, "tier3_rep = {tier3_rep:?}");
@@ -2979,6 +3426,455 @@ mod tests {
             elapsed < std::time::Duration::from_secs(5),
             "Pure-history sum > 1000 静态缺陷检查耗时超限: {elapsed:?}"
         );
-        assert!(findings.is_empty(), "有效 sum > 1000 forbid 不应产生虚假缺陷: {findings:?}");
+        assert!(
+            findings.is_empty(),
+            "有效 sum > 1000 forbid 不应产生虚假缺陷: {findings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s11_term_satisfiable_handles_fallible_compiled_rhai_provider() {
+        let schema_src = r#"
+            namespace S11 {
+                entity Agent;
+                entity Account;
+                action "Approve" appliesTo { principal: [Agent], resource: [Account] };
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: {
+                        input: {
+                            d: Long,
+                            y: Long,
+                        },
+                    },
+                };
+            }
+        "#;
+        let decls = ProviderDeclarations::from_json(
+            r#"{
+                "availableProviders": {
+                    "Risk::Div": {
+                        "argumentTypes": [{ "paramType": "integer" }],
+                        "outputType": { "paramType": "integer" },
+                        "implementation": { "kind": "rhai", "script": "fn evaluate(d) { 100 / d }" }
+                    }
+                }
+            }"#,
+        )
+        .expect("provider decls");
+        let ps = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let ss = ServiceSchema::builder()
+            .providers(decls)
+            .build()
+            .expect("service schema");
+        let cfg = AnalysisConfig::default();
+        let pol_src = r#"
+            permit(principal is S11::Agent, action == S11::Action::"Transfer", resource is S11::Account)
+            when {
+                Risk::Div(context.input.d) >= 1
+                && context.input.y == 1
+                && temporal { formerly within 10m S11::Action::"Approve"::request{} }
+            };
+        "#;
+        let bundle = CompiledDogwoodBundle::from_source(pol_src, &ss, &ps, &cfg).expect("bundle");
+        let transfer_env = bundle
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .expect("Transfer env");
+        let y_eq_1_pol = Policy::parse(
+            None,
+            r#"permit(principal is S11::Agent, action == S11::Action::"Transfer", resource is S11::Account) when { context.input.y == 1 };"#,
+        )
+        .expect("parse y==1");
+        let y_eq_1 = bundle
+            .compile_policy_match_term(&y_eq_1_pol, transfer_env.env())
+            .expect("compile y==1");
+        let sat = term_satisfiable_in_mode(
+            &bundle,
+            transfer_env,
+            &y_eq_1,
+            EnvQueryMode::ZeroHistory,
+            &cfg,
+        )
+        .await
+        .expect("term_satisfiable_in_mode 不得因 d=0 触发 ReplayMismatch");
+        assert_eq!(sat, TermSat::Sat);
+
+        let (findings, warnings) = run_static_defect_checks_with_warnings(&bundle, None, &cfg)
+            .await
+            .expect("可失败已编译 Rhai Provider 不得触发 ReplayMismatch 崩溃");
+        assert!(findings.is_empty(), "合法规则不应报缺陷: {findings:?}");
+        assert!(
+            warnings.is_empty(),
+            "可满足规则不应产生未决告警: {warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s22_network_perimeter_conjoins_vpc_and_cidr_and_multiple_ip_paths() {
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace S22 {
+                entity Agent;
+                entity Doc;
+                action "Call" appliesTo {
+                    principal: [Agent],
+                    resource: [Doc],
+                    context: {
+                        vpc: String,
+                        vpcId: String,
+                        sourceIp: ipaddr,
+                        proxyIp: ipaddr
+                    }
+                };
+            }
+        "#;
+        let ps = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let ss = ServiceSchema::defaults();
+
+        // 1. 同时声明 expected_vpcs 与 expected_cidrs 时必须合取；仅检 context.vpc 须报 Network 越界。
+        let vpc_only_src = r#"
+            permit(principal, action == S22::Action::"Call", resource)
+            when { context.vpc == "vpc-prod" };
+        "#;
+        let vpc_only = CompiledDogwoodBundle::from_source(vpc_only_src, &ss, &ps, &cfg).unwrap();
+        let both_perim = PerimeterConfig {
+            network: NetworkPerimeter {
+                expected_vpcs: vec!["vpc-prod".into()],
+                expected_cidrs: vec!["10.0.0.0/8".into()],
+                vpc_attr: Some("vpc".into()),
+                source_ip_attr: Some("sourceIp".into()),
+                ..NetworkPerimeter::default()
+            },
+            ..PerimeterConfig::default()
+        };
+        let rep = check_data_perimeter(&vpc_only, &both_perim, &cfg)
+            .await
+            .expect("VPC+CIDR 合取检查");
+        assert!(!rep.clean, "仅检 vpc 未检 CIDR 必须判定越界: {rep}");
+        let net_v = rep
+            .violations
+            .iter()
+            .find(|v| v.dimension == PerimeterDimension::Network)
+            .expect("应含 Network 越界");
+        assert!(
+            matches!(
+                &net_v.outcome,
+                CheckOutcome::Counterexample { witness }
+                    if witness.status == WitnessStatus::VerifiedReplay
+            ),
+            "应产出公网 IP 反例见证，实际: {:?}",
+            net_v.outcome
+        );
+
+        let both_ok_src = r#"
+            permit(principal, action == S22::Action::"Call", resource)
+            when { context.vpc == "vpc-prod" && context.sourceIp.isInRange(ip("10.0.0.0/8")) };
+        "#;
+        let both_ok = CompiledDogwoodBundle::from_source(both_ok_src, &ss, &ps, &cfg).unwrap();
+        let ok_rep = check_data_perimeter(&both_ok, &both_perim, &cfg)
+            .await
+            .expect("合规 VPC+CIDR 检查");
+        assert!(ok_rep.clean, "同时校验 vpc 与 sourceIp 应通过: {ok_rep}");
+
+        // 2. source_ip_attr=None 且上下文存在 sourceIp/proxyIp 双路径时取合取；仅检 proxyIp 须报越界。
+        let proxy_only_src = r#"
+            permit(principal, action == S22::Action::"Call", resource)
+            when { context.proxyIp.isInRange(ip("10.0.0.0/8")) };
+        "#;
+        let proxy_only =
+            CompiledDogwoodBundle::from_source(proxy_only_src, &ss, &ps, &cfg).unwrap();
+        let auto_ip_perim = PerimeterConfig {
+            network: NetworkPerimeter {
+                expected_cidrs: vec!["10.0.0.0/8".into()],
+                ..NetworkPerimeter::default()
+            },
+            ..PerimeterConfig::default()
+        };
+        let proxy_rep = check_data_perimeter(&proxy_only, &auto_ip_perim, &cfg)
+            .await
+            .expect("自动发现双 IP 路径检查");
+        assert!(
+            !proxy_rep.clean
+                && proxy_rep
+                    .violations
+                    .iter()
+                    .any(|v| v.dimension == PerimeterDimension::Network
+                        && matches!(v.outcome, CheckOutcome::Counterexample { .. })),
+            "仅检 proxyIp 忽略 sourceIp 必须报 Network 越界: {proxy_rep}"
+        );
+
+        let both_ips_src = r#"
+            permit(principal, action == S22::Action::"Call", resource)
+            when {
+                context.sourceIp.isInRange(ip("10.0.0.0/8"))
+                && context.proxyIp.isInRange(ip("10.0.0.0/8"))
+            };
+        "#;
+        let both_ips = CompiledDogwoodBundle::from_source(both_ips_src, &ss, &ps, &cfg).unwrap();
+        assert!(
+            check_data_perimeter(&both_ips, &auto_ip_perim, &cfg)
+                .await
+                .expect("双 IP 合规检查")
+                .clean
+        );
+
+        // 3. vpc_attr=None 且上下文存在 vpc/vpcId 双路径时同样取合取。
+        let auto_vpc_perim = PerimeterConfig {
+            network: NetworkPerimeter {
+                expected_vpcs: vec!["vpc-prod".into()],
+                ..NetworkPerimeter::default()
+            },
+            ..PerimeterConfig::default()
+        };
+        assert!(
+            !check_data_perimeter(&vpc_only, &auto_vpc_perim, &cfg)
+                .await
+                .expect("自动发现双 VPC 路径检查")
+                .clean,
+            "仅检 vpc 忽略 vpcId 必须报 Network 越界"
+        );
+    }
+
+    #[tokio::test]
+    async fn s29_pure_cedar_perimeter_has_no_bounded_warning_and_merge_scope_is_commutative() {
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace S29 {
+                entity Agent;
+                entity Doc;
+                action "Read" appliesTo {
+                    principal: [Agent],
+                    resource: [Doc],
+                    context: { vpc: String }
+                };
+            }
+        "#;
+        let ps = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let ss = ServiceSchema::defaults();
+        let src = r#"
+            permit(principal, action == S29::Action::"Read", resource)
+            when { context.vpc == "vpc-prod" };
+        "#;
+        let bundle = CompiledDogwoodBundle::from_source(src, &ss, &ps, &cfg).unwrap();
+        let perim = PerimeterConfig {
+            network: NetworkPerimeter {
+                expected_vpcs: vec!["vpc-prod".into()],
+                ..NetworkPerimeter::default()
+            },
+            ..PerimeterConfig::default()
+        };
+        let rep = check_data_perimeter(&bundle, &perim, &cfg)
+            .await
+            .expect("纯 Cedar 周界检查");
+        assert!(rep.clean, "纯 Cedar 策略应 clean: {rep}");
+        assert_eq!(
+            rep.dimension_scopes.get("network").map(|s| s.tier_used),
+            Some(TierLevel::Tier0ZeroHistory)
+        );
+        assert!(
+            rep.warnings.is_empty(),
+            "Tier0ZeroHistory 不得触发虚假有界证明告警: {:?}",
+            rep.warnings
+        );
+
+        let tiers = [
+            TierLevel::Tier0ZeroHistory,
+            TierLevel::Tier1AbstractOver,
+            TierLevel::Tier2ExactDecidable,
+            TierLevel::Tier3BoundedK(2),
+            TierLevel::Tier3BoundedK(5),
+        ];
+        let phys_opts = [None, Some(50u64), Some(200u64)];
+        let provs = [
+            ProviderModelTier::None,
+            ProviderModelTier::ExactKnown,
+            ProviderModelTier::UninterpretedCongruence,
+        ];
+        let mut samples = Vec::new();
+        for &tier in &tiers {
+            for &phys in &phys_opts {
+                for &prov in &provs {
+                    let mut s = ProofScope::from_config(&cfg, prov, tier);
+                    s.max_phys_history = phys;
+                    samples.push(s);
+                }
+            }
+        }
+        for a in &samples {
+            for b in &samples {
+                let mut ab = None;
+                ProofScope::merge_into(&mut ab, a.clone());
+                ProofScope::merge_into(&mut ab, b.clone());
+                let mut ba = None;
+                ProofScope::merge_into(&mut ba, b.clone());
+                ProofScope::merge_into(&mut ba, a.clone());
+                assert_eq!(ab, ba, "ProofScope::merge_into 必须满足交换律");
+            }
+        }
+
+        let mut t1 =
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier1AbstractOver);
+        t1.max_phys_history = Some(50);
+        let mut t2 = ProofScope::from_config(
+            &cfg,
+            ProviderModelTier::None,
+            TierLevel::Tier2ExactDecidable,
+        );
+        t2.max_phys_history = Some(200);
+        let merged = t1.merged(t2);
+        assert_eq!(merged.tier_used, TierLevel::Tier2ExactDecidable);
+        assert_eq!(merged.max_phys_history, Some(50));
+    }
+
+    #[tokio::test]
+    async fn s30_unknown_does_not_promote_high_bypass_and_records_warnings() {
+        let cfg = AnalysisConfig::default();
+        let env_sum = RequestEnvSummary {
+            principal: "Demo::Agent".into(),
+            action: r#"Demo::Action::"Write""#.into(),
+            resource: "Demo::Doc".into(),
+        };
+        let shadow_scope =
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier1AbstractOver);
+
+        // 1. Unknown 不得提升为无见证 Severity::High 缺陷。
+        let unk = classify_full_shadow_bypass_outcome(
+            "policy_0",
+            env_sum.clone(),
+            shadow_scope.clone(),
+            CheckOutcome::Unknown {
+                reason: "solver timeout".into(),
+            },
+        );
+        assert!(
+            matches!(&unk, FullShadowOutcome::Inconclusive(msg) if msg.contains("solver timeout")),
+            "Unknown 必须映射为 Inconclusive 告警，实际: {unk:?}"
+        );
+
+        // 2. 有界证明（Tier3BoundedK 与 ZeroHistory+BoundedFallback）不得视为全局证明。
+        let tier3_scope =
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier3BoundedK(4));
+        assert!(!is_global_proof(&tier3_scope));
+        let k0_fallback_scope =
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier0ZeroHistory)
+                .with_bound_certificate(Some(BoundCertificate::BoundedFallback {
+                    max_history_k: 0,
+                }));
+        assert!(!is_global_proof(&k0_fallback_scope));
+        let k0_exact_scope =
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier0ZeroHistory)
+                .with_bound_certificate(Some(BoundCertificate::ZeroHistory));
+        assert!(is_global_proof(&k0_exact_scope));
+        assert!(matches!(
+            classify_full_shadow_bypass_outcome(
+                "policy_0",
+                env_sum.clone(),
+                shadow_scope.clone(),
+                CheckOutcome::Proved { scope: tier3_scope },
+            ),
+            FullShadowOutcome::Inconclusive(_)
+        ));
+        assert!(matches!(
+            classify_full_shadow_bypass_outcome(
+                "policy_0",
+                env_sum.clone(),
+                shadow_scope.clone(),
+                CheckOutcome::Proved {
+                    scope: k0_exact_scope,
+                },
+            ),
+            FullShadowOutcome::NoBypass
+        ));
+
+        // 3. SymbolicSat 仍正常产出 Severity::High 旁路缺陷。
+        let sat_out = classify_full_shadow_bypass_outcome(
+            "policy_0",
+            env_sum,
+            shadow_scope.clone(),
+            CheckOutcome::SymbolicSat {
+                scope: shadow_scope,
+                required_len: 120,
+                reason: "over budget".into(),
+                witness: None,
+            },
+        );
+        assert!(matches!(
+            sat_out,
+            FullShadowOutcome::Bypass(finding)
+                if finding.kind == DefectKind::UnconditionalPermitBypassingTemporalGuard
+                    && finding.severity == Severity::High
+        ));
+
+        // 4. run_static_defect_checks_with_warnings 在配额检查返回 Unknown 时记录告警而非静默吞掉。
+        let schema_src = r#"
+            namespace S30 {
+                entity Agent;
+                entity Tool;
+                action "Call" appliesTo {
+                    principal: [Agent],
+                    resource: [Tool],
+                    context: { input: { amount: Long } }
+                };
+            }
+        "#;
+        let events_src = r#"
+            decision event <A>::request {
+                ...inputs(A),
+                pin callerPrincipal: principalType(A) = principal,
+                callerResource: resourceType(A),
+            }
+            event <A>::response {
+                ...inputs(A),
+                pin callerPrincipal: principalType(A) = principal,
+                callerResource: resourceType(A),
+            }
+        "#;
+        let ps = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let ss = ServiceSchema::builder()
+            .event_schema_str(events_src)
+            .build()
+            .expect("service schema");
+        let unguarded_src = r#"
+            permit(principal, action == S30::Action::"Call", resource)
+            when {
+                context.input.amount <= 40
+                && temporal {
+                    (sum a for (t: Timepoint), (a: Long). where (
+                        formerly within 1h (S30::Action::"Call"::request{ input.amount: a } && tp(t))
+                    )) <= 100
+                }
+            };
+        "#;
+        let bundle = CompiledDogwoodBundle::from_source(unguarded_src, &ss, &ps, &cfg).unwrap();
+        let perim = PerimeterConfig {
+            expected_isolation_keys: vec![vec!["callerPrincipal".into()]],
+            quota_rules: vec![QuotaRuleConfig {
+                request_action: r#"S30::Action::"Call""#.into(),
+                completion_action: r#"S30::Action::"Call"::response"#.into(),
+                intended_limit: 100,
+                window_secs: 3600,
+                weight_field: Some("input.amount".into()),
+            }],
+            ..PerimeterConfig::default()
+        };
+        let (findings, warnings) =
+            run_static_defect_checks_with_warnings(&bundle, Some(&perim), &cfg)
+                .await
+                .expect("带告警静态缺陷检查");
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.kind != DefectKind::ResponseBasedRateLimitRace),
+            "Unknown 不得伪造 ResponseBasedRateLimitRace 缺陷: {findings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("ResponseBasedRateLimitRace")),
+            "Unknown 必须记录到 warnings 中: {warnings:?}"
+        );
     }
 }

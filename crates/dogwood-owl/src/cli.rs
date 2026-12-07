@@ -6,16 +6,23 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use dogwood_language::{PolicySchema, ProviderDeclarations, ServiceSchema};
 use dogwood_symcc::{
     AnalysisConfig, CheckOutcome, ClockDiscipline, CompiledDogwoodBundle, DecisionMode,
-    DeploymentSchedule, EngineMode, Error, MirrorMode, QueryDomain, Result, check_disjoint,
-    check_equivalent, check_implies,
+    DeploymentSchedule, EngineMode, Error, MirrorMode, PlatformContractConfig, QueryDomain, Result,
+    check_disjoint, check_equivalent, check_implies, detect_policy_spelling_sensitivity,
 };
 use serde::Serialize;
 
-use crate::perimeter::{PerimeterConfig, check_data_perimeter, run_static_defect_checks};
-use crate::report::{
-    AnalyzeReport, ComparisonReport, DefectFinding, DefectKind, Severity, ValidateReport,
+use crate::perimeter::{
+    PerimeterConfig, check_data_perimeter, run_static_defect_checks_with_warnings,
 };
-use crate::sa::{AccessSummaryBudget, SigmaKind, summarize_access};
+use crate::report::{
+    AnalyzeReport, ComparisonReport, DefectFinding, DefectKind, PerimeterReport, Severity,
+    ValidateReport, format_comparison_text,
+};
+use crate::sa::{
+    AccessSummaryBudget, AccessSummaryResult, CubeStatus, MinimalityMode, SaTraceReport, SigmaKind,
+    export_ceiling, export_static_projection_ceiling, summarize_access,
+    summarize_access_with_trace, summarize_all_tiers, summarize_all_tiers_with_trace,
+};
 
 /// 退出码：通过 / 无新增权限 / 无缺陷 / 无周界越界。
 pub const EXIT_OK: i32 = 0;
@@ -120,6 +127,21 @@ pub enum SummaryModeArg {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MinimalityModeArg {
+    Domain,
+    TargetAllow,
+}
+
+impl From<MinimalityModeArg> for MinimalityMode {
+    fn from(value: MinimalityModeArg) -> Self {
+        match value {
+            MinimalityModeArg::Domain => Self::Domain,
+            MinimalityModeArg::TargetAllow => Self::TargetAllow,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum UpdateModeArg {
     Cold,
     Live,
@@ -184,6 +206,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub cvc5: Option<PathBuf>,
 
+    /// 启用全部平台事件录入契约公理（请求-响应同键配对、单结果约束、唯一请求键）。
+    #[arg(long, global = true)]
+    pub platform_contract: bool,
+
     /// 报告输出格式（text 或 json）。
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
@@ -228,6 +254,38 @@ pub struct AnalyzeArgs {
     /// 分层抽象查询预算上限。
     #[arg(long)]
     pub max_queries: Option<usize>,
+
+    /// 将无时序条件的摘要导出为标准 Cedar `permit` 红线策略文件（`--summary-mode all` 时导出 `Sigma_may`）。
+    #[arg(long)]
+    pub export_ceiling: Option<PathBuf>,
+
+    /// 将摘要导出为静态过近似 Cedar `permit` 红线策略文件（丢弃时序合取项并附注释）。
+    #[arg(long)]
+    pub export_static_ceiling: Option<PathBuf>,
+
+    /// 声明为单亲层级的实体类型全名（可重复传入，经严格 1-hop 无环核验后生效）。
+    #[arg(long = "single-parent")]
+    pub single_parent: Vec<String>,
+
+    /// 维度白名单键名（可重复传入；省略时分析全部提取维度）。
+    #[arg(long = "focus-dim")]
+    pub focus_dim: Vec<String>,
+
+    /// 可选 BFS 追踪报告 JSON 输出路径。
+    #[arg(long)]
+    pub trace: Option<PathBuf>,
+
+    /// M2 语义极小化剪枝域（domain 或 target-allow；默认：domain）。
+    #[arg(long, value_enum)]
+    pub minimality_mode: Option<MinimalityModeArg>,
+
+    /// 禁用基于不可满足核（unsat core）的多轴定向 Refine。
+    #[arg(long)]
+    pub no_core_refine: bool,
+
+    /// 禁用 Sigma_cond -> Sigma_may 零查询静态投影。
+    #[arg(long)]
+    pub no_may_projection: bool,
 }
 
 #[derive(Debug, Args)]
@@ -333,6 +391,9 @@ impl Cli {
         if let Some(path) = &self.cvc5 {
             cfg.cvc5_path = Some(path.clone());
         }
+        if self.platform_contract {
+            cfg.tier2.platform_contract = PlatformContractConfig::all_enabled();
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -391,6 +452,19 @@ fn format_report<T: Serialize + Display>(report: &T, format: OutputFormat) -> Re
     }
 }
 
+fn format_comparison_report(
+    report: &ComparisonReport,
+    spelling_sensitive: bool,
+    format: OutputFormat,
+) -> Result<String> {
+    match format {
+        OutputFormat::Text => Ok(format_comparison_text(report, spelling_sensitive)),
+        OutputFormat::Json => {
+            serde_json::to_string_pretty(report).map_err(|e| Error::Serialization(e.to_string()))
+        }
+    }
+}
+
 fn comparison_exit_code(report: &ComparisonReport) -> i32 {
     if report.passed {
         EXIT_OK
@@ -401,6 +475,95 @@ fn comparison_exit_code(report: &ComparisonReport) -> i32 {
     } else {
         EXIT_FINDING
     }
+}
+
+fn perimeter_exit_code(perimeter: Option<&PerimeterReport>) -> i32 {
+    let Some(report) = perimeter else {
+        return EXIT_OK;
+    };
+    if report.clean {
+        EXIT_OK
+    } else if !report.violations.is_empty()
+        && report
+            .violations
+            .iter()
+            .all(|v| matches!(v.outcome, CheckOutcome::Unknown { .. }))
+    {
+        EXIT_ERROR
+    } else {
+        EXIT_FINDING
+    }
+}
+
+fn format_truncation_warning(
+    summary: &AccessSummaryResult,
+    budget: &AccessSummaryBudget,
+) -> String {
+    let hit_timeout = summary.cubes.iter().any(|cube| {
+        cube.note
+            .as_deref()
+            .is_some_and(|n| n.contains("求解器超时") || n.to_ascii_lowercase().contains("timeout"))
+    });
+    let has_budget_cap_note = summary.cubes.iter().any(|cube| {
+        cube.note
+            .as_deref()
+            .is_some_and(|n| n.contains("max_queries"))
+    });
+    let has_unminimal_cube = summary.cubes.iter().any(|cube| !cube.semantically_minimal);
+    let hit_query_budget = has_budget_cap_note
+        || (summary.queries_used >= budget.max_queries && has_unminimal_cube && !hit_timeout);
+
+    let mut causes = Vec::new();
+    if hit_query_budget {
+        causes.push(format!(
+            "达到查询上限 max_queries（used={}/{}）",
+            summary.queries_used, budget.max_queries
+        ));
+    }
+    if hit_timeout {
+        causes.push(format!(
+            "求解器超时（used={}/{}）",
+            summary.queries_used, budget.max_queries
+        ));
+    }
+    if summary.dimensions.len() >= budget.max_dims {
+        causes.push(format!(
+            "达到维度上限 max_dims（kept={}/{}）",
+            summary.dimensions.len(),
+            budget.max_dims
+        ));
+    }
+    if causes.is_empty() {
+        causes.push(format!(
+            "触发摘要截断（dims={}/{}, used={}/{}）",
+            summary.dimensions.len(),
+            budget.max_dims,
+            summary.queries_used,
+            budget.max_queries
+        ));
+    }
+
+    let has_budget_capped_cube = summary
+        .cubes
+        .iter()
+        .any(|cube| cube.status == CubeStatus::BudgetCappedOverApprox);
+    let prefix = if hit_query_budget {
+        "预算封顶告警"
+    } else {
+        "摘要截断告警"
+    };
+    let suffix = if has_budget_capped_cube {
+        "未拆细立方体已标记为 budget-capped-over-approx 安全过近似保留以确保零漏报"
+    } else {
+        "已按安全过近似保留结果以确保零漏报"
+    };
+
+    format!(
+        "{prefix}：{} @ {} {}，{suffix}",
+        summary.sigma_kind,
+        summary.env,
+        causes.join("、"),
+    )
 }
 
 /// 将 `validate` 入口捕获的校验或非法窗口错误映射为 `ValidateReport`（返回 `EXIT_FINDING`）[M-3]。
@@ -472,22 +635,20 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
                 }
             };
 
-            let findings =
-                run_static_defect_checks(&bundle, perimeter.as_ref(), &config).await?;
-            let report =
-                ValidateReport::from_findings(findings, bundle.validation_warnings().to_vec());
+            let (findings, defect_warnings) =
+                run_static_defect_checks_with_warnings(&bundle, perimeter.as_ref(), &config)
+                    .await?;
+            let mut warnings = bundle.validation_warnings().to_vec();
+            warnings.extend(defect_warnings);
+            let report = ValidateReport::from_findings(findings, warnings);
             let code = if report.clean { EXIT_OK } else { EXIT_FINDING };
             Ok((code, format_report(&report, cli.format)?))
         }
         Command::Analyze(args) => {
             let src = read_text(&args.policy)?;
             let perimeter_cfg = load_perimeter_config(args.perimeter.as_deref())?;
-            let bundle = CompiledDogwoodBundle::from_source(
-                &src,
-                &service_schema,
-                &policy_schema,
-                &config,
-            )?;
+            let bundle =
+                CompiledDogwoodBundle::from_source(&src, &service_schema, &policy_schema, &config)?;
 
             let mut budget = AccessSummaryBudget::default();
             if let Some(d) = args.max_dims {
@@ -496,16 +657,91 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
             if let Some(q) = args.max_queries {
                 budget.max_queries = q;
             }
+            if !args.focus_dim.is_empty() {
+                budget.focus_dims = Some(args.focus_dim.clone());
+            }
+            if !args.single_parent.is_empty() {
+                budget.single_parent_types = args.single_parent.clone();
+            }
+            if let Some(mode) = args.minimality_mode {
+                budget.minimality_mode = mode.into();
+            }
+            if args.no_core_refine {
+                budget.enable_core_guided_refine = false;
+            }
+            if args.no_may_projection {
+                budget.enable_zero_query_may_projection = false;
+            }
 
-            let modes = match args.summary_mode {
-                SummaryModeArg::Zero => vec![SigmaKind::Zero],
-                SummaryModeArg::May => vec![SigmaKind::May],
-                SummaryModeArg::Cond => vec![SigmaKind::Cond],
-                SummaryModeArg::All => vec![SigmaKind::Zero, SigmaKind::May, SigmaKind::Cond],
-            };
             let mut summaries = Vec::new();
-            for mode in modes {
-                summaries.extend(summarize_access(&bundle, mode, &budget, &config).await?);
+            let mut trace_envs = Vec::new();
+            if args.summary_mode == SummaryModeArg::All && budget.enable_zero_query_may_projection {
+                if args.trace.is_some() {
+                    let (all_res, all_trace) =
+                        summarize_all_tiers_with_trace(&bundle, &budget, &config).await?;
+                    summaries.extend(all_res);
+                    trace_envs.extend(all_trace.envs);
+                } else {
+                    summaries.extend(summarize_all_tiers(&bundle, &budget, &config).await?);
+                }
+            } else {
+                let modes = match args.summary_mode {
+                    SummaryModeArg::Zero => vec![SigmaKind::Zero],
+                    SummaryModeArg::May => vec![SigmaKind::May],
+                    SummaryModeArg::Cond => vec![SigmaKind::Cond],
+                    SummaryModeArg::All => vec![SigmaKind::Zero, SigmaKind::May, SigmaKind::Cond],
+                };
+                for mode in modes {
+                    if args.trace.is_some() {
+                        let (mode_res, mode_trace) =
+                            summarize_access_with_trace(&bundle, mode, &budget, &config).await?;
+                        summaries.extend(mode_res);
+                        trace_envs.extend(mode_trace.envs);
+                    } else {
+                        summaries.extend(summarize_access(&bundle, mode, &budget, &config).await?);
+                    }
+                }
+            }
+            if let Some(path) = args.export_ceiling.as_deref() {
+                let target: Vec<_> = if args.summary_mode == SummaryModeArg::All {
+                    summaries
+                        .iter()
+                        .filter(|s| s.sigma_kind == SigmaKind::May)
+                        .cloned()
+                        .collect()
+                } else {
+                    summaries.clone()
+                };
+                let ceiling_text = export_ceiling(&target)?;
+                fs::write(path, ceiling_text).map_err(|source| Error::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            }
+            if let Some(path) = args.export_static_ceiling.as_deref() {
+                let target: Vec<_> = if args.summary_mode == SummaryModeArg::All {
+                    summaries
+                        .iter()
+                        .filter(|s| s.sigma_kind == SigmaKind::Cond)
+                        .cloned()
+                        .collect()
+                } else {
+                    summaries.clone()
+                };
+                let ceiling_text = export_static_projection_ceiling(&target)?;
+                fs::write(path, ceiling_text).map_err(|source| Error::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            }
+            if let Some(path) = args.trace.as_deref() {
+                let trace_report = SaTraceReport { envs: trace_envs };
+                let trace_json = serde_json::to_string_pretty(&trace_report)
+                    .map_err(|e| Error::Serialization(e.to_string()))?;
+                fs::write(path, trace_json).map_err(|source| Error::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
             }
             let perimeter = match perimeter_cfg.as_ref() {
                 Some(p) => Some(check_data_perimeter(&bundle, p, &config).await?),
@@ -514,20 +750,13 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
             let mut warnings = bundle.validation_warnings().to_vec();
             for summary in &summaries {
                 if summary.truncated {
-                    warnings.push(format!(
-                        "预算封顶告警：{} @ {} 达到查询上限（used={}/{}），未拆细立方体已标记为 budget-capped-over-approx 安全过近似保留以确保零漏报",
-                        summary.sigma_kind, summary.env, summary.queries_used, budget.max_queries
-                    ));
+                    warnings.push(format_truncation_warning(summary, &budget));
                 }
             }
             if let Some(ref p) = perimeter {
                 warnings.extend(p.warnings.iter().cloned());
             }
-            let code = if perimeter.as_ref().is_some_and(|p| !p.clean) {
-                EXIT_FINDING
-            } else {
-                EXIT_OK
-            };
+            let code = perimeter_exit_code(perimeter.as_ref());
             let report = AnalyzeReport {
                 summaries,
                 perimeter,
@@ -552,7 +781,12 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
             )?;
             let schedule = make_schedule(args.update_mode, args.switch_at);
             let report = check_implies(&new, &existing, schedule, &config).await?;
-            Ok((comparison_exit_code(&report), format_report(&report, cli.format)?))
+            let spelling_sensitive = detect_policy_spelling_sensitivity(&new)
+                || detect_policy_spelling_sensitivity(&existing);
+            Ok((
+                comparison_exit_code(&report),
+                format_comparison_report(&report, spelling_sensitive, cli.format)?,
+            ))
         }
         Command::CheckEquivalent(args) => {
             let left_src = read_text(&args.left)?;
@@ -571,7 +805,12 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
             )?;
             let schedule = make_schedule(args.update_mode, args.switch_at);
             let report = check_equivalent(&left, &right, schedule, &config).await?;
-            Ok((comparison_exit_code(&report), format_report(&report, cli.format)?))
+            let spelling_sensitive = detect_policy_spelling_sensitivity(&left)
+                || detect_policy_spelling_sensitivity(&right);
+            Ok((
+                comparison_exit_code(&report),
+                format_comparison_report(&report, spelling_sensitive, cli.format)?,
+            ))
         }
         Command::CheckDisjoint(args) => {
             let policy_src = read_text(&args.policy)?;
@@ -590,7 +829,12 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
             )?;
             let schedule = make_schedule(args.update_mode, args.switch_at);
             let report = check_disjoint(&policy, &access, schedule, &config).await?;
-            Ok((comparison_exit_code(&report), format_report(&report, cli.format)?))
+            let spelling_sensitive = detect_policy_spelling_sensitivity(&policy)
+                || detect_policy_spelling_sensitivity(&access);
+            Ok((
+                comparison_exit_code(&report),
+                format_comparison_report(&report, spelling_sensitive, cli.format)?,
+            ))
         }
     }
 }
@@ -691,11 +935,8 @@ mod tests {
         };
 
         let cfg = AnalysisConfig::default();
-        let proved_scope = ProofScope::from_config(
-            &cfg,
-            ProviderModelTier::None,
-            TierLevel::Tier0ZeroHistory,
-        );
+        let proved_scope =
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier0ZeroHistory);
         let read_env = RequestEnvSummary {
             principal: "Demo::Agent".into(),
             action: r#"Demo::Action::"Read""#.into(),
@@ -768,10 +1009,7 @@ mod tests {
 
     #[tokio::test]
     async fn e2e_cli_check_no_new_access_and_equivalent_and_disjoint() {
-        let dir = std::env::temp_dir().join(format!(
-            "dogwood_owl_cli_e2e_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("dogwood_owl_cli_e2e_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let schema_path = dir.join("schema.cedarschema");
         let old_path = dir.join("old.dw");
@@ -856,8 +1094,13 @@ mod tests {
             new_wide_path.to_str().unwrap(),
         ])
         .expect("解析 CLI");
-        let (code_bad, out_bad) = execute(cli_bad).await.expect("执行反向 check-no-new-access");
-        assert_eq!(code_bad, EXIT_FINDING, "放宽窗口应返回 EXIT_FINDING: {out_bad}");
+        let (code_bad, out_bad) = execute(cli_bad)
+            .await
+            .expect("执行反向 check-no-new-access");
+        assert_eq!(
+            code_bad, EXIT_FINDING,
+            "放宽窗口应返回 EXIT_FINDING: {out_bad}"
+        );
         let parsed_bad: serde_json::Value = serde_json::from_str(&out_bad).expect("合法 JSON");
         assert_eq!(parsed_bad["passed"], false);
 
@@ -958,5 +1201,308 @@ mod tests {
         let bad_json: serde_json::Value = serde_json::from_str(&out_bad_win).expect("合法 JSON");
         assert_eq!(bad_json["clean"], false);
         assert_eq!(bad_json["findings"][0]["kind"], "ValidationError");
+    }
+
+    #[tokio::test]
+    async fn e2e_cli_analyze_export_ceiling_static_ceiling_and_trace() {
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let f01 = fixtures.join("01_zero_history_cold_start");
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir();
+        let ceiling_path = tmp.join(format!("dw_owl_cli_ceiling_{pid}.cedar"));
+        let static_ceiling_path = tmp.join(format!("dw_owl_cli_static_ceiling_{pid}.cedar"));
+        let trace_path = tmp.join(format!("dw_owl_cli_trace_{pid}.json"));
+
+        let cli = Cli::try_parse_from([
+            "dogwood-owl",
+            "--schema",
+            f01.join("actions.cedarschema").to_str().unwrap(),
+            "--event-schema",
+            f01.join("events.dwschema").to_str().unwrap(),
+            "--format",
+            "json",
+            "analyze",
+            "--policy",
+            f01.join("policies.dw").to_str().unwrap(),
+            "--summary-mode",
+            "all",
+            "--export-ceiling",
+            ceiling_path.to_str().unwrap(),
+            "--export-static-ceiling",
+            static_ceiling_path.to_str().unwrap(),
+            "--trace",
+            trace_path.to_str().unwrap(),
+        ])
+        .expect("解析带 ceiling/trace 的 analyze");
+
+        let (code, _) = execute(cli).await.expect("执行带 ceiling/trace 的 analyze");
+        assert_eq!(code, EXIT_OK);
+
+        let ceiling_src = fs::read_to_string(&ceiling_path).expect("读取 ceiling 文件");
+        let static_src =
+            fs::read_to_string(&static_ceiling_path).expect("读取 static ceiling 文件");
+        let trace_src = fs::read_to_string(&trace_path).expect("读取 trace 文件");
+        let _ = fs::remove_file(&ceiling_path);
+        let _ = fs::remove_file(&static_ceiling_path);
+        let _ = fs::remove_file(&trace_path);
+
+        assert!(ceiling_src.contains("permit("));
+        assert!(static_src.contains("temporal guard over-approximated:"));
+        let trace_val: serde_json::Value =
+            serde_json::from_str(&trace_src).expect("合法 trace JSON");
+        assert!(
+            trace_val["envs"]
+                .as_array()
+                .is_some_and(|envs| !envs.is_empty())
+        );
+
+        // --single-parent 与 --focus-dim 重复参数解析校验。
+        let parsed = Cli::try_parse_from([
+            "dogwood-owl",
+            "--schema",
+            "a.cedarschema",
+            "analyze",
+            "--policy",
+            "p.dw",
+            "--single-parent",
+            "Demo::Org",
+            "--single-parent",
+            "Demo::Team",
+            "--focus-dim",
+            "principal",
+            "--focus-dim",
+            "context.input.vpc",
+        ])
+        .expect("解析 --single-parent 与 --focus-dim");
+        let Command::Analyze(a) = parsed.command else {
+            panic!("预期 Analyze 子命令");
+        };
+        assert_eq!(a.single_parent, vec!["Demo::Org", "Demo::Team"]);
+        assert_eq!(a.focus_dim, vec!["principal", "context.input.vpc"]);
+    }
+
+    #[test]
+    fn truncation_warning_distinguishes_max_dims_timeout_and_query_budget() {
+        use std::collections::BTreeMap;
+
+        use dogwood_symcc::RequestEnvSummary;
+
+        use crate::sa::SummaryCube;
+
+        let env = RequestEnvSummary {
+            principal: "Demo::User".into(),
+            action: r#"Demo::Action::"Read""#.into(),
+            resource: "Demo::Doc".into(),
+        };
+        let budget = AccessSummaryBudget {
+            max_dims: 1,
+            max_queries: 10,
+            ..AccessSummaryBudget::default()
+        };
+
+        let dim_sum = AccessSummaryResult {
+            env: env.clone(),
+            sigma_kind: SigmaKind::Cond,
+            dimensions: vec!["principal.org_id".into()],
+            cubes: Vec::new(),
+            queries_used: 3,
+            truncated: true,
+            global_minimality_certified: false,
+            proof_scope: None,
+            single_parent_axioms: Vec::new(),
+            minimality_cert: None,
+        };
+        let dim_msg = format_truncation_warning(&dim_sum, &budget);
+        assert!(dim_msg.contains("max_dims"));
+        assert!(!dim_msg.contains("达到查询上限"));
+
+        let timeout_sum = AccessSummaryResult {
+            cubes: vec![SummaryCube {
+                static_predicates: BTreeMap::new(),
+                static_cedar_exprs: BTreeMap::new(),
+                temporal_predicates: BTreeMap::new(),
+                status: CubeStatus::BudgetCappedOverApprox,
+                semantically_minimal: false,
+                witnesses: Vec::new(),
+                note: Some("求解器超时，安全过近似保留: solver timeout".into()),
+            }],
+            queries_used: 2,
+            ..dim_sum.clone()
+        };
+        let timeout_msg = format_truncation_warning(&timeout_sum, &budget);
+        assert!(timeout_msg.contains("求解器超时"));
+        assert!(!timeout_msg.contains("达到查询上限"));
+
+        let budget_sum = AccessSummaryResult {
+            cubes: vec![SummaryCube {
+                static_predicates: BTreeMap::new(),
+                static_cedar_exprs: BTreeMap::new(),
+                temporal_predicates: BTreeMap::new(),
+                status: CubeStatus::BudgetCappedOverApprox,
+                semantically_minimal: false,
+                witnesses: Vec::new(),
+                note: Some("查询达到 max_queries 上限，安全过近似保留".into()),
+            }],
+            queries_used: 10,
+            ..dim_sum
+        };
+        let budget_msg = format_truncation_warning(&budget_sum, &budget);
+        assert!(budget_msg.contains("达到查询上限"));
+        assert!(budget_msg.contains("budget-capped-over-approx"));
+    }
+
+    #[test]
+    fn s35_truncation_warning_reports_both_max_queries_and_max_dims() {
+        use std::collections::BTreeMap;
+
+        use dogwood_symcc::RequestEnvSummary;
+
+        use crate::sa::SummaryCube;
+
+        let env = RequestEnvSummary {
+            principal: "Demo::User".into(),
+            action: r#"Demo::Action::"Read""#.into(),
+            resource: "Demo::Doc".into(),
+        };
+        let tight_budget = AccessSummaryBudget {
+            max_dims: 1,
+            max_queries: 10,
+            ..AccessSummaryBudget::default()
+        };
+        let both_sum = AccessSummaryResult {
+            env,
+            sigma_kind: SigmaKind::Cond,
+            dimensions: vec!["principal.org_id".into()],
+            cubes: vec![SummaryCube {
+                static_predicates: BTreeMap::new(),
+                static_cedar_exprs: BTreeMap::new(),
+                temporal_predicates: BTreeMap::new(),
+                status: CubeStatus::BudgetCappedOverApprox,
+                semantically_minimal: false,
+                witnesses: Vec::new(),
+                note: Some("查询达到 max_queries 上限，安全过近似保留".into()),
+            }],
+            queries_used: 10,
+            truncated: true,
+            global_minimality_certified: false,
+            proof_scope: None,
+            single_parent_axioms: Vec::new(),
+            minimality_cert: None,
+        };
+        let both_msg = format_truncation_warning(&both_sum, &tight_budget);
+        assert!(
+            both_msg.contains("max_queries"),
+            "缺少 max_queries: {both_msg}"
+        );
+        assert!(
+            both_msg.contains("达到查询上限"),
+            "缺少查询上限说明: {both_msg}"
+        );
+        assert!(
+            both_msg.contains("max_dims"),
+            "同时触顶时不得吞掉 max_dims: {both_msg}"
+        );
+
+        let wide_dim_budget = AccessSummaryBudget {
+            max_dims: 4,
+            ..tight_budget
+        };
+        let queries_only_msg = format_truncation_warning(&both_sum, &wide_dim_budget);
+        assert!(queries_only_msg.contains("max_queries"));
+        assert!(!queries_only_msg.contains("max_dims"));
+    }
+
+    #[test]
+    fn s35_perimeter_exit_code_distinguishes_unknown_only_from_confirmed_findings() {
+        use std::collections::BTreeMap;
+
+        use dogwood_symcc::{
+            ProofScope, ProviderModelTier, RequestEnvSummary, TierLevel, TraceWitness,
+            WitnessStatus,
+        };
+
+        use crate::report::{PerimeterDimension, PerimeterViolation};
+
+        let env = RequestEnvSummary {
+            principal: "Demo::Agent".into(),
+            action: r#"Demo::Action::"Exfil""#.into(),
+            resource: "Demo::Doc".into(),
+        };
+        assert_eq!(perimeter_exit_code(None), EXIT_OK);
+
+        let clean = PerimeterReport {
+            clean: true,
+            violations: Vec::new(),
+            dimension_scopes: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        assert_eq!(perimeter_exit_code(Some(&clean)), EXIT_OK);
+
+        let unknown_violation = PerimeterViolation {
+            dimension: PerimeterDimension::Flow,
+            env: env.clone(),
+            message: "solver timeout".into(),
+            outcome: CheckOutcome::Unknown {
+                reason: "cvc5 timeout".into(),
+            },
+        };
+        let unknown_only = PerimeterReport {
+            clean: false,
+            violations: vec![unknown_violation.clone()],
+            dimension_scopes: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        assert_eq!(perimeter_exit_code(Some(&unknown_only)), EXIT_ERROR);
+
+        let confirmed_cex = PerimeterReport {
+            clean: false,
+            violations: vec![
+                unknown_violation.clone(),
+                PerimeterViolation {
+                    dimension: PerimeterDimension::Network,
+                    env: env.clone(),
+                    message: "outside CIDR".into(),
+                    outcome: CheckOutcome::Counterexample {
+                        witness: TraceWitness {
+                            status: WitnessStatus::VerifiedReplay,
+                            schedule: DeploymentSchedule::ColdStart,
+                            events: Vec::new(),
+                            entities: Vec::new(),
+                            provider_observations: BTreeMap::new(),
+                            verdicts: Vec::new(),
+                        },
+                    },
+                },
+            ],
+            dimension_scopes: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        assert_eq!(perimeter_exit_code(Some(&confirmed_cex)), EXIT_FINDING);
+
+        let scope = ProofScope::from_config(
+            &AnalysisConfig::default(),
+            ProviderModelTier::None,
+            TierLevel::Tier2ExactDecidable,
+        );
+        let mixed_symbolic = PerimeterReport {
+            clean: false,
+            violations: vec![
+                unknown_violation,
+                PerimeterViolation {
+                    dimension: PerimeterDimension::Flow,
+                    env,
+                    message: "symbolic violation".into(),
+                    outcome: CheckOutcome::SymbolicSat {
+                        scope,
+                        required_len: 500,
+                        reason: "over replay budget".into(),
+                        witness: None,
+                    },
+                },
+            ],
+            dimension_scopes: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        assert_eq!(perimeter_exit_code(Some(&mixed_symbolic)), EXIT_FINDING);
     }
 }

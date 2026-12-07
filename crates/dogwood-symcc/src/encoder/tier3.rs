@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use dogwood_language::temporal_ast::{
-    AggExpr, AggExprKind, ArithOp, CmpOp, Condition, ConditionKind, Predicate, Term as TemporalTerm,
-    TypedBinder,
+    AggExpr, AggExprKind, ArithOp, CmpOp, Condition, ConditionKind, Predicate,
+    Term as TemporalTerm, TypedBinder,
 };
 
 use crate::bundle::CompiledDogwoodBundle;
@@ -14,6 +14,7 @@ use crate::encoder::{
     side_event_ok, smt_and_many, smt_int, smt_or_many, smt_str, sym_dom_eq_checked,
     sym_opt_dom_eq_checked,
 };
+use crate::sexpr::has_unsupported_smt_unicode;
 use crate::tier::concrete_window_u64;
 use crate::witness::DeploymentSchedule;
 
@@ -87,7 +88,8 @@ pub fn encode_tier3_bounded(
     for j in 0..n.saturating_sub(1) {
         em.assert(format!(
             "(=> {} {})",
-            slots[j + 1].active_var, slots[j].active_var
+            slots[j + 1].active_var,
+            slots[j].active_var
         ));
     }
 
@@ -102,7 +104,9 @@ pub fn encode_tier3_bounded(
                 if j + 1 < n {
                     em.assert(format!(
                         "(=> {} (<= {} {}))",
-                        slots[j + 1].active_var, slots[j].ts_var, slots[j + 1].ts_var
+                        slots[j + 1].active_var,
+                        slots[j].ts_var,
+                        slots[j + 1].ts_var
                     ));
                 }
             }
@@ -116,7 +120,9 @@ pub fn encode_tier3_bounded(
                 if j + 1 < n {
                     em.assert(format!(
                         "(=> {} (< {} {}))",
-                        slots[j + 1].active_var, slots[j].ts_var, slots[j + 1].ts_var
+                        slots[j + 1].active_var,
+                        slots[j].ts_var,
+                        slots[j + 1].ts_var
                     ));
                 }
             }
@@ -625,7 +631,8 @@ impl<'a> Tier3SideCx<'a> {
                 let eq = match sym_dom_eq_checked(va, vb) {
                     Some(e) => e,
                     None => {
-                        self.em.note_unsupported(format!("Tier-3 关系连接变量 `{k}` 含不支持类型"));
+                        self.em
+                            .note_unsupported(format!("Tier-3 关系连接变量 `{k}` 含不支持类型"));
                         return None;
                     }
                 };
@@ -738,11 +745,29 @@ impl<'a> Tier3SideCx<'a> {
         match term {
             TemporalTerm::Integer(n) => SymVal::present_int(smt_int(*n)),
             TemporalTerm::Bool(b) => SymVal::present_bool(b.to_string()),
-            TemporalTerm::String(s) => SymVal::present_string(smt_str(s)),
+            TemporalTerm::String(s) => {
+                if has_unsupported_smt_unicode(s) {
+                    self.em.note_unsupported(
+                        "Tier-3 字符串字面量含超出 SMT-LIB 0x2FFFF 范围的 Unicode 码点",
+                    );
+                    SymVal::unsupported("unsupported SMT-LIB Unicode code point")
+                } else {
+                    SymVal::present_string(smt_str(s))
+                }
+            }
             TemporalTerm::Decimal(d) => parse_decimal_scaled(d)
                 .map(|v| SymVal::present_decimal(smt_int(v)))
                 .unwrap_or_else(SymVal::absent),
-            TemporalTerm::Entity { ty, id } => SymVal::present_entity(smt_str(ty), smt_str(id)),
+            TemporalTerm::Entity { ty, id } => {
+                if has_unsupported_smt_unicode(ty) || has_unsupported_smt_unicode(id) {
+                    self.em.note_unsupported(
+                        "Tier-3 实体字面量含超出 SMT-LIB 0x2FFFF 范围的 Unicode 码点",
+                    );
+                    SymVal::unsupported("unsupported SMT-LIB Unicode code point")
+                } else {
+                    SymVal::present_entity(smt_str(ty), smt_str(id))
+                }
+            }
             TemporalTerm::ContextField(p) => {
                 let v = self.bridge.resolve_context_path(p);
                 if let Some(reason) = v.unsupported_reason() {
@@ -764,8 +789,10 @@ impl<'a> Tier3SideCx<'a> {
                     .iter()
                     .map(|item| self.compile_term(i, env, item))
                     .collect();
+                let pres_refs: Vec<&str> = vals.iter().map(|v| v.pres.as_str()).collect();
+                let pres = smt_and_many(&pres_refs);
                 SymVal {
-                    pres: "true".to_string(),
+                    pres,
                     payload: SymPayload::FiniteSet(vals),
                 }
             }
@@ -801,12 +828,7 @@ impl<'a> Tier3SideCx<'a> {
         }
     }
 
-    fn compile_agg(
-        &mut self,
-        i: usize,
-        env: &BTreeMap<String, SymVal>,
-        agg: &AggExpr,
-    ) -> SymVal {
+    fn compile_agg(&mut self, i: usize, env: &BTreeMap<String, SymVal>, agg: &AggExpr) -> SymVal {
         match &agg.kind {
             AggExprKind::Count { for_vars, body } => {
                 let (rows, unique) = self.project_unique(i, env, for_vars, body);
@@ -903,5 +925,138 @@ impl<'a> Tier3SideCx<'a> {
             unique.push(u);
         }
         (rows, unique)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder::CedarAnchorPlan;
+    use crate::sexpr::CedarScriptIndex;
+    use dogwood_language::{PolicySchema, ServiceSchema, UNPINNED_EVENT_SCHEMA};
+
+    fn minimal_universe() -> std::result::Result<EventUniverse, String> {
+        let svc = ServiceSchema::builder()
+            .event_schema_str(UNPINNED_EVENT_SCHEMA)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let ps = PolicySchema::from_cedarschema_str(
+            r#"namespace Demo { entity A; entity R; action "Go" appliesTo { principal: [A], resource: [R], context: { input: {} } }; }"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"permit(principal, action, resource);"#,
+            &svc,
+            &ps,
+            &AnalysisConfig::default(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(EventUniverse::build(&[&bundle], bundle.envs()[0].env()))
+    }
+
+    #[test]
+    fn s8_tier3_array_term_propagates_presence_and_preserves_unsupported()
+    -> std::result::Result<(), String> {
+        let univ = minimal_universe()?;
+        let mut em = SmtEmitter::new(0);
+        let mut bridge = CedarBridge::build(
+            &CedarAnchorPlan::default(),
+            &CedarScriptIndex::default(),
+            &mut em,
+        );
+        bridge.ctx_vals.insert(
+            vec!["input".into(), "opt".into()],
+            SymVal {
+                pres: "p_opt".into(),
+                payload: SymPayload::Int {
+                    smt: "v_opt".into(),
+                    known_slot: None,
+                },
+            },
+        );
+        bridge.ctx_vals.insert(
+            vec!["input".into(), "bad".into()],
+            SymVal::unsupported("unsupported extension"),
+        );
+        let mut cx = Tier3SideCx {
+            em: &mut em,
+            universe: &univ,
+            bridge: &bridge,
+            slots: &[],
+            vis: &[],
+            ranks: &[],
+        };
+        let empty = cx.compile_term(0, &BTreeMap::new(), &TemporalTerm::Array(vec![]));
+        assert_eq!(empty.pres, "true");
+
+        let opt_arr = cx.compile_term(
+            0,
+            &BTreeMap::new(),
+            &TemporalTerm::Array(vec![TemporalTerm::ContextField(vec![
+                "input".into(),
+                "opt".into(),
+            ])]),
+        );
+        assert_eq!(opt_arr.pres, "p_opt");
+
+        let mixed = cx.compile_term(
+            0,
+            &BTreeMap::new(),
+            &TemporalTerm::Array(vec![
+                TemporalTerm::ContextField(vec!["input".into(), "missing".into()]),
+                TemporalTerm::ContextField(vec!["input".into(), "bad".into()]),
+            ]),
+        );
+        assert_eq!(mixed.pres, "false");
+        assert!(mixed.unsupported_reason().is_some());
+        assert!(!em.unsupported_reasons.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn s17_tier3_rejects_unicode_above_0x2ffff() -> std::result::Result<(), String> {
+        let univ = minimal_universe()?;
+        let mut em = SmtEmitter::new(0);
+        let bridge = CedarBridge::build(
+            &CedarAnchorPlan::default(),
+            &CedarScriptIndex::default(),
+            &mut em,
+        );
+        let mut cx = Tier3SideCx {
+            em: &mut em,
+            universe: &univ,
+            bridge: &bridge,
+            slots: &[],
+            vis: &[],
+            ranks: &[],
+        };
+
+        let ok_str = cx.compile_term(
+            0,
+            &BTreeMap::new(),
+            &TemporalTerm::String("ok-\u{2FFFF}".into()),
+        );
+        assert!(ok_str.unsupported_reason().is_none());
+        assert!(cx.em.unsupported_reasons.is_empty());
+
+        let bad_str = cx.compile_term(
+            0,
+            &BTreeMap::new(),
+            &TemporalTerm::String("\u{30001}".into()),
+        );
+        assert!(bad_str.unsupported_reason().is_some());
+        assert_eq!(cx.em.unsupported_reasons.len(), 1);
+
+        let bad_ent = cx.compile_term(
+            0,
+            &BTreeMap::new(),
+            &TemporalTerm::Entity {
+                ty: "Demo::A".into(),
+                id: "\u{30000}".into(),
+            },
+        );
+        assert!(bad_ent.unsupported_reason().is_some());
+        assert_eq!(em.unsupported_reasons.len(), 2);
+        Ok(())
     }
 }

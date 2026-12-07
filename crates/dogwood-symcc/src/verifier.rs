@@ -1,56 +1,1737 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use cedar_policy::Policy;
+use cedar_policy::{Effect, Policy, RequestEnv};
 use cedar_policy_core::ast::{
     EntityReference, Expr, ExprKind, Policy as CorePolicy, PrincipalOrResourceConstraint, Var,
 };
+use cedar_policy_symcc::op::Op;
 use cedar_policy_symcc::term::{Term, TermVar};
 use cedar_policy_symcc::term_type::TermType;
 use cedar_policy_symcc::{always_denies_asserts, term_factory};
+use dogwood_language::{Arg as ProviderArg, Implementation, ProviderField, Value};
 use smol_str::SmolStr;
 
 use crate::bundle::{CompiledDogwoodBundle, CompiledEnvBundle};
+use crate::classifier::{
+    BoundCertificate, LeafPolarity, all_leaves_bipolar, effective_symbolic_domain,
+    scan_bundle_leaf_polarities,
+};
 use crate::config::{AnalysisConfig, Error, RequestEnvSummary, Result};
-use crate::encoder::tier01::encode_tier1_over_approx;
+use crate::encoder::bapa_distinct::{
+    BapaDistinctPlan, BapaEncodedMeta, analyze_bapa_distinct_leaves, encode_bapa_distinct,
+};
+use crate::encoder::clock_monitor::{
+    CompiledClockMonitor, ExpandedPath, MonitorSearchConfig, MonitorSearchResult, MonitorZoneGraph,
+    check_monitor_reachability, compile_conditions_to_monitor_with_partition_keys,
+    expand_witness_path,
+};
+use crate::encoder::rhai_compiler::{
+    PointwiseObservation, PointwiseProviderCache, PointwiseResult,
+};
+use crate::encoder::tier01::encode_tier1_over_approx_with_universe;
 use crate::encoder::tier2::{Tier2EncodedMeta, encode_tier2_flat_multiplicity};
 use crate::encoder::tier3::{Tier3EncodedMeta, encode_tier3_bounded};
 use crate::encoder::{
-    CedarAnchorPlan, CedarBridge, EventUniverse, SmtEmitter, build_cedar_anchor_plan,
-    emit_dual_side_cedar_bridge, emit_provider_euf_congruence,
+    CedarAnchorPlan, CedarBridge, EventSigInfo, EventUniverse, ProviderCallBinding, SmtEmitter,
+    TemporalSort, assert_provider_bindings_no_error, build_cedar_anchor_plan,
+    bundle_env_has_fallible_non_opt_provider, bundle_env_provider_tier,
+    emit_dual_side_cedar_bridge, emit_provider_constraints, emit_shared_entity_store_bridge,
+    smt_and_many, smt_or_many, smt_str, sym_dom_eq, sym_opt_dom_eq,
+};
+use crate::session::{
+    CompiledBaseScript, CoreScopeKey, CoreValidity, EnvIncrementalSession, IncrementalCheckResult,
+    ScopedCoreCache, SessionMetrics, StepPlatformVars, UnsatCoreStatus, compute_fingerprint,
+    emit_platform_contract_axioms,
 };
 use crate::sexpr::{
     CedarScriptIndex, TopLevelItem, collect_literal_entities_from_items, entity_literal_smt,
-    index_cedar_items, rename_cedar_block,
+    index_cedar_items_with_schema, rename_cedar_block,
 };
 use crate::solver::{
-    Cvc5ProcessConfig, DOGWOOD_ANCHOR_PREFIX, JoinedProxySolver, ProxyCheckResult,
+    Cvc5ProcessConfig, DOGWOOD_ANCHOR_PREFIX, JoinedProxySolver, ProxyCheckResult, SmtFrame,
     capture_cedar_block,
 };
 use crate::tier::{
     CheckOutcome, ComparisonKind, ComparisonReport, CustomEnvQuery, DecidableFragment,
-    EnvComparisonOutcome, EnvQueryMode, ProofScope, TierLevel, classify_bundle,
-    classify_bundles_pair,
+    EnvComparisonOutcome, EnvQueryMode, ProofScope, TierCertificate, TierLevel,
+    classify_bundle_for_query, classify_bundles_pair_for_query, localized_monitor_leaves,
 };
 use crate::witness::{
-    DecisionKind, DeploymentSchedule, MaterializedTrace, ProviderModelTier, ReplaySideSpec,
-    ReplayVerifier, decode_cedar_state, decode_smt_int, materialize_pure_cedar_event,
-    materialize_tier2_or_budget, materialize_tier3_trace, verify_target_terms_on_concrete_env,
+    DecisionKind, DecodedCedarState, DeploymentSchedule, MaterializedTrace, ProviderArgPath,
+    ProviderModelTier, ReplaySideSpec, ReplayVerifier, TraceWitness, decode_cedar_state,
+    decode_smt_int, extract_monitor_leaf_hints, lookup_entity_attr_path, lookup_nested_path,
+    make_over_budget_witness, materialize_bapa_to_events, materialize_clock_monitor_to_events,
+    materialize_pure_cedar_event, materialize_tier2_or_budget, materialize_tier3_trace,
+    normalize_provider_arg_path, terminal_letter_matches_cedar,
+    verify_target_terms_on_concrete_env,
 };
 
-/// 判定单个环境是否涉及 Provider 提升槽（决定 `ProviderModelTier`）。
+/// 单调时钟监视器 CEGAR 叶赋值枚举上限，防止病态 `2^q` 组合爆炸；超限时安全回退 Tier-3 有界展开。
+const CLOCK_MONITOR_CEGAR_MAX_ITERS: usize = 256;
+
+/// 平台契约公理中自动识别的请求键日志字段路径候选。
+const CANDIDATE_REQ_KEY_PATHS: &[&[&str]] = &[
+    &["requestId"],
+    &["request_id"],
+    &["callId"],
+    &["call_id"],
+    &["correlationId"],
+    &["correlation_id"],
+    &["id"],
+    &["input", "requestId"],
+    &["input", "request_id"],
+    &["input", "callId"],
+    &["input", "call_id"],
+];
+
+/// 判定单个环境是否涉及 Provider 提升槽及静态纯 Rhai 编译层级（决定 `ProviderModelTier`）。
 pub(crate) fn env_provider_tier(
     bundle: &CompiledDogwoodBundle,
     env_bundle: &CompiledEnvBundle,
+    config: &AnalysisConfig,
 ) -> ProviderModelTier {
-    if bundle.lowered().provider_fields().next().is_none() {
-        return ProviderModelTier::None;
+    bundle_env_provider_tier(bundle, env_bundle, config)
+}
+
+fn combine_provider_tiers(a: ProviderModelTier, b: ProviderModelTier) -> ProviderModelTier {
+    match (a, b) {
+        (ProviderModelTier::UninterpretedCongruence, _)
+        | (_, ProviderModelTier::UninterpretedCongruence) => {
+            ProviderModelTier::UninterpretedCongruence
+        }
+        (ProviderModelTier::ContractOverApprox, _) | (_, ProviderModelTier::ContractOverApprox) => {
+            ProviderModelTier::ContractOverApprox
+        }
+        (ProviderModelTier::PointRefined, _) | (_, ProviderModelTier::PointRefined) => {
+            ProviderModelTier::PointRefined
+        }
+        (ProviderModelTier::ExactKnown, _) | (_, ProviderModelTier::ExactKnown) => {
+            ProviderModelTier::ExactKnown
+        }
+        (ProviderModelTier::None, ProviderModelTier::None) => ProviderModelTier::None,
     }
-    if let TermType::Record { rty } = env_bundle.symenv().request.context.type_of()
-        && rty.contains_key("providers")
+}
+
+fn make_scope(
+    config: &AnalysisConfig,
+    provider_tier: ProviderModelTier,
+    tier_used: TierLevel,
+    schedule: DeploymentSchedule,
+    bound_cert: Option<BoundCertificate>,
+) -> ProofScope {
+    ProofScope::from_config(config, provider_tier, tier_used)
+        .with_schedule(schedule)
+        .with_bound_certificate(bound_cert)
+}
+
+fn stamp_outcome_schedule(outcome: CheckOutcome, schedule: DeploymentSchedule) -> CheckOutcome {
+    match outcome {
+        CheckOutcome::Proved { scope } => CheckOutcome::Proved {
+            scope: scope.with_schedule(schedule),
+        },
+        CheckOutcome::SymbolicSat {
+            scope,
+            required_len,
+            reason,
+            witness,
+        } => CheckOutcome::SymbolicSat {
+            scope: scope.with_schedule(schedule),
+            required_len,
+            reason,
+            witness,
+        },
+        other => other,
+    }
+}
+
+fn unavailable_core(reason: impl Into<String>) -> UnsatCoreStatus {
+    UnsatCoreStatus::Unavailable {
+        reason: reason.into(),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct IndexedAssumption {
+    caller_name: String,
+    term_smt: String,
+}
+
+fn emit_assumption_activations(
+    assumptions: &[IndexedAssumption],
+    em: &mut SmtEmitter,
+) -> (Vec<String>, BTreeMap<String, String>) {
+    let mut act_lits = Vec::with_capacity(assumptions.len());
+    let mut act_to_caller = BTreeMap::new();
+    for (idx, a) in assumptions.iter().enumerate() {
+        let act = em.declare_const(&format!("assump_act_{idx}"), "Bool");
+        if a.term_smt != "true" {
+            em.assert(format!("(=> {act} {})", a.term_smt));
+        }
+        act_to_caller.insert(act.clone(), a.caller_name.clone());
+        act_lits.push(act);
+    }
+    (act_lits, act_to_caller)
+}
+
+fn map_core_status(
+    raw: UnsatCoreStatus,
+    act_to_caller: &BTreeMap<String, String>,
+) -> UnsatCoreStatus {
+    match raw {
+        UnsatCoreStatus::ConfirmedEmpty => UnsatCoreStatus::ConfirmedEmpty,
+        UnsatCoreStatus::Unavailable { reason } => UnsatCoreStatus::Unavailable { reason },
+        UnsatCoreStatus::Assumptions(lits) => {
+            let mut seen = BTreeSet::new();
+            let mut mapped = Vec::with_capacity(lits.len());
+            for lit in lits {
+                let Some(name) = act_to_caller.get(&lit) else {
+                    return unavailable_core(format!(
+                        "unmapped unsat-core activation literal `{lit}`"
+                    ));
+                };
+                if seen.insert(name.clone()) {
+                    mapped.push(name.clone());
+                }
+            }
+            UnsatCoreStatus::Assumptions(mapped)
+        }
+    }
+}
+
+fn provider_tier_is_exact(tier: ProviderModelTier) -> bool {
+    matches!(
+        tier,
+        ProviderModelTier::None | ProviderModelTier::ExactKnown
+    )
+}
+
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    *hash ^= 0xff;
+    *hash = hash.wrapping_mul(FNV_PRIME);
+}
+
+fn pointwise_cache_digest(
+    cache: Option<&PointwiseProviderCache>,
+    error_blocks: &[ProviderErrorBlock],
+) -> u64 {
+    let obs = cache
+        .map(PointwiseProviderCache::observations)
+        .unwrap_or(&[]);
+    if obs.is_empty() && error_blocks.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for o in obs {
+        fnv1a_update(&mut h, b"obs");
+        fnv1a_update(&mut h, o.impl_identity.as_bytes());
+        fnv1a_update(&mut h, &(o.arg_smts.len() as u64).to_le_bytes());
+        for arg in &o.arg_smts {
+            fnv1a_update(&mut h, arg.as_bytes());
+        }
+        match &o.result {
+            PointwiseResult::Value(v) => {
+                fnv1a_update(&mut h, b"val");
+                fnv1a_update(&mut h, v.as_bytes());
+            }
+            PointwiseResult::Error => {
+                fnv1a_update(&mut h, b"err");
+            }
+        }
+    }
+    for block in error_blocks {
+        fnv1a_update(&mut h, b"eblk");
+        fnv1a_update(&mut h, &(block.len() as u64).to_le_bytes());
+        for (pid, args) in block {
+            fnv1a_update(&mut h, pid.as_bytes());
+            fnv1a_update(&mut h, &(args.len() as u64).to_le_bytes());
+            for a in args {
+                fnv1a_update(&mut h, a.as_bytes());
+            }
+        }
+    }
+    h
+}
+
+fn should_guard_single_side_provider_errors(
+    query: &CustomEnvQuery,
+    allow_pre_cedar_fail_closed: bool,
+) -> bool {
+    !query.expect_error
+        && (!allow_pre_cedar_fail_closed
+            || query.expected_decision == Some(DecisionKind::Allow)
+            || !query.expected_leaves.is_empty())
+}
+
+fn apply_single_side_provider_err_guards(
+    bindings: &[ProviderCallBinding],
+    query: &CustomEnvQuery,
+    allow_pre_cedar_fail_closed: bool,
+    em: &mut SmtEmitter,
+) {
+    // 非可选 Provider 在运行时出错时外层在进入时序叶与 Cedar 前 fail-closed 返回 Deny，
+    // 不可能产出 Allow、观测到任何 `expected_leaves` 真值，或在 `!allow_pre_cedar_fail_closed`
+    // 时进入 Cedar 具体复核 `target_terms`；
+    // 绝不在 `expect_error == true` 或允许 pre-Cedar fail-closed 的 Deny 探针中屏蔽 Provider 报错。
+    if should_guard_single_side_provider_errors(query, allow_pre_cedar_fail_closed) {
+        assert_provider_bindings_no_error(bindings, em);
+    }
+}
+
+fn provider_fields_same_eval(a: &ProviderField, b: &ProviderField) -> bool {
+    a.invocation.function == b.invocation.function
+        && a.invocation.args == b.invocation.args
+        && a.methods.len() == b.methods.len()
+        && a.methods
+            .iter()
+            .zip(b.methods.iter())
+            .all(|(ma, mb)| ma.name == mb.name && ma.args == mb.args)
+        && a.declaration == b.declaration
+        && a.entity_types == b.entity_types
+        && a.entity_type_names == b.entity_type_names
+}
+
+fn side_has_uncovered_uncompiled_provider(
+    side: &CompiledDogwoodBundle,
+    side_env: &CompiledEnvBundle,
+    other: &CompiledDogwoodBundle,
+    config: &AnalysisConfig,
+) -> bool {
+    let has_extra = side.lowered().provider_fields().any(|pf| {
+        !other
+            .lowered()
+            .provider_fields()
+            .any(|op| provider_fields_same_eval(op, pf))
+    });
+    if !has_extra {
+        return false;
+    }
+    if !bundle_env_has_fallible_non_opt_provider(side, side_env, config) {
+        return false;
+    }
+    env_provider_tier(side, side_env, config) != ProviderModelTier::ExactKnown
+}
+
+fn guard_dual_proved_provider_outcome(
+    outcome: CheckOutcome,
+    lhs: &CompiledDogwoodBundle,
+    lhs_env: &CompiledEnvBundle,
+    rhs: &CompiledDogwoodBundle,
+    rhs_env: &CompiledEnvBundle,
+    kind: ComparisonKind,
+    config: &AnalysisConfig,
+) -> CheckOutcome {
+    if !matches!(outcome, CheckOutcome::Proved { .. }) {
+        return outcome;
+    }
+    let lhs_can_allow = *lhs_env.decision_term(config.decision_mode) != Term::from(false);
+    let rhs_can_allow = *rhs_env.decision_term(config.decision_mode) != Term::from(false);
+    match kind {
+        ComparisonKind::Disjoint => outcome,
+        ComparisonKind::Implies => {
+            if lhs_can_allow && side_has_uncovered_uncompiled_provider(rhs, rhs_env, lhs, config) {
+                CheckOutcome::Unknown {
+                    reason: "ProviderModelTier::UninterpretedCongruence 保守回退：右侧存在未在左侧同步求值且未静态编译的可失败非可选 Provider，无法排除仅右侧 fail-closed 的差异".into(),
+                }
+            } else {
+                outcome
+            }
+        }
+        ComparisonKind::Equivalent => {
+            if (lhs_can_allow && side_has_uncovered_uncompiled_provider(rhs, rhs_env, lhs, config))
+                || (rhs_can_allow
+                    && side_has_uncovered_uncompiled_provider(lhs, lhs_env, rhs, config))
+            {
+                CheckOutcome::Unknown {
+                    reason: "ProviderModelTier::UninterpretedCongruence 保守回退：单侧存在未在另一侧同步求值且未静态编译的可失败非可选 Provider，无法排除单侧 fail-closed 的差异".into(),
+                }
+            } else {
+                outcome
+            }
+        }
+    }
+}
+
+fn dual_effective_relation_assert(
+    kind: ComparisonKind,
+    lhs_dec_smt: &str,
+    rhs_dec_smt: &str,
+    bindings: &[ProviderCallBinding],
+) -> String {
+    let side_err = |side: usize| -> String {
+        let errs: Vec<&str> = bindings
+            .iter()
+            .filter(|b| b.side_idx == side && !b.out_is_optional)
+            .filter_map(|b| b.out_err_smt.as_deref())
+            .filter(|&e| e != "false")
+            .collect();
+        smt_or_many(&errs)
+    };
+    let lhs_err = side_err(0);
+    let rhs_err = side_err(1);
+    let eff_lhs = if lhs_err == "false" {
+        lhs_dec_smt.to_string()
+    } else {
+        smt_and_many(&[lhs_dec_smt, &format!("(not {lhs_err})")])
+    };
+    let eff_rhs = if rhs_err == "false" {
+        rhs_dec_smt.to_string()
+    } else {
+        smt_and_many(&[rhs_dec_smt, &format!("(not {rhs_err})")])
+    };
+    match kind {
+        ComparisonKind::Implies => format!("(and {eff_lhs} (not {eff_rhs}))"),
+        ComparisonKind::Equivalent => format!("(not (= {eff_lhs} {eff_rhs}))"),
+        ComparisonKind::Disjoint => format!("(and {eff_lhs} {eff_rhs})"),
+    }
+}
+
+fn is_response_sig(sig: &EventSigInfo) -> bool {
+    matches!(
+        sig.kind.to_ascii_lowercase().as_str(),
+        "response" | "result" | "return"
+    )
+}
+
+fn is_error_sig(sig: &EventSigInfo) -> bool {
+    matches!(
+        sig.kind.to_ascii_lowercase().as_str(),
+        "error" | "failure" | "err"
+    )
+}
+
+fn is_request_sig(sig: &EventSigInfo) -> bool {
+    matches!(sig.kind.to_ascii_lowercase().as_str(), "request" | "call")
+        || (sig.is_decision && !is_response_sig(sig) && !is_error_sig(sig))
+}
+
+fn sig_matches_env_action(sig: &EventSigInfo, env_bundle: &CompiledEnvBundle) -> bool {
+    let act = env_bundle.env().action();
+    let ns_str = act.type_name().to_string();
+    let mut parts = ns_str.split("::");
+    let ns_match = sig
+        .namespace
+        .iter()
+        .all(|s| parts.next() == Some(s.as_str()))
+        && parts.next().is_none();
+    ns_match && sig.action == AsRef::<str>::as_ref(act.id())
+}
+
+fn collect_contract_relevant_sigs(
+    universe: &EventUniverse,
+    contract: &crate::session::PlatformContractConfig,
+) -> (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>) {
+    let req_sigs: Vec<usize> = universe
+        .signatures
+        .iter()
+        .filter(|s| is_request_sig(s))
+        .map(|s| s.id)
+        .collect();
+    let resp_sigs: Vec<usize> = universe
+        .signatures
+        .iter()
+        .filter(|s| is_response_sig(s))
+        .map(|s| s.id)
+        .collect();
+    let err_sigs: Vec<usize> = universe
+        .signatures
+        .iter()
+        .filter(|s| is_error_sig(s))
+        .map(|s| s.id)
+        .collect();
+
+    let mut relevant = BTreeSet::new();
+    if contract.require_unique_request_key || contract.require_response_after_allowed_request {
+        relevant.extend(req_sigs.iter().copied());
+    }
+    if contract.require_response_after_allowed_request
+        || contract.require_at_most_one_outcome_per_request
     {
-        return ProviderModelTier::UninterpretedCongruence;
+        relevant.extend(resp_sigs.iter().copied());
+        relevant.extend(err_sigs.iter().copied());
     }
-    ProviderModelTier::None
+    (
+        req_sigs,
+        resp_sigs,
+        err_sigs,
+        relevant.into_iter().collect(),
+    )
+}
+
+fn path_has_consistent_scalar_sort(universe: &EventUniverse, path: &[String]) -> bool {
+    let mut disc: Option<std::mem::Discriminant<TemporalSort>> = None;
+    let mut found = false;
+    for sig in &universe.signatures {
+        if sig.dynamic_any_fields.contains(path) {
+            return false;
+        }
+        if let Some((sort, _)) = sig.fields.get(path) {
+            found = true;
+            let d = std::mem::discriminant(sort);
+            if let Some(prev) = disc
+                && prev != d
+            {
+                return false;
+            }
+            disc = Some(d);
+        }
+        for side_map in sig.side_field_sorts.values() {
+            if let Some(ss) = side_map.get(path) {
+                let d = std::mem::discriminant(ss);
+                if let Some(prev) = disc
+                    && prev != d
+                {
+                    return false;
+                }
+                disc = Some(d);
+            }
+        }
+    }
+    found
+}
+
+fn build_universe_for_config(
+    bundles: &[&CompiledDogwoodBundle],
+    req_env: &RequestEnv,
+    config: &AnalysisConfig,
+) -> EventUniverse {
+    let base = EventUniverse::build(bundles, req_env);
+    let contract = &config.tier2.platform_contract;
+    if !contract.is_any_enabled() {
+        return base;
+    }
+
+    let (req_sigs, resp_sigs, _, relevant_sigs) = collect_contract_relevant_sigs(&base, contract);
+    let mut extra: BTreeSet<Vec<String>> = BTreeSet::new();
+
+    let pick_rk = |require_all: bool| -> Option<Vec<String>> {
+        CANDIDATE_REQ_KEY_PATHS.iter().find_map(|raw| {
+            let owned: Vec<String> = raw.iter().map(|s| (*s).to_string()).collect();
+            if !path_has_consistent_scalar_sort(&base, &owned) {
+                return None;
+            }
+            if require_all {
+                let all_have = relevant_sigs
+                    .iter()
+                    .all(|&sid| base.signatures[sid].fields.contains_key(&owned));
+                all_have.then_some(owned)
+            } else {
+                Some(owned)
+            }
+        })
+    };
+    if let Some(rk) = pick_rk(true).or_else(|| pick_rk(false)) {
+        extra.insert(rk);
+    }
+
+    if contract.require_response_after_allowed_request {
+        for &ra in &req_sigs {
+            let sa = &base.signatures[ra];
+            let has_resp = resp_sigs.iter().any(|&rb| {
+                let sb = &base.signatures[rb];
+                sa.namespace == sb.namespace && sa.action == sb.action
+            });
+            if !has_resp {
+                continue;
+            }
+            for path in sa.fields.keys() {
+                if path.first().map(String::as_str) == Some("input")
+                    && path_has_consistent_scalar_sort(&base, path)
+                {
+                    extra.insert(path.clone());
+                }
+            }
+        }
+    }
+
+    if extra.is_empty() || extra.iter().all(|p| base.tracked_fields.contains_key(p)) {
+        return base;
+    }
+    let extra_vec: Vec<Vec<String>> = extra.into_iter().collect();
+    EventUniverse::build_with_extra_fields(bundles, req_env, &extra_vec)
+}
+
+fn find_tracked_req_key_field<'a>(
+    universe: &'a EventUniverse,
+    relevant_sigs: &[usize],
+) -> Option<(Vec<String>, &'a TemporalSort)> {
+    let all_relevant_declare = |path: &[String]| -> bool {
+        relevant_sigs
+            .iter()
+            .all(|&sid| universe.signatures[sid].fields.contains_key(path))
+    };
+    if let Some(found) = CANDIDATE_REQ_KEY_PATHS.iter().find_map(|raw_path| {
+        let owned: Vec<String> = raw_path.iter().map(|s| (*s).to_string()).collect();
+        let sort = universe.tracked_fields.get(&owned)?;
+        all_relevant_declare(&owned).then_some((owned, sort))
+    }) {
+        return Some(found);
+    }
+    CANDIDATE_REQ_KEY_PATHS.iter().find_map(|raw_path| {
+        let owned: Vec<String> = raw_path.iter().map(|s| (*s).to_string()).collect();
+        let sort = universe.tracked_fields.get(&owned)?;
+        Some((owned, sort))
+    })
+}
+
+fn emit_guarded_assert(em: &mut SmtEmitter, antecedent: &str, consequent: &str) {
+    if antecedent == "false" || consequent == "true" {
+        return;
+    }
+    if antecedent == "true" {
+        em.assert(consequent);
+    } else if consequent == "false" {
+        em.assert(format!("(not {antecedent})"));
+    } else {
+        em.assert(format!("(=> {antecedent} {consequent})"));
+    }
+}
+
+/// Emits Tier-3 platform event contract axioms into `em`, requiring policy-evaluated
+/// `slot_allowed_smt` terms when `require_response_after_allowed_request` is active,
+/// enforcing `same_action` on both `response` and `error` slots, and marking unsupported
+/// whenever a required request-key field is missing or can be absent.
+pub(crate) fn emit_tier3_platform_contract_axioms(
+    meta: &Tier3EncodedMeta,
+    universe: &EventUniverse,
+    slot_allowed_smt: Option<&[String]>,
+    config: &AnalysisConfig,
+    em: &mut SmtEmitter,
+) {
+    let contract = &config.tier2.platform_contract;
+    if !contract.is_any_enabled() || meta.slots.is_empty() {
+        return;
+    }
+
+    let allowed_terms: Option<&[String]> = if contract.require_response_after_allowed_request {
+        match slot_allowed_smt {
+            Some(terms) if terms.len() == meta.slots.len() => Some(terms),
+            _ => {
+                em.note_unsupported(
+                    "platform_contract: prior request policy decisions not encoded",
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let (req_sigs, resp_sigs, err_sigs, relevant_sigs) =
+        collect_contract_relevant_sigs(universe, contract);
+
+    let Some((rk_path, rk_sort)) = find_tracked_req_key_field(universe, &relevant_sigs) else {
+        em.note_unsupported("platform_contract: no tracked request-key field in event universe");
+        return;
+    };
+    if let TemporalSort::Entity { allowed_types } = rk_sort
+        && allowed_types.len() != 1
+    {
+        em.note_unsupported(format!(
+            "platform_contract: request-key field `{}` has ambiguous multi-type entity sort",
+            rk_path.join(".")
+        ));
+        return;
+    }
+    let req_key_sort = match rk_sort {
+        TemporalSort::Int | TemporalSort::Decimal => "Int",
+        TemporalSort::Bool => "Bool",
+        TemporalSort::String | TemporalSort::Entity { .. } => "String",
+    };
+
+    let rk_is_spliced_io = matches!(
+        rk_path.first().map(String::as_str),
+        Some("input" | "output")
+    );
+    for &sid in &relevant_sigs {
+        let sig_reachable = meta
+            .slots
+            .iter()
+            .any(|sv| sv.active_var != "false" && sv.event_slot.matches_sig(sid) != "false");
+        if !sig_reachable {
+            continue;
+        }
+        let sig = &universe.signatures[sid];
+        match sig.fields.get(&rk_path) {
+            None => {
+                em.note_unsupported(format!(
+                    "platform_contract: signature {}::{}::{} lacks request-key field `{}`",
+                    sig.namespace.join("::"),
+                    sig.action,
+                    sig.kind,
+                    rk_path.join(".")
+                ));
+                return;
+            }
+            Some((_, required)) if rk_is_spliced_io && !*required => {
+                em.note_unsupported(format!(
+                    "platform_contract: optional request-key field `{}` on {}::{}::{} can be absent",
+                    rk_path.join("."),
+                    sig.namespace.join("::"),
+                    sig.action,
+                    sig.kind
+                ));
+                return;
+            }
+            Some(_) => {}
+        }
+    }
+
+    let input_paths: Vec<Vec<String>> = universe
+        .tracked_fields
+        .keys()
+        .filter(|p| p.first().map(String::as_str) == Some("input"))
+        .cloned()
+        .collect();
+
+    let mut step_vars = Vec::with_capacity(meta.slots.len());
+    let mut err_same_action_by_slot: Vec<Vec<(usize, String)>> =
+        Vec::with_capacity(meta.slots.len());
+
+    for (j, sv) in meta.slots.iter().enumerate() {
+        let disj_sigs = |ids: &[usize]| -> String {
+            let parts: Vec<String> = ids
+                .iter()
+                .map(|&id| sv.event_slot.matches_sig(id))
+                .collect();
+            let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+            smt_or_many(&refs)
+        };
+        let is_request = disj_sigs(&req_sigs);
+        let is_response = disj_sigs(&resp_sigs);
+        let is_error = disj_sigs(&err_sigs);
+
+        let mut role_parts: Vec<&str> = Vec::new();
+        if contract.require_unique_request_key || contract.require_response_after_allowed_request {
+            role_parts.push(&is_request);
+        }
+        if contract.require_response_after_allowed_request
+            || contract.require_at_most_one_outcome_per_request
+        {
+            role_parts.push(&is_response);
+            role_parts.push(&is_error);
+        }
+        let role_needs_key = smt_or_many(&role_parts);
+        let active_role = smt_and_many(&[&sv.active_var, &role_needs_key]);
+
+        let req_key = em.declare_const(&format!("plat_rk_{j}"), req_key_sort);
+        if active_role != "false" {
+            let Some(fv) = sv.event_slot.fields.get(&rk_path) else {
+                em.note_unsupported(format!(
+                    "platform_contract: slot {j} missing tracked request-key field `{}`",
+                    rk_path.join(".")
+                ));
+                return;
+            };
+            if fv.pres_var == "false" {
+                em.note_unsupported(format!(
+                    "platform_contract: slot {j} request-key field `{}` is absent",
+                    rk_path.join(".")
+                ));
+                return;
+            }
+            emit_guarded_assert(em, &active_role, &fv.pres_var);
+            emit_guarded_assert(em, &fv.pres_var, &format!("(= {req_key} {})", fv.val_var));
+        }
+
+        let allowed = allowed_terms
+            .map(|terms| terms[j].clone())
+            .unwrap_or_else(|| "false".to_string());
+
+        let is_outcome = smt_or_many(&[&is_response, &is_error]);
+        let mut input_eq = Vec::new();
+        let mut err_sa_pairs = Vec::new();
+        if is_outcome != "false" {
+            for (i, prev) in meta.slots.iter().enumerate().take(j) {
+                let mut same_action_terms = Vec::new();
+                let mut err_sa_terms = Vec::new();
+                for &ra in &req_sigs {
+                    let sa = &universe.signatures[ra];
+                    for &rb in &resp_sigs {
+                        let sb = &universe.signatures[rb];
+                        if sa.namespace == sb.namespace && sa.action == sb.action {
+                            let mi = prev.event_slot.matches_sig(ra);
+                            let mj = sv.event_slot.matches_sig(rb);
+                            let pair = smt_and_many(&[&mi, &mj]);
+                            if pair != "false" {
+                                same_action_terms.push(pair);
+                            }
+                        }
+                    }
+                    for &eb in &err_sigs {
+                        let sb = &universe.signatures[eb];
+                        if sa.namespace == sb.namespace && sa.action == sb.action {
+                            let mi = prev.event_slot.matches_sig(ra);
+                            let mj = sv.event_slot.matches_sig(eb);
+                            let pair = smt_and_many(&[&mi, &mj]);
+                            if pair != "false" {
+                                same_action_terms.push(pair.clone());
+                                err_sa_terms.push(pair);
+                            }
+                        }
+                    }
+                }
+                let sa_refs: Vec<&str> = same_action_terms.iter().map(String::as_str).collect();
+                let mut conjuncts = vec![smt_or_many(&sa_refs)];
+                if is_error != "false" {
+                    let esa_refs: Vec<&str> = err_sa_terms.iter().map(String::as_str).collect();
+                    err_sa_pairs.push((i, smt_or_many(&esa_refs)));
+                }
+
+                for ip in &input_paths {
+                    let (Some(fvi), Some(fvj)) =
+                        (prev.event_slot.fields.get(ip), sv.event_slot.fields.get(ip))
+                    else {
+                        continue;
+                    };
+                    let decl_i_parts: Vec<String> = req_sigs
+                        .iter()
+                        .filter(|&&id| universe.signatures[id].fields.contains_key(ip))
+                        .map(|&id| prev.event_slot.matches_sig(id))
+                        .collect();
+                    let decl_j_parts: Vec<String> = resp_sigs
+                        .iter()
+                        .filter(|&&id| universe.signatures[id].fields.contains_key(ip))
+                        .map(|&id| sv.event_slot.matches_sig(id))
+                        .collect();
+                    let di_refs: Vec<&str> = decl_i_parts.iter().map(String::as_str).collect();
+                    let dj_refs: Vec<&str> = decl_j_parts.iter().map(String::as_str).collect();
+                    let both_decl = smt_and_many(&[&smt_or_many(&di_refs), &smt_or_many(&dj_refs)]);
+                    if both_decl == "false" {
+                        continue;
+                    }
+                    let eq = sym_opt_dom_eq(Some(&fvi.as_sym_val()), Some(&fvj.as_sym_val()));
+                    if both_decl == "true" {
+                        conjuncts.push(eq);
+                    } else if eq != "true" {
+                        conjuncts.push(format!("(=> {both_decl} {eq})"));
+                    }
+                }
+                let c_refs: Vec<&str> = conjuncts.iter().map(String::as_str).collect();
+                let combined = smt_and_many(&c_refs);
+                if combined != "true" {
+                    input_eq.push((i, combined));
+                }
+            }
+        }
+
+        err_same_action_by_slot.push(err_sa_pairs);
+        step_vars.push(StepPlatformVars {
+            active: sv.active_var.clone(),
+            is_request,
+            is_response,
+            is_error,
+            allowed,
+            req_key,
+            input_eq,
+        });
+    }
+
+    emit_platform_contract_axioms(contract, &step_vars, em);
+
+    // `session::emit_platform_contract_axioms` only joins `input_eq` on `is_response`;
+    // also enforce `same_action` directly on `is_error` so an error for action B cannot match
+    // a request for action A.
+    if contract.require_response_after_allowed_request {
+        for (j, sj) in step_vars.iter().enumerate() {
+            let err_lhs = smt_and_many(&[&sj.active, &sj.is_error]);
+            if err_lhs == "false" {
+                continue;
+            }
+            let mut err_matches = Vec::with_capacity(j);
+            for (i, si) in step_vars.iter().enumerate().take(j) {
+                let key_eq = format!("(= {} {})", si.req_key, sj.req_key);
+                let sa_expr = err_same_action_by_slot[j]
+                    .iter()
+                    .find(|(src, _)| *src == i)
+                    .map(|(_, expr)| expr.as_str())
+                    .unwrap_or("false");
+                err_matches.push(smt_and_many(&[
+                    si.active.as_str(),
+                    si.is_request.as_str(),
+                    key_eq.as_str(),
+                    sa_expr,
+                ]));
+            }
+            let refs: Vec<&str> = err_matches.iter().map(String::as_str).collect();
+            emit_guarded_assert(em, &err_lhs, &smt_or_many(&refs));
+        }
+    }
+}
+
+fn find_sig_permit_envs<'a>(
+    bundle: &'a CompiledDogwoodBundle,
+    sig: &EventSigInfo,
+    config: &AnalysisConfig,
+) -> Vec<&'a CompiledEnvBundle> {
+    if !sig.is_decision {
+        return Vec::new();
+    }
+    let mut matched = Vec::new();
+    for env_b in bundle.envs() {
+        if !sig_matches_env_action(sig, env_b) {
+            continue;
+        }
+        if *env_b.decision_term(config.decision_mode) == Term::from(false) {
+            continue;
+        }
+        let has_permit = bundle.lowered().as_cedar().policies().any(|p| {
+            p.effect() == Effect::Permit
+                && env_b.rule_match_term(p.id().as_ref()) != Some(Term::from(false))
+        });
+        if has_permit {
+            matched.push(env_b);
+        }
+    }
+    matched
+}
+
+fn term_references_temporal_leaf(term: &Term, ctx_term: &Term, leaf_ids: &BTreeSet<&str>) -> bool {
+    if term == ctx_term {
+        return !leaf_ids.is_empty();
+    }
+    match term {
+        Term::App {
+            op: Op::RecordGet(attr),
+            args,
+            ..
+        } if args.len() == 1 && &args[0] == ctx_term => {
+            attr.starts_with("__temporal_") || leaf_ids.contains(attr.as_str())
+        }
+        Term::App { args, .. } => args
+            .iter()
+            .any(|a| term_references_temporal_leaf(a, ctx_term, leaf_ids)),
+        Term::Some(inner) => term_references_temporal_leaf(inner, ctx_term, leaf_ids),
+        Term::Set { elts, .. } => elts
+            .iter()
+            .any(|e| term_references_temporal_leaf(e, ctx_term, leaf_ids)),
+        Term::Record(rec) => rec
+            .values()
+            .any(|v| term_references_temporal_leaf(v, ctx_term, leaf_ids)),
+        Term::Prim(_) | Term::Var(_) | Term::None(_) => false,
+    }
+}
+
+fn extract_context_attr_path(term: &Term, ctx_term: &Term) -> Option<Vec<String>> {
+    if term == ctx_term {
+        return Some(Vec::new());
+    }
+    match term {
+        Term::App {
+            op: Op::RecordGet(attr),
+            args,
+            ..
+        } if args.len() == 1 => {
+            let mut prefix = extract_context_attr_path(&args[0], ctx_term)?;
+            prefix.push(attr.to_string());
+            Some(prefix)
+        }
+        Term::App {
+            op: Op::OptionGet,
+            args,
+            ..
+        } if args.len() == 1 => extract_context_attr_path(&args[0], ctx_term),
+        _ => None,
+    }
+}
+
+fn term_references_untracked_context_path(
+    term: &Term,
+    ctx_term: &Term,
+    sig: &EventSigInfo,
+    universe: &EventUniverse,
+) -> bool {
+    if let Some(path) = extract_context_attr_path(term, ctx_term) {
+        let Some(head) = path.first().map(String::as_str) else {
+            return true;
+        };
+        if head == "providers" || head.starts_with("__temporal_") {
+            return false;
+        }
+        let is_record = match term.type_of() {
+            TermType::Record { .. } => true,
+            TermType::Option { ty } => matches!(ty.as_ref(), TermType::Record { .. }),
+            _ => false,
+        };
+        if is_record {
+            return true;
+        }
+        return !(sig.fields.contains_key(&path) && universe.tracked_fields.contains_key(&path));
+    }
+    match term {
+        Term::App { args, .. } => args
+            .iter()
+            .any(|a| term_references_untracked_context_path(a, ctx_term, sig, universe)),
+        Term::Some(inner) => term_references_untracked_context_path(inner, ctx_term, sig, universe),
+        Term::Set { elts, .. } => elts
+            .iter()
+            .any(|e| term_references_untracked_context_path(e, ctx_term, sig, universe)),
+        Term::Record(rec) => rec
+            .values()
+            .any(|v| term_references_untracked_context_path(v, ctx_term, sig, universe)),
+        Term::Prim(_) | Term::Var(_) | Term::None(_) => false,
+    }
+}
+
+fn provider_args_reference_untracked_context(
+    bundle: &CompiledDogwoodBundle,
+    sig: &EventSigInfo,
+    universe: &EventUniverse,
+) -> bool {
+    for pf in bundle.lowered().provider_fields() {
+        for arg in pf
+            .invocation
+            .args
+            .iter()
+            .chain(pf.methods.iter().flat_map(|m| m.args.iter()))
+        {
+            if let ProviderArg::Field(raw) = arg
+                && let ProviderArgPath::Context {
+                    nested,
+                    fallback_top_key,
+                } = normalize_provider_arg_path(raw)
+            {
+                let nested_ok = sig.fields.contains_key(&nested)
+                    && universe.tracked_fields.contains_key(&nested);
+                let fallback_untracked = fallback_top_key.is_some_and(|k| {
+                    let top = vec![k];
+                    !(sig.fields.contains_key(&top) && universe.tracked_fields.contains_key(&top))
+                });
+                if !nested_ok || fallback_untracked {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+enum CapturedReqEnvDecision<'a> {
+    ShortCircuitedFalse,
+    Block {
+        env_bundle: &'a CompiledEnvBundle,
+        plan: Box<CedarAnchorPlan>,
+        index: Box<CedarScriptIndex>,
+        dec_id: String,
+    },
+}
+
+struct PreparedSinglePlatformContract<'a> {
+    combined_prefix: String,
+    all_literals: BTreeSet<(String, String)>,
+    per_slot_blocks: Vec<BTreeMap<usize, Vec<CapturedReqEnvDecision<'a>>>>,
+    relaxed_req_sigs: BTreeSet<usize>,
+    /// `true` when every response signature's request action is relaxed, so passing `None`
+    /// triggers `note_unsupported` directly without unnecessary SMT encoding.
+    all_responses_relaxed: bool,
+}
+
+async fn prepare_single_platform_contract_blocks<'a>(
+    ctx: &SingleSideCtx<'a>,
+    history_k: usize,
+    config: &AnalysisConfig,
+) -> Result<Option<PreparedSinglePlatformContract<'a>>> {
+    if !config
+        .tier2
+        .platform_contract
+        .require_response_after_allowed_request
+    {
+        return Ok(None);
+    }
+
+    let (req_sigs, resp_sigs, _, _) =
+        collect_contract_relevant_sigs(ctx.universe, &config.tier2.platform_contract);
+    let leaf_ids: BTreeSet<&str> = ctx
+        .bundle
+        .executable_leaves()
+        .iter()
+        .map(|l| l.id.as_str())
+        .collect();
+    let cp_path = vec!["callerPrincipal".to_string()];
+    let cr_path = vec!["callerResource".to_string()];
+
+    let mut static_permit_envs: BTreeMap<usize, Vec<&'a CompiledEnvBundle>> = BTreeMap::new();
+    let mut relaxed_req_sigs: BTreeSet<usize> = BTreeSet::new();
+
+    for &sig_id in &req_sigs {
+        let sig = &ctx.universe.signatures[sig_id];
+        let has_matching_resp = resp_sigs.iter().any(|&rb| {
+            let sb = &ctx.universe.signatures[rb];
+            sig.namespace == sb.namespace && sig.action == sb.action
+        });
+        if !has_matching_resp {
+            continue;
+        }
+        let permit_envs = find_sig_permit_envs(ctx.bundle, sig, config);
+        if permit_envs.is_empty() {
+            continue;
+        }
+        let scope_logged = sig.fields.contains_key(&cp_path)
+            && ctx.universe.tracked_fields.contains_key(&cp_path)
+            && sig.fields.contains_key(&cr_path)
+            && ctx.universe.tracked_fields.contains_key(&cr_path);
+        let all_static_exact = scope_logged
+            && config.mirror == crate::config::MirrorMode::Strict
+            && permit_envs.iter().all(|env_b| {
+                let dec_term = env_b.decision_term(config.decision_mode);
+                let has_temp = term_references_temporal_leaf(
+                    dec_term,
+                    &env_b.symenv().request.context,
+                    &leaf_ids,
+                );
+                let tier = env_provider_tier(ctx.bundle, env_b, config);
+                !has_temp && provider_tier_is_exact(tier)
+            });
+        if !all_static_exact {
+            relaxed_req_sigs.insert(sig_id);
+            continue;
+        }
+        let has_untracked_ctx =
+            permit_envs.iter().any(|env_b| {
+                term_references_untracked_context_path(
+                    env_b.decision_term(config.decision_mode),
+                    &env_b.symenv().request.context,
+                    sig,
+                    ctx.universe,
+                )
+            }) || provider_args_reference_untracked_context(ctx.bundle, sig, ctx.universe);
+        if has_untracked_ctx {
+            relaxed_req_sigs.insert(sig_id);
+        }
+        static_permit_envs.insert(sig_id, permit_envs);
+    }
+
+    let all_responses_relaxed = !resp_sigs.is_empty()
+        && resp_sigs.iter().all(|&rb| {
+            let sb = &ctx.universe.signatures[rb];
+            let matching_reqs: Vec<usize> = req_sigs
+                .iter()
+                .copied()
+                .filter(|&ra| {
+                    let sa = &ctx.universe.signatures[ra];
+                    sa.namespace == sb.namespace && sa.action == sb.action
+                })
+                .collect();
+            !matching_reqs.is_empty()
+                && matching_reqs
+                    .iter()
+                    .all(|ra| relaxed_req_sigs.contains(ra) && !static_permit_envs.contains_key(ra))
+        });
+
+    let mut combined_prefix = ctx.cedar_prefix.to_string();
+    let mut all_literals = ctx.literal_entities.clone();
+    let mut per_slot_blocks: Vec<BTreeMap<usize, Vec<CapturedReqEnvDecision<'a>>>> =
+        (0..history_k).map(|_| BTreeMap::new()).collect();
+
+    if !all_responses_relaxed && !static_permit_envs.is_empty() {
+        let mut builtins = ctx.base_builtins.clone();
+        let extra_ctx = collect_pin_context_paths(ctx.universe);
+        let vs = ctx.bundle.augmented_schema().as_ref();
+        for (slot_idx, slot_map) in per_slot_blocks.iter_mut().enumerate() {
+            for (&sig_id, envs) in &static_permit_envs {
+                let mut entries = Vec::with_capacity(envs.len());
+                for (env_idx, &req_env) in envs.iter().enumerate() {
+                    let mut plan = build_cedar_anchor_plan(
+                        ctx.bundle,
+                        req_env,
+                        &extra_ctx,
+                        &BTreeSet::new(),
+                        true,
+                    );
+                    let dec_id =
+                        format!("{DOGWOOD_ANCHOR_PREFIX}platdec_{slot_idx}_{sig_id}_{env_idx}");
+                    plan.asserts.push(term_factory::eq(
+                        Term::Var(TermVar {
+                            id: SmolStr::new(&dec_id),
+                            ty: TermType::Bool,
+                        }),
+                        req_env.decision_term(config.decision_mode).clone(),
+                    ));
+                    let cap = capture_cedar_block(
+                        req_env.build_query_asserts(plan.asserts.clone()),
+                        req_env.symenv(),
+                    )
+                    .await?;
+                    if cap.short_circuited_unsat {
+                        entries.push(CapturedReqEnvDecision::ShortCircuitedFalse);
+                        continue;
+                    }
+                    let prefix = format!("plat{slot_idx}_{sig_id}_{env_idx}_");
+                    let items = rename_cedar_block(&cap.items, &prefix, &mut builtins);
+                    let idx = index_cedar_items_with_schema(&items, vs);
+                    all_literals.extend(collect_literal_entities_from_items(&items, &idx));
+                    combined_prefix.push_str(&render_items(&items));
+                    entries.push(CapturedReqEnvDecision::Block {
+                        env_bundle: req_env,
+                        plan: Box::new(plan),
+                        index: Box::new(idx),
+                        dec_id,
+                    });
+                }
+                slot_map.insert(sig_id, entries);
+            }
+        }
+    }
+
+    Ok(Some(PreparedSinglePlatformContract {
+        combined_prefix,
+        all_literals,
+        per_slot_blocks,
+        relaxed_req_sigs,
+        all_responses_relaxed,
+    }))
+}
+
+fn build_single_slot_allowed_terms(
+    ctx: &SingleSideCtx<'_>,
+    cur_bridge: &CedarBridge,
+    meta: &Tier3EncodedMeta,
+    prepared: &PreparedSinglePlatformContract<'_>,
+    config: &AnalysisConfig,
+    em: &mut SmtEmitter,
+) -> (Option<Vec<String>>, BTreeSet<usize>) {
+    if prepared.all_responses_relaxed {
+        return (None, prepared.relaxed_req_sigs.clone());
+    }
+    let cp_path = vec!["callerPrincipal".to_string()];
+    let cr_path = vec!["callerResource".to_string()];
+    let req_sigs: Vec<usize> = ctx
+        .universe
+        .signatures
+        .iter()
+        .filter(|s| is_request_sig(s))
+        .map(|s| s.id)
+        .collect();
+    let mut extra_relaxed = prepared.relaxed_req_sigs.clone();
+    let mut slot_terms = Vec::with_capacity(meta.slots.len());
+
+    for (j, sv) in meta.slots.iter().enumerate() {
+        let Some(slot_map) = prepared.per_slot_blocks.get(j) else {
+            // Terminal slot `k` has no subsequent step `j' > k`, so `allowed` is never queried.
+            slot_terms.push("false".to_string());
+            continue;
+        };
+        let slot = &sv.event_slot;
+        let cp_fv = slot.fields.get(&cp_path);
+        let cr_fv = slot.fields.get(&cr_path);
+        let mut sig_disj: Vec<String> = Vec::new();
+
+        for &sig_id in &req_sigs {
+            let match_sig = slot.matches_sig(sig_id);
+            if match_sig == "false" {
+                continue;
+            }
+            if let Some(entries) = slot_map.get(&sig_id) {
+                let sig = &ctx.universe.signatures[sig_id];
+                let mut branch_allows = Vec::new();
+                for entry in entries {
+                    let CapturedReqEnvDecision::Block {
+                        env_bundle: req_env,
+                        plan,
+                        index,
+                        dec_id,
+                    } = entry
+                    else {
+                        continue;
+                    };
+                    let Some((dec_smt, _)) = index.var_smt(dec_id) else {
+                        extra_relaxed.insert(sig_id);
+                        branch_allows.push("true".to_string());
+                        continue;
+                    };
+                    let req_bridge = CedarBridge::build(plan, index, em);
+                    emit_shared_entity_store_bridge(
+                        ctx.env_bundle,
+                        ctx.plan,
+                        ctx.index,
+                        cur_bridge,
+                        req_env,
+                        plan,
+                        index,
+                        &req_bridge,
+                        &prepared.all_literals,
+                        em,
+                    );
+                    let req_prov = emit_provider_constraints(
+                        &[(ctx.bundle, &req_bridge, index)],
+                        None,
+                        config,
+                        em,
+                    );
+                    if req_prov.iter().any(|b| !b.compiled && !b.out_is_optional) {
+                        extra_relaxed.insert(sig_id);
+                    }
+                    let cp_ty_match = match cp_fv
+                        .and_then(|fv| fv.ty_var.as_ref().map(|tv| (&fv.pres_var, tv)))
+                    {
+                        Some((pres, tv)) => {
+                            let eq = format!("(= {tv} {})", smt_str(&plan.principal_ty));
+                            if pres == "true" {
+                                eq
+                            } else if pres == "false" {
+                                "true".to_string()
+                            } else {
+                                format!("(or (not {pres}) {eq})")
+                            }
+                        }
+                        None => {
+                            extra_relaxed.insert(sig_id);
+                            "true".to_string()
+                        }
+                    };
+                    let cr_ty_match = match cr_fv
+                        .and_then(|fv| fv.ty_var.as_ref().map(|tv| (&fv.pres_var, tv)))
+                    {
+                        Some((pres, tv)) => {
+                            let eq = format!("(= {tv} {})", smt_str(&plan.resource_ty));
+                            if pres == "true" {
+                                eq
+                            } else if pres == "false" {
+                                "true".to_string()
+                            } else {
+                                format!("(or (not {pres}) {eq})")
+                            }
+                        }
+                        None => {
+                            extra_relaxed.insert(sig_id);
+                            "true".to_string()
+                        }
+                    };
+                    let branch_guard = smt_and_many(&[&match_sig, &cp_ty_match, &cr_ty_match]);
+                    if let Some(fv) = cp_fv {
+                        emit_guarded_assert(
+                            em,
+                            &smt_and_many(&[&branch_guard, &fv.pres_var]),
+                            &sym_dom_eq(&req_bridge.principal, &slot.field_val(&cp_path)),
+                        );
+                    }
+                    if let Some(fv) = cr_fv {
+                        emit_guarded_assert(
+                            em,
+                            &smt_and_many(&[&branch_guard, &fv.pres_var]),
+                            &sym_dom_eq(&req_bridge.resource, &slot.field_val(&cr_path)),
+                        );
+                    }
+                    let mut eqs = Vec::new();
+                    for path in plan.context_paths.keys() {
+                        if slot.fields.contains_key(path) && sig.fields.contains_key(path) {
+                            let req_val = req_bridge.resolve_context_path(path);
+                            if let crate::encoder::SymPayload::Int { smt, .. } = &req_val.payload {
+                                em.prefer_int2bv_bridge(smt);
+                            }
+                            eqs.push(sym_opt_dom_eq(Some(&req_val), Some(&slot.field_val(path))));
+                        }
+                    }
+                    let eq_refs: Vec<&str> = eqs.iter().map(String::as_str).collect();
+                    emit_guarded_assert(em, &branch_guard, &smt_and_many(&eq_refs));
+
+                    let errs: Vec<&str> = req_prov
+                        .iter()
+                        .filter(|b| !b.out_is_optional)
+                        .filter_map(|b| b.out_err_smt.as_deref())
+                        .filter(|&e| e != "false")
+                        .collect();
+                    let any_err = smt_or_many(&errs);
+                    let no_err = if any_err == "false" {
+                        "true".to_string()
+                    } else {
+                        format!("(not {any_err})")
+                    };
+                    branch_allows.push(smt_and_many(&[
+                        &cp_ty_match,
+                        &cr_ty_match,
+                        dec_smt,
+                        &no_err,
+                    ]));
+                }
+                let b_refs: Vec<&str> = branch_allows.iter().map(String::as_str).collect();
+                let sig_allow = smt_or_many(&b_refs);
+                if sig_allow != "false" {
+                    sig_disj.push(smt_and_many(&[&match_sig, &sig_allow]));
+                }
+            } else if extra_relaxed.contains(&sig_id) {
+                sig_disj.push(match_sig);
+            }
+        }
+        let s_refs: Vec<&str> = sig_disj.iter().map(String::as_str).collect();
+        slot_terms.push(smt_or_many(&s_refs));
+    }
+
+    (Some(slot_terms), extra_relaxed)
+}
+
+fn normalize_extracted_key(sort: &TemporalSort, raw: &str) -> String {
+    let trimmed = raw.trim();
+    match sort {
+        TemporalSort::Int | TemporalSort::Decimal => decode_smt_int(trimmed)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| trimmed.to_string()),
+        _ => trimmed.to_string(),
+    }
+}
+
+fn verify_concrete_platform_contract_responses(
+    meta: &Tier3EncodedMeta,
+    extracted: &BTreeMap<String, String>,
+    universe: &EventUniverse,
+    relaxed_req_sigs: &BTreeSet<usize>,
+    step_decisions: &[Option<DecisionKind>],
+    config: &AnalysisConfig,
+) -> bool {
+    let contract = &config.tier2.platform_contract;
+    if !contract.require_response_after_allowed_request {
+        return true;
+    }
+    let (_, _, _, relevant_sigs) = collect_contract_relevant_sigs(universe, contract);
+    let rk_info = find_tracked_req_key_field(universe, &relevant_sigs);
+    let last_idx = meta.slots.len().saturating_sub(1);
+    let mut active_slots: Vec<(&EventSigInfo, Option<String>, Option<DecisionKind>)> = Vec::new();
+    let mut ev_idx = 0usize;
+
+    for (idx, sv) in meta.slots.iter().enumerate() {
+        let is_cur = idx == last_idx;
+        if !is_cur {
+            let active = extracted
+                .get(&sv.active_var)
+                .is_some_and(|s| s.trim() == "true");
+            if !active {
+                continue;
+            }
+        }
+        let sig_id = match sv.event_slot.fixed_sig {
+            Some(id) => id,
+            None => extracted
+                .get(&sv.event_slot.sig_var)
+                .and_then(|s| decode_smt_int(s))
+                .map(|v| v.max(0) as usize)
+                .unwrap_or(0),
+        };
+        let Some(sig) = universe.signatures.get(sig_id) else {
+            return false;
+        };
+        let rk_val = rk_info.as_ref().and_then(|(path, _)| {
+            let fv = sv.event_slot.fields.get(path)?;
+            let pres = extracted
+                .get(&fv.pres_var)
+                .is_some_and(|s| s.trim() == "true");
+            if !pres {
+                return None;
+            }
+            extracted
+                .get(&fv.val_var)
+                .map(|raw| normalize_extracted_key(&fv.sort, raw))
+        });
+        let dec = step_decisions.get(ev_idx).copied().flatten();
+        ev_idx += 1;
+
+        if is_response_sig(sig) {
+            let any_relaxed = universe.signatures.iter().any(|rs| {
+                is_request_sig(rs)
+                    && rs.namespace == sig.namespace
+                    && rs.action == sig.action
+                    && relaxed_req_sigs.contains(&rs.id)
+            });
+            if any_relaxed {
+                return false;
+            }
+            let Some(ref cur_rk) = rk_val else {
+                return false;
+            };
+            let matched = active_slots.iter().any(|(prev_sig, prev_rk, prev_dec)| {
+                is_request_sig(prev_sig)
+                    && prev_sig.namespace == sig.namespace
+                    && prev_sig.action == sig.action
+                    && prev_rk.as_deref() == Some(cur_rk.as_str())
+                    && *prev_dec == Some(DecisionKind::Allow)
+            });
+            if !matched {
+                return false;
+            }
+        }
+        active_slots.push((sig, rk_val, dec));
+    }
+    true
+}
+
+fn dual_platform_contract_slot_allowed(
+    lhs: &CompiledDogwoodBundle,
+    rhs: &CompiledDogwoodBundle,
+    universe: &EventUniverse,
+    num_slots: usize,
+    config: &AnalysisConfig,
+) -> Option<Vec<String>> {
+    let contract = &config.tier2.platform_contract;
+    if !contract.require_response_after_allowed_request {
+        return None;
+    }
+    let (req_sigs, resp_sigs, _, _) = collect_contract_relevant_sigs(universe, contract);
+    for &ra in &req_sigs {
+        let sa = &universe.signatures[ra];
+        let has_resp = resp_sigs.iter().any(|&rb| {
+            let sb = &universe.signatures[rb];
+            sa.namespace == sb.namespace && sa.action == sb.action
+        });
+        if !has_resp {
+            continue;
+        }
+        if !find_sig_permit_envs(lhs, sa, config).is_empty()
+            || !find_sig_permit_envs(rhs, sa, config).is_empty()
+        {
+            return None;
+        }
+    }
+    Some(vec!["false".to_string(); num_slots])
+}
+
+fn eval_provider_arg_concrete_smt(arg: &ProviderArg, cedar: &DecodedCedarState) -> Option<String> {
+    match arg {
+        ProviderArg::Bool(b) => Some(b.to_string()),
+        ProviderArg::Integer(n) => Some(format!("(_ bv{} 64)", *n as u64)),
+        ProviderArg::String(s) => Some(smt_str(s)),
+        ProviderArg::Field(raw) => {
+            let val = match normalize_provider_arg_path(raw) {
+                ProviderArgPath::Principal(tail) => {
+                    if tail.is_empty() {
+                        return None;
+                    }
+                    lookup_entity_attr_path(cedar, &cedar.principal, &tail)?
+                }
+                ProviderArgPath::Resource(tail) => {
+                    if tail.is_empty() {
+                        return None;
+                    }
+                    lookup_entity_attr_path(cedar, &cedar.resource, &tail)?
+                }
+                ProviderArgPath::Context {
+                    nested,
+                    fallback_top_key,
+                } => {
+                    if let Some(v) = lookup_nested_path(&cedar.request_context, &nested) {
+                        v.clone()
+                    } else {
+                        let k = fallback_top_key?;
+                        lookup_nested_path(&cedar.request_context, &[k])?.clone()
+                    }
+                }
+            };
+            match val {
+                Value::Bool(b) => Some(b.to_string()),
+                Value::Int(n) => Some(format!("(_ bv{} 64)", n as u64)),
+                Value::String(s) => Some(smt_str(&s)),
+                _ => None,
+            }
+        }
+        ProviderArg::Decimal(_) | ProviderArg::Set(_) => None,
+    }
+}
+
+fn json_provider_out_to_smt(val: &serde_json::Value, out_ty: &TermType) -> Option<String> {
+    match out_ty {
+        TermType::Bool => val.as_bool().map(|b| b.to_string()),
+        TermType::String => val.as_str().map(smt_str),
+        TermType::Bitvec { n } if n.get() == 64 => {
+            val.as_i64().map(|n| format!("(_ bv{} 64)", n as u64))
+        }
+        _ => None,
+    }
+}
+
+/// A concrete deterministic-provider input tuple `(provider_id, arg_smts)` observed to fail closed
+/// before entering Cedar during replay.
+type ProviderErrorBlock = Vec<(String, Vec<String>)>;
+
+fn format_provider_error_block_premise(
+    block: &[(String, Vec<String>)],
+    bindings: &[ProviderCallBinding],
+) -> Option<String> {
+    let mut eqs = Vec::new();
+    for (pid, arg_vals) in block {
+        let b = bindings
+            .iter()
+            .find(|cand| cand.provider_id == *pid && cand.pointwise_args_supported)?;
+        if b.pointwise_arg_smts.len() != arg_vals.len() {
+            return None;
+        }
+        for (call_a, lit_a) in b.pointwise_arg_smts.iter().zip(arg_vals.iter()) {
+            eqs.push(format!("(= {call_a} {lit_a})"));
+        }
+    }
+    let refs: Vec<&str> = eqs.iter().map(String::as_str).collect();
+    Some(smt_and_many(&refs))
+}
+
+fn emit_provider_error_blocks(
+    bindings: &[ProviderCallBinding],
+    error_blocks: &[ProviderErrorBlock],
+    em: &mut SmtEmitter,
+) {
+    for block in error_blocks {
+        let Some(prem) = format_provider_error_block_premise(block, bindings) else {
+            continue;
+        };
+        if prem == "true" {
+            em.assert("false");
+        } else {
+            em.assert(format!("(not {prem})"));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_pointwise_observations(
+    bundle: &CompiledDogwoodBundle,
+    bindings: &[ProviderCallBinding],
+    cedar: &DecodedCedarState,
+    prov_obs: &BTreeMap<String, serde_json::Value>,
+    entered_cedar: bool,
+    last_event_conformed: bool,
+    allow_error_blocking: bool,
+    cache: &mut PointwiseProviderCache,
+    error_blocks: &mut Vec<ProviderErrorBlock>,
+) -> bool {
+    let total_used = |c: &PointwiseProviderCache, eb: &[ProviderErrorBlock]| {
+        c.rounds_used().saturating_add(eb.len())
+    };
+    let max_rounds = cache.max_rounds();
+    let mut added = false;
+
+    for b in bindings {
+        if b.compiled || !b.pointwise_args_supported || b.pointwise_out_smt.is_none() {
+            continue;
+        }
+        if total_used(cache, error_blocks) >= max_rounds {
+            break;
+        }
+        let Some(pf) = bundle
+            .lowered()
+            .provider_fields()
+            .find(|p| p.id == b.provider_id)
+        else {
+            continue;
+        };
+        let is_det_rhai = pf
+            .declaration
+            .as_ref()
+            .and_then(|d| d.implementation.as_ref())
+            .is_some_and(|imp| matches!(imp, Implementation::Rhai { .. }));
+        if !is_det_rhai {
+            continue;
+        }
+        let arg_smts_opt: Option<Vec<String>> = pf
+            .invocation
+            .args
+            .iter()
+            .chain(pf.methods.iter().flat_map(|m| m.args.iter()))
+            .map(|a| eval_provider_arg_concrete_smt(a, cedar))
+            .collect();
+        let Some(arg_smts) = arg_smts_opt else {
+            continue;
+        };
+        if arg_smts.len() != b.pointwise_arg_smts.len() {
+            continue;
+        }
+        if let Some(json_val) = prov_obs.get(&pf.id)
+            && let Some(val_smt) = json_provider_out_to_smt(json_val, &b.out_ty)
+            && cache.record(PointwiseObservation {
+                impl_identity: b.identity.clone(),
+                arg_smts,
+                result: PointwiseResult::Value(val_smt),
+            })
+        {
+            added = true;
+        }
+    }
+
+    // When replay failed closed before entering Cedar on a conforming event (`last_cedar_envs[0] == None`),
+    // record the failing deterministic Rhai input tuple so CEGAR blocks it instead of terminating on round 0.
+    if !added
+        && !entered_cedar
+        && last_event_conformed
+        && allow_error_blocking
+        && total_used(cache, error_blocks) < max_rounds
+    {
+        let uncompiled_non_opt: Vec<&ProviderCallBinding> = bindings
+            .iter()
+            .filter(|b| !b.compiled && !b.out_is_optional)
+            .collect();
+        let all_accounted_for = bundle.lowered().provider_fields().all(|pf| {
+            bindings.iter().any(|b| {
+                b.provider_id == pf.id
+                    && (b.compiled
+                        || b.out_is_optional
+                        || uncompiled_non_opt.iter().any(|u| u.provider_id == pf.id))
+            })
+        });
+        if all_accounted_for && !uncompiled_non_opt.is_empty() {
+            let mut tuple: ProviderErrorBlock = Vec::with_capacity(uncompiled_non_opt.len());
+            let mut all_det_supported = true;
+            for b in &uncompiled_non_opt {
+                if !b.pointwise_args_supported {
+                    all_det_supported = false;
+                    break;
+                }
+                let Some(pf) = bundle
+                    .lowered()
+                    .provider_fields()
+                    .find(|p| p.id == b.provider_id)
+                else {
+                    all_det_supported = false;
+                    break;
+                };
+                let is_det_rhai = pf
+                    .declaration
+                    .as_ref()
+                    .and_then(|d| d.implementation.as_ref())
+                    .is_some_and(|imp| matches!(imp, Implementation::Rhai { .. }));
+                if !is_det_rhai {
+                    all_det_supported = false;
+                    break;
+                }
+                let arg_smts_opt: Option<Vec<String>> = pf
+                    .invocation
+                    .args
+                    .iter()
+                    .chain(pf.methods.iter().flat_map(|m| m.args.iter()))
+                    .map(|a| eval_provider_arg_concrete_smt(a, cedar))
+                    .collect();
+                let Some(arg_smts) = arg_smts_opt else {
+                    all_det_supported = false;
+                    break;
+                };
+                if arg_smts.len() != b.pointwise_arg_smts.len() {
+                    all_det_supported = false;
+                    break;
+                }
+                tuple.push((b.provider_id.clone(), arg_smts));
+            }
+            if all_det_supported {
+                if uncompiled_non_opt.len() == 1
+                    && uncompiled_non_opt[0].pointwise_out_smt.is_some()
+                {
+                    let b = uncompiled_non_opt[0];
+                    if let Some((_, arg_smts)) = tuple.into_iter().next()
+                        && cache.record(PointwiseObservation {
+                            impl_identity: b.identity.clone(),
+                            arg_smts,
+                            result: PointwiseResult::Error,
+                        })
+                    {
+                        added = true;
+                    }
+                } else if !error_blocks.contains(&tuple) {
+                    error_blocks.push(tuple);
+                    added = true;
+                }
+            }
+        }
+    }
+
+    added
 }
 
 pub(crate) fn render_items(items: &[TopLevelItem]) -> String {
@@ -122,149 +1803,2089 @@ pub async fn solve_env_custom_query(
     query: &CustomEnvQuery,
     config: &AnalysisConfig,
 ) -> Result<CheckOutcome> {
-    config.validate()?;
-    let provider_tier = env_provider_tier(bundle, env_bundle);
-    let universe = EventUniverse::build(&[bundle], env_bundle.env());
-    if !universe.has_decision_sig() {
-        return Ok(CheckOutcome::Proved {
-            scope: ProofScope::from_config(config, provider_tier, TierLevel::Tier0ZeroHistory),
+    let polarities = all_leaves_bipolar(bundle.executable_leaves());
+    let (outcome, _) =
+        solve_env_custom_query_internal(bundle, env_bundle, query, &[], &polarities, false, config)
+            .await?;
+    Ok(outcome)
+}
+
+/// 在单个 `RequestEnv` 上求解带布尔假设项 `assumption_terms` 的自定义断言，
+/// 返回 `(CheckOutcome, UnsatCoreStatus)`，供 SA 核制导 `Refine` 严格区分空核与解析失败。
+pub async fn solve_env_custom_query_with_core(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    base_query: &CustomEnvQuery,
+    assumption_terms: &[(String, Term)],
+    config: &AnalysisConfig,
+) -> Result<(CheckOutcome, crate::session::UnsatCoreStatus)> {
+    if assumption_terms.is_empty() {
+        let outcome = solve_env_custom_query(bundle, env_bundle, base_query, config).await?;
+        return Ok((outcome, unavailable_core("no assumptions supplied")));
+    }
+    let polarities = all_leaves_bipolar(bundle.executable_leaves());
+    solve_env_custom_query_internal(
+        bundle,
+        env_bundle,
+        base_query,
+        assumption_terms,
+        &polarities,
+        false,
+        config,
+    )
+    .await
+}
+
+/// Output returned by [`solve_env_custom_query_with_session`].
+#[derive(Debug, Clone)]
+pub struct CustomQuerySessionOutput {
+    pub outcome: CheckOutcome,
+    pub core_status: UnsatCoreStatus,
+    /// Model truth values for the session's pre-registered boolean `Term`s (aligned 1-to-1 with
+    /// `registered_bool_terms` passed to [`EnvCustomQuerySession::new`]) when
+    /// `probe_registered_bools` was `true` and the query returned `Counterexample`; empty
+    /// otherwise.
+    pub probed_bools: Vec<Option<bool>>,
+}
+
+#[derive(Debug, Clone)]
+enum RegisteredBoolLit {
+    Const(bool),
+    Smt(String),
+    Missing,
+}
+
+#[derive(Debug)]
+struct ReadySessionBase {
+    anchor_plan: CedarAnchorPlan,
+    cedar_index: CedarScriptIndex,
+    literal_entities: BTreeSet<(String, String)>,
+    base_builtins: BTreeSet<String>,
+    cedar_prefix: String,
+    root_value_queries: Vec<String>,
+    registered_value_queries: Vec<String>,
+    base_prov_bindings: Vec<ProviderCallBinding>,
+    prov_ok_lit: Option<String>,
+    base_unsupported: Option<String>,
+    inc_session: EnvIncrementalSession,
+}
+
+#[derive(Debug)]
+enum SessionBaseState {
+    NoDecisionSig,
+    ShortCircuitedUnsat,
+    Ready(Box<ReadySessionBase>),
+}
+
+/// Persistent per-`(bundle, env)` incremental solver session for repeated custom `Term` queries
+/// (such as stratified abstraction cube probes and model-driven witness lifting).
+///
+/// Pre-compiles and loads the base Cedar SMT preamble, `CedarBridge`, provider constraints,
+/// optional Tier-1 over-approximation, and an indexed table of boolean `Term` literals ONCE into a
+/// persistent [`EnvIncrementalSession`], executing pure-static and Tier-1 probes inside
+/// `(push 1) ... (check-sat-assuming (...)) ... (pop 1)` with shared [`ScopedCoreCache`] reuse and
+/// automatic fallback to a non-incremental [`JoinedProxySolver`] on incremental `Unknown`.
+#[derive(Debug)]
+pub struct EnvCustomQuerySession {
+    env_summary: RequestEnvSummary,
+    universe: EventUniverse,
+    tier_cert: TierCertificate,
+    polarities: BTreeMap<String, LeafPolarity>,
+    provider_tier: ProviderModelTier,
+    has_leaves: bool,
+    base_scope_key: CoreScopeKey,
+    base_max_history_k: usize,
+    proc_cfg: Cvc5ProcessConfig,
+    registered_terms: Vec<Term>,
+    registered_lits: Vec<RegisteredBoolLit>,
+    term_to_smt: BTreeMap<Term, String>,
+    state: SessionBaseState,
+    pw_cache: PointwiseProviderCache,
+    error_blocks: Vec<ProviderErrorBlock>,
+    core_cache: ScopedCoreCache,
+    fallback_proxy: JoinedProxySolver,
+    extra_user_probes: usize,
+    extra_check_sat_calls: usize,
+    extra_replays: usize,
+    extra_process_spawns: usize,
+    metrics: SessionMetrics,
+    next_frame_id: u64,
+}
+
+impl EnvCustomQuerySession {
+    /// Creates a persistent incremental query session for `(bundle, env_bundle)` with default
+    /// bipolar leaf polarities and optional pre-registered boolean `Term`s for literal assumptions
+    /// and same-model witness probing.
+    pub async fn new(
+        bundle: &CompiledDogwoodBundle,
+        env_bundle: &CompiledEnvBundle,
+        registered_bool_terms: &[Term],
+        config: &AnalysisConfig,
+    ) -> Result<Self> {
+        let polarities = all_leaves_bipolar(bundle.executable_leaves());
+        Self::new_with_polarities(
+            bundle,
+            env_bundle,
+            registered_bool_terms,
+            polarities,
+            config,
+        )
+        .await
+    }
+
+    /// Creates a persistent incremental query session with caller-supplied temporal leaf
+    /// polarities (for example, from `scan_bundle_leaf_polarities`).
+    pub async fn new_with_polarities(
+        bundle: &CompiledDogwoodBundle,
+        env_bundle: &CompiledEnvBundle,
+        registered_bool_terms: &[Term],
+        polarities: BTreeMap<String, LeafPolarity>,
+        config: &AnalysisConfig,
+    ) -> Result<Self> {
+        config.validate()?;
+        for (idx, term) in registered_bool_terms.iter().enumerate() {
+            if term.type_of() != TermType::Bool {
+                return Err(Error::InvalidArgs(format!(
+                    "registered_bool_terms[{idx}] 必须为 Bool 类型，实际为 {:?}",
+                    term.type_of()
+                )));
+            }
+        }
+
+        let schedule = DeploymentSchedule::ColdStart;
+        let provider_tier = env_provider_tier(bundle, env_bundle, config);
+        let universe = build_universe_for_config(&[bundle], env_bundle.env(), config);
+        let tier_cert = classify_bundle_for_query(bundle, Some(&universe), &polarities, config)?;
+        let has_leaves = !bundle.executable_leaves().is_empty();
+        let proc_cfg = Cvc5ProcessConfig::from_analysis_config(config)?;
+        let env_summary = env_bundle.env_summary().clone();
+        let cache_cap = config
+            .tier2
+            .provider_cegar_max_rounds
+            .saturating_mul(64)
+            .max(config.tier2.provider_cegar_max_rounds);
+
+        let mut base_scope_key = CoreScopeKey {
+            policy_fingerprint: String::new(),
+            env: env_summary.clone(),
+            effective_domain: effective_symbolic_domain(config.domain),
+            clock: config.clock,
+            mirror: config.mirror,
+            decision_mode: config.decision_mode,
+            engine_mode: config.engine_mode,
+            max_phys_history: config.tier2.max_phys_history,
+            schedule,
+            provider_tier,
+            platform_contract: config.tier2.platform_contract.clone(),
+            comparison_kind: None,
+            pointwise_digest: 0,
+            compile_pure_rhai: config.tier2.compile_pure_rhai,
+        };
+
+        let make_const_or_missing = |terms: &[Term]| -> Vec<RegisteredBoolLit> {
+            terms
+                .iter()
+                .map(|t| {
+                    if *t == Term::from(true) {
+                        RegisteredBoolLit::Const(true)
+                    } else if *t == Term::from(false) {
+                        RegisteredBoolLit::Const(false)
+                    } else {
+                        RegisteredBoolLit::Missing
+                    }
+                })
+                .collect()
+        };
+
+        if !universe.has_decision_sig() {
+            return Ok(Self {
+                env_summary,
+                universe,
+                tier_cert,
+                polarities,
+                provider_tier,
+                has_leaves,
+                base_scope_key,
+                base_max_history_k: config.max_history_k,
+                fallback_proxy: JoinedProxySolver::new(proc_cfg.clone()),
+                proc_cfg,
+                registered_lits: make_const_or_missing(registered_bool_terms),
+                registered_terms: registered_bool_terms.to_vec(),
+                term_to_smt: BTreeMap::new(),
+                state: SessionBaseState::NoDecisionSig,
+                pw_cache: PointwiseProviderCache::new(cache_cap),
+                error_blocks: Vec::new(),
+                core_cache: ScopedCoreCache::new(),
+                extra_user_probes: 0,
+                extra_check_sat_calls: 0,
+                extra_replays: 0,
+                extra_process_spawns: 0,
+                metrics: SessionMetrics::default(),
+                next_frame_id: 1,
+            });
+        }
+
+        let pin_ctx_paths = collect_pin_context_paths(&universe);
+        let anchor_plan =
+            build_cedar_anchor_plan(bundle, env_bundle, &pin_ctx_paths, &BTreeSet::new(), false);
+
+        let mut all_extra = anchor_plan.asserts.clone();
+        let mut anchored_term_ids: BTreeMap<Term, String> = BTreeMap::new();
+        let mut next_anchor_idx = 0usize;
+        let mut ensure_anchor = |term: &Term| {
+            if *term == Term::from(true) || *term == Term::from(false) {
+                return;
+            }
+            if anchored_term_ids.contains_key(term) {
+                return;
+            }
+            let anchor_id = format!("{DOGWOOD_ANCHOR_PREFIX}reg_{next_anchor_idx}");
+            next_anchor_idx += 1;
+            let var = Term::Var(TermVar {
+                id: SmolStr::new(&anchor_id),
+                ty: TermType::Bool,
+            });
+            all_extra.push(term_factory::eq(var, term.clone()));
+            anchored_term_ids.insert(term.clone(), anchor_id);
+        };
+
+        ensure_anchor(env_bundle.host_strict_allow());
+        ensure_anchor(env_bundle.cedar_raw_allow());
+        ensure_anchor(env_bundle.cedar_error_term());
+        for term in registered_bool_terms {
+            ensure_anchor(term);
+        }
+
+        let captured = capture_cedar_block(
+            env_bundle.build_query_asserts(all_extra),
+            env_bundle.symenv(),
+        )
+        .await?;
+        if captured.short_circuited_unsat {
+            return Ok(Self {
+                env_summary,
+                universe,
+                tier_cert,
+                polarities,
+                provider_tier,
+                has_leaves,
+                base_scope_key,
+                base_max_history_k: config.max_history_k,
+                fallback_proxy: JoinedProxySolver::new(proc_cfg.clone()),
+                proc_cfg,
+                registered_lits: make_const_or_missing(registered_bool_terms),
+                registered_terms: registered_bool_terms.to_vec(),
+                term_to_smt: BTreeMap::new(),
+                state: SessionBaseState::ShortCircuitedUnsat,
+                pw_cache: PointwiseProviderCache::new(cache_cap),
+                error_blocks: Vec::new(),
+                core_cache: ScopedCoreCache::new(),
+                extra_user_probes: 0,
+                extra_check_sat_calls: 0,
+                extra_replays: 0,
+                extra_process_spawns: 0,
+                metrics: SessionMetrics::default(),
+                next_frame_id: 1,
+            });
+        }
+
+        let mut base_builtins = BTreeSet::new();
+        let clean_items = rename_cedar_block(&captured.items, "", &mut base_builtins);
+        let cedar_index =
+            index_cedar_items_with_schema(&clean_items, bundle.augmented_schema().as_ref());
+        let literal_entities = collect_literal_entities_from_items(&clean_items, &cedar_index);
+        let cedar_prefix = render_items(&clean_items);
+
+        let mut term_to_smt: BTreeMap<Term, String> = BTreeMap::new();
+        for (term, anchor_id) in &anchored_term_ids {
+            if let Some((smt_name, _)) = cedar_index.var_smt(anchor_id) {
+                term_to_smt.insert(term.clone(), smt_name.to_string());
+            }
+        }
+
+        let mut seen_reg_queries = BTreeSet::new();
+        let mut registered_value_queries = Vec::new();
+        let mut registered_lits = Vec::with_capacity(registered_bool_terms.len());
+        for term in registered_bool_terms {
+            if *term == Term::from(true) {
+                registered_lits.push(RegisteredBoolLit::Const(true));
+            } else if *term == Term::from(false) {
+                registered_lits.push(RegisteredBoolLit::Const(false));
+            } else if let Some(smt) = term_to_smt.get(term) {
+                if seen_reg_queries.insert(smt.clone()) {
+                    registered_value_queries.push(smt.clone());
+                }
+                registered_lits.push(RegisteredBoolLit::Smt(smt.clone()));
+            } else {
+                registered_lits.push(RegisteredBoolLit::Missing);
+            }
+        }
+
+        let mut base_em = SmtEmitter::new(0);
+        add_root_value_queries(&anchor_plan, &cedar_index, &literal_entities, &mut base_em);
+        let root_value_queries = std::mem::take(&mut base_em.value_queries);
+        let bridge = CedarBridge::build(&anchor_plan, &cedar_index, &mut base_em);
+        if let TermType::Record { rty } = env_bundle.symenv().request.context.type_of() {
+            for (leaf_id, leaf_smt) in &bridge.leaf_smt {
+                if rty.contains_key(leaf_id.as_str()) {
+                    let leaf_term = term_factory::record_get(
+                        env_bundle.symenv().request.context.clone(),
+                        &SmolStr::new(leaf_id),
+                    );
+                    term_to_smt
+                        .entry(leaf_term)
+                        .or_insert_with(|| leaf_smt.clone());
+                }
+            }
+        }
+        if has_leaves {
+            encode_tier1_over_approx_with_universe(
+                &[(bundle, &bridge)],
+                Some(&universe),
+                schedule,
+                config,
+                &mut base_em,
+            );
+        }
+        let base_prov_bindings = emit_provider_constraints(
+            &[(bundle, &bridge, &cedar_index)],
+            None,
+            config,
+            &mut base_em,
+        );
+        let non_opt_errs: Vec<&str> = base_prov_bindings
+            .iter()
+            .filter(|b| !b.out_is_optional)
+            .filter_map(|b| b.out_err_smt.as_deref())
+            .filter(|&e| e != "false")
+            .collect();
+        let prov_ok_lit = if !non_opt_errs.is_empty()
+            || provider_tier == ProviderModelTier::UninterpretedCongruence
+        {
+            let ok_lit = base_em.declare_const("sess_prov_ok", "Bool");
+            if !non_opt_errs.is_empty() {
+                let any_err = smt_or_many(&non_opt_errs);
+                // One-way implication: `sess_prov_ok` is only assumed positively when
+                // `guard_prov_err == true`; bidirectional `=` would force `sess_prov_ok = true`
+                // whenever compiled providers succeed, activating uncompiled error-block lemmas
+                // during `expect_error: true` queries on the same session.
+                base_em.assert(format!("(=> {ok_lit} (not {any_err}))"));
+            }
+            Some(ok_lit)
+        } else {
+            None
+        };
+        let base_unsupported = (!base_em.unsupported_reasons.is_empty()).then(|| {
+            format!(
+                "保守回退（存在暂不支持的符号类型或表达式）: {}",
+                base_em.unsupported_reasons.join("; ")
+            )
         });
+
+        let mut inc_base_script =
+            String::with_capacity(cedar_prefix.len() + base_em.lines.len() * 64);
+        inc_base_script.push_str(&cedar_prefix);
+        for line in &base_em.lines {
+            inc_base_script.push_str(line);
+            inc_base_script.push('\n');
+        }
+        let compiled_base = Arc::new(CompiledBaseScript::compile(&inc_base_script)?);
+        base_scope_key.policy_fingerprint = compiled_base.fingerprint().to_string();
+        let inc_session = EnvIncrementalSession::from_compiled_base(
+            proc_cfg.clone(),
+            base_scope_key.clone(),
+            compiled_base,
+        );
+
+        Ok(Self {
+            env_summary,
+            universe,
+            tier_cert,
+            polarities,
+            provider_tier,
+            has_leaves,
+            base_scope_key,
+            base_max_history_k: config.max_history_k,
+            fallback_proxy: JoinedProxySolver::new(proc_cfg.clone()),
+            proc_cfg,
+            registered_terms: registered_bool_terms.to_vec(),
+            registered_lits,
+            term_to_smt,
+            state: SessionBaseState::Ready(Box::new(ReadySessionBase {
+                anchor_plan,
+                cedar_index,
+                literal_entities,
+                base_builtins,
+                cedar_prefix,
+                root_value_queries,
+                registered_value_queries,
+                base_prov_bindings,
+                prov_ok_lit,
+                base_unsupported,
+                inc_session,
+            })),
+            pw_cache: PointwiseProviderCache::new(cache_cap),
+            error_blocks: Vec::new(),
+            core_cache: ScopedCoreCache::new(),
+            extra_user_probes: 0,
+            extra_check_sat_calls: 0,
+            extra_replays: 0,
+            extra_process_spawns: 0,
+            metrics: SessionMetrics::default(),
+            next_frame_id: 1,
+        })
+    }
+
+    pub fn universe(&self) -> &EventUniverse {
+        &self.universe
+    }
+
+    pub fn tier_certificate(&self) -> &TierCertificate {
+        &self.tier_cert
+    }
+
+    pub fn metrics(&self) -> &SessionMetrics {
+        &self.metrics
+    }
+
+    pub fn registered_len(&self) -> usize {
+        self.registered_lits.len()
+    }
+
+    pub fn core_cache(&self) -> &ScopedCoreCache {
+        &self.core_cache
+    }
+
+    /// Shuts down both the persistent incremental `cvc5` child process and the fallback proxy
+    /// solver while retaining accumulated metrics and cached unsat cores.
+    pub async fn shutdown(&mut self) {
+        if let SessionBaseState::Ready(ready) = &mut self.state {
+            ready.inc_session.close().await;
+        }
+        self.fallback_proxy.clean_up().await;
+        self.sync_metrics();
+    }
+
+    fn matches_config(&self, config: &AnalysisConfig) -> bool {
+        let k = &self.base_scope_key;
+        k.effective_domain == effective_symbolic_domain(config.domain)
+            && k.clock == config.clock
+            && k.mirror == config.mirror
+            && k.decision_mode == config.decision_mode
+            && k.engine_mode == config.engine_mode
+            && k.max_phys_history == config.tier2.max_phys_history
+            && k.platform_contract == config.tier2.platform_contract
+            && k.compile_pure_rhai == config.tier2.compile_pure_rhai
+            && self.base_max_history_k == config.max_history_k
+    }
+
+    fn sync_metrics(&mut self) {
+        let inc = match &self.state {
+            SessionBaseState::Ready(ready) => ready.inc_session.metrics().clone(),
+            SessionBaseState::NoDecisionSig | SessionBaseState::ShortCircuitedUnsat => {
+                SessionMetrics::default()
+            }
+        };
+        self.metrics = SessionMetrics {
+            user_probes: inc.user_probes.saturating_add(self.extra_user_probes),
+            check_sat_calls: inc
+                .check_sat_calls
+                .saturating_add(self.extra_check_sat_calls),
+            replays: inc.replays.saturating_add(self.extra_replays),
+            process_spawns: inc
+                .process_spawns
+                .saturating_add(self.fallback_proxy.process_spawns())
+                .saturating_add(self.extra_process_spawns),
+            rebuilds_on_error: inc.rebuilds_on_error,
+            core_cache_hits: inc.core_cache_hits,
+            unknown_fallbacks: inc.unknown_fallbacks,
+        };
+    }
+}
+
+const SESSION_TERM_COMPILE_NODE_CAP: usize = 8_192;
+
+fn negate_smt_lit(lit: &str) -> String {
+    if let Some(inner) = lit.strip_prefix("(not ").and_then(|s| s.strip_suffix(')'))
+        && !inner.contains('(')
+        && !inner.contains(')')
+    {
+        inner.to_string()
+    } else {
+        format!("(not {lit})")
+    }
+}
+
+fn try_flatten_bool_term_to_lits(
+    term: &Term,
+    negated: bool,
+    term_to_smt: &BTreeMap<Term, String>,
+    budget: &mut usize,
+    out: &mut Vec<String>,
+) -> Option<bool> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    if *term == Term::from(true) {
+        return Some(!negated);
+    }
+    if *term == Term::from(false) {
+        return Some(negated);
+    }
+    if let Some(sym) = term_to_smt.get(term) {
+        out.push(if negated {
+            negate_smt_lit(sym)
+        } else {
+            sym.clone()
+        });
+        return Some(true);
+    }
+    let Term::App { op, args, .. } = term else {
+        return None;
+    };
+    match (op, args.as_slice()) {
+        (Op::Not, [a]) => try_flatten_bool_term_to_lits(a, !negated, term_to_smt, budget, out),
+        (Op::And, [a, b]) if !negated => {
+            if !try_flatten_bool_term_to_lits(a, false, term_to_smt, budget, out)? {
+                return Some(false);
+            }
+            try_flatten_bool_term_to_lits(b, false, term_to_smt, budget, out)
+        }
+        (Op::Or, [a, b]) if negated => {
+            if !try_flatten_bool_term_to_lits(a, true, term_to_smt, budget, out)? {
+                return Some(false);
+            }
+            try_flatten_bool_term_to_lits(b, true, term_to_smt, budget, out)
+        }
+        _ => None,
+    }
+}
+
+fn try_compile_bool_term_to_smt(
+    term: &Term,
+    term_to_smt: &BTreeMap<Term, String>,
+    budget: &mut usize,
+) -> Option<String> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    if *term == Term::from(true) {
+        return Some("true".to_string());
+    }
+    if *term == Term::from(false) {
+        return Some("false".to_string());
+    }
+    if let Some(sym) = term_to_smt.get(term) {
+        return Some(sym.clone());
+    }
+    let Term::App { op, args, .. } = term else {
+        return None;
+    };
+    match (op, args.as_slice()) {
+        (Op::Not, [a]) => {
+            let sa = try_compile_bool_term_to_smt(a, term_to_smt, budget)?;
+            Some(match sa.as_str() {
+                "true" => "false".to_string(),
+                "false" => "true".to_string(),
+                _ => negate_smt_lit(&sa),
+            })
+        }
+        (Op::And, [a, b]) => {
+            let sa = try_compile_bool_term_to_smt(a, term_to_smt, budget)?;
+            let sb = try_compile_bool_term_to_smt(b, term_to_smt, budget)?;
+            Some(smt_and_many(&[&sa, &sb]))
+        }
+        (Op::Or, [a, b]) => {
+            let sa = try_compile_bool_term_to_smt(a, term_to_smt, budget)?;
+            let sb = try_compile_bool_term_to_smt(b, term_to_smt, budget)?;
+            Some(smt_or_many(&[&sa, &sb]))
+        }
+        (Op::Ite, [c, t, e]) => {
+            let sc = try_compile_bool_term_to_smt(c, term_to_smt, budget)?;
+            let st = try_compile_bool_term_to_smt(t, term_to_smt, budget)?;
+            let se = try_compile_bool_term_to_smt(e, term_to_smt, budget)?;
+            Some(format!("(ite {sc} {st} {se})"))
+        }
+        (Op::Eq, [a, b]) if a.type_of() == TermType::Bool && b.type_of() == TermType::Bool => {
+            let sa = try_compile_bool_term_to_smt(a, term_to_smt, budget)?;
+            let sb = try_compile_bool_term_to_smt(b, term_to_smt, budget)?;
+            Some(format!("(= {sa} {sb})"))
+        }
+        _ => None,
+    }
+}
+
+enum CompiledIncrementalProbe {
+    TargetAlwaysFalse,
+    AssumptionAlwaysFalse(String),
+    Ready {
+        frame_assertions: Vec<String>,
+        assumptions: Vec<String>,
+        lit_to_caller: BTreeMap<String, Option<String>>,
+        exact_target_exprs: Vec<String>,
+        exact_assumptions: Vec<IndexedAssumption>,
+    },
+    NeedsFreshCapture,
+}
+
+fn compile_incremental_probe(
+    target_terms: &[Term],
+    assumption_terms: &[(String, Term)],
+    prov_ok_lit: Option<&str>,
+    term_to_smt: &BTreeMap<Term, String>,
+    frame_id: u64,
+) -> CompiledIncrementalProbe {
+    if target_terms.iter().any(|t| *t == Term::from(false)) {
+        return CompiledIncrementalProbe::TargetAlwaysFalse;
+    }
+    let mut frame_em = SmtEmitter::new(frame_id);
+    let mut target_lits: Vec<String> = Vec::new();
+    let mut target_lit_set: BTreeSet<String> = BTreeSet::new();
+    let mut exact_target_exprs: Vec<String> = Vec::with_capacity(target_terms.len());
+
+    for term in target_terms {
+        let mut flat = Vec::new();
+        let mut flat_budget = SESSION_TERM_COMPILE_NODE_CAP;
+        match try_flatten_bool_term_to_lits(term, false, term_to_smt, &mut flat_budget, &mut flat) {
+            Some(false) => return CompiledIncrementalProbe::TargetAlwaysFalse,
+            Some(true) => {
+                if !flat.is_empty() {
+                    let refs: Vec<&str> = flat.iter().map(String::as_str).collect();
+                    exact_target_exprs.push(smt_and_many(&refs));
+                }
+                for lit in flat {
+                    if target_lit_set.contains(&negate_smt_lit(&lit)) {
+                        return CompiledIncrementalProbe::TargetAlwaysFalse;
+                    }
+                    if target_lit_set.insert(lit.clone()) {
+                        target_lits.push(lit);
+                    }
+                }
+            }
+            None => {
+                let mut expr_budget = SESSION_TERM_COMPILE_NODE_CAP;
+                let Some(expr) = try_compile_bool_term_to_smt(term, term_to_smt, &mut expr_budget)
+                else {
+                    return CompiledIncrementalProbe::NeedsFreshCapture;
+                };
+                if expr == "false" {
+                    return CompiledIncrementalProbe::TargetAlwaysFalse;
+                }
+                if expr != "true" {
+                    frame_em.assert(expr.clone());
+                    exact_target_exprs.push(expr);
+                }
+            }
+        }
+    }
+
+    if let Some(ok_lit) = prov_ok_lit
+        && target_lit_set.insert(ok_lit.to_string())
+    {
+        target_lits.push(ok_lit.to_string());
+    }
+
+    let mut caller_lits: Vec<(String, String)> = Vec::new();
+    let mut exact_assumptions: Vec<IndexedAssumption> = Vec::with_capacity(assumption_terms.len());
+    for (idx, (caller_name, term)) in assumption_terms.iter().enumerate() {
+        let mut flat = Vec::new();
+        let mut flat_budget = SESSION_TERM_COMPILE_NODE_CAP;
+        match try_flatten_bool_term_to_lits(term, false, term_to_smt, &mut flat_budget, &mut flat) {
+            Some(false) => {
+                return CompiledIncrementalProbe::AssumptionAlwaysFalse(caller_name.clone());
+            }
+            Some(true) => {
+                let refs: Vec<&str> = flat.iter().map(String::as_str).collect();
+                exact_assumptions.push(IndexedAssumption {
+                    caller_name: caller_name.clone(),
+                    term_smt: smt_and_many(&refs),
+                });
+                for lit in flat {
+                    caller_lits.push((lit, caller_name.clone()));
+                }
+            }
+            None => {
+                let mut expr_budget = SESSION_TERM_COMPILE_NODE_CAP;
+                let Some(expr) = try_compile_bool_term_to_smt(term, term_to_smt, &mut expr_budget)
+                else {
+                    return CompiledIncrementalProbe::NeedsFreshCapture;
+                };
+                if expr == "false" {
+                    return CompiledIncrementalProbe::AssumptionAlwaysFalse(caller_name.clone());
+                }
+                exact_assumptions.push(IndexedAssumption {
+                    caller_name: caller_name.clone(),
+                    term_smt: expr.clone(),
+                });
+                if expr != "true" {
+                    let act = frame_em.declare_const(&format!("sass_{idx}"), "Bool");
+                    frame_em.assert(format!("(=> {act} {expr})"));
+                    caller_lits.push((act, caller_name.clone()));
+                }
+            }
+        }
+    }
+
+    let mut assumptions = Vec::with_capacity(target_lits.len() + caller_lits.len());
+    let mut lit_to_caller: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for lit in target_lits {
+        lit_to_caller.insert(lit.clone(), None);
+        assumptions.push(lit);
+    }
+    for (lit, caller_name) in caller_lits {
+        if let std::collections::btree_map::Entry::Vacant(e) = lit_to_caller.entry(lit.clone()) {
+            e.insert(Some(caller_name));
+            assumptions.push(lit);
+        }
+    }
+
+    CompiledIncrementalProbe::Ready {
+        frame_assertions: frame_em.lines,
+        assumptions,
+        lit_to_caller,
+        exact_target_exprs,
+        exact_assumptions,
+    }
+}
+
+fn map_session_core_status(
+    raw: UnsatCoreStatus,
+    lit_to_caller: &BTreeMap<String, Option<String>>,
+    has_caller_assumptions: bool,
+) -> UnsatCoreStatus {
+    if !has_caller_assumptions {
+        return unavailable_core("no assumptions supplied");
+    }
+    match raw {
+        UnsatCoreStatus::ConfirmedEmpty => UnsatCoreStatus::ConfirmedEmpty,
+        UnsatCoreStatus::Unavailable { reason } => UnsatCoreStatus::Unavailable { reason },
+        UnsatCoreStatus::Assumptions(lits) => {
+            let mut seen = BTreeSet::new();
+            let mut mapped = Vec::new();
+            for lit in lits {
+                let Some(entry) = lit_to_caller.get(&lit) else {
+                    return unavailable_core(format!(
+                        "unmapped unsat-core assumption literal `{lit}`"
+                    ));
+                };
+                if let Some(caller_name) = entry
+                    && seen.insert(caller_name.clone())
+                {
+                    mapped.push(caller_name.clone());
+                }
+            }
+            if mapped.is_empty() {
+                UnsatCoreStatus::ConfirmedEmpty
+            } else {
+                UnsatCoreStatus::Assumptions(mapped)
+            }
+        }
+    }
+}
+
+fn extract_probed_bools(
+    registered_lits: &[RegisteredBoolLit],
+    map: &BTreeMap<String, String>,
+) -> Vec<Option<bool>> {
+    registered_lits
+        .iter()
+        .map(|lit| match lit {
+            RegisteredBoolLit::Const(b) => Some(*b),
+            RegisteredBoolLit::Smt(sym) => match map.get(sym).map(String::as_str).map(str::trim) {
+                Some("true") => Some(true),
+                Some("false") => Some(false),
+                _ => None,
+            },
+            RegisteredBoolLit::Missing => None,
+        })
+        .collect()
+}
+
+fn build_session_value_queries(
+    root_queries: &[String],
+    reg_queries: &[String],
+    probe_registered_bools: bool,
+) -> Vec<String> {
+    if !probe_registered_bools || reg_queries.is_empty() {
+        return root_queries.to_vec();
+    }
+    let mut out = Vec::with_capacity(root_queries.len() + reg_queries.len());
+    let mut seen = BTreeSet::new();
+    for q in root_queries.iter().chain(reg_queries.iter()) {
+        if seen.insert(q.clone()) {
+            out.push(q.clone());
+        }
+    }
+    out
+}
+
+async fn push_new_pointwise_global_lemmas(
+    ready: &mut ReadySessionBase,
+    pw_cache: &PointwiseProviderCache,
+    prev_obs_len: usize,
+    error_blocks: &[ProviderErrorBlock],
+    prev_eb_len: usize,
+    base_provider_tier: ProviderModelTier,
+) -> Result<()> {
+    for obs in &pw_cache.observations()[prev_obs_len..] {
+        for b in &ready.base_prov_bindings {
+            if b.compiled
+                || !b.pointwise_args_supported
+                || b.identity != obs.impl_identity
+                || b.pointwise_arg_smts.len() != obs.arg_smts.len()
+            {
+                continue;
+            }
+            let eqs: Vec<String> = b
+                .pointwise_arg_smts
+                .iter()
+                .zip(obs.arg_smts.iter())
+                .map(|(call_a, obs_a)| format!("(= {call_a} {obs_a})"))
+                .collect();
+            let refs: Vec<&str> = eqs.iter().map(String::as_str).collect();
+            let prem = smt_and_many(&refs);
+            match &obs.result {
+                PointwiseResult::Value(v) => {
+                    let Some(out_dom) = b.pointwise_out_smt.as_deref() else {
+                        continue;
+                    };
+                    let guard = match ready.prov_ok_lit.as_deref() {
+                        Some(ok) => smt_and_many(&[ok, &prem]),
+                        None => prem,
+                    };
+                    let concl = format!("(= {out_dom} {v})");
+                    let lemma = if guard == "true" {
+                        concl
+                    } else {
+                        format!("(=> {guard} {concl})")
+                    };
+                    ready.inc_session.add_global_lemma(lemma).await?;
+                }
+                PointwiseResult::Error => {
+                    if let Some(ok) = ready.prov_ok_lit.as_deref() {
+                        let lemma = if prem == "true" {
+                            format!("(not {ok})")
+                        } else {
+                            format!("(=> {ok} (not {prem}))")
+                        };
+                        ready.inc_session.add_global_lemma(lemma).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ok) = ready.prov_ok_lit.as_deref() {
+        for block in &error_blocks[prev_eb_len..] {
+            if let Some(prem) =
+                format_provider_error_block_premise(block, &ready.base_prov_bindings)
+            {
+                let lemma = if prem == "true" {
+                    format!("(not {ok})")
+                } else {
+                    format!("(=> {ok} (not {prem}))")
+                };
+                ready.inc_session.add_global_lemma(lemma).await?;
+            }
+        }
+    }
+
+    let total_rounds = pw_cache.rounds_used().saturating_add(error_blocks.len());
+    let mut updated_key = ready.inc_session.scope_key().clone();
+    updated_key.pointwise_digest = pointwise_cache_digest(Some(pw_cache), error_blocks);
+    updated_key.provider_tier =
+        effective_provider_tier_after_cache(base_provider_tier, total_rounds);
+    ready.inc_session.set_scope_key(updated_key);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn solve_env_custom_query_oneshot_with_proxy(
+    proc_cfg: &Cvc5ProcessConfig,
+    proxy: &mut JoinedProxySolver,
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    base_query: &CustomEnvQuery,
+    assumption_terms: &[(String, Term)],
+    registered_terms: &[Term],
+    probe_registered_bools: bool,
+    polarities: &BTreeMap<String, LeafPolarity>,
+    config: &AnalysisConfig,
+) -> Result<(CustomQuerySessionOutput, bool)> {
+    let schedule = DeploymentSchedule::ColdStart;
+    let provider_tier = env_provider_tier(bundle, env_bundle, config);
+    let universe = build_universe_for_config(&[bundle], env_bundle.env(), config);
+    if !universe.has_decision_sig() {
+        let core_status = if assumption_terms.is_empty() {
+            unavailable_core("no assumptions supplied")
+        } else {
+            UnsatCoreStatus::ConfirmedEmpty
+        };
+        return Ok((
+            CustomQuerySessionOutput {
+                outcome: CheckOutcome::Proved {
+                    scope: make_scope(
+                        config,
+                        provider_tier,
+                        TierLevel::Tier0ZeroHistory,
+                        schedule,
+                        Some(BoundCertificate::ZeroHistory),
+                    ),
+                },
+                core_status,
+                probed_bools: Vec::new(),
+            },
+            false,
+        ));
+    }
+
+    let pin_ctx_paths = collect_pin_context_paths(&universe);
+    let anchor_plan =
+        build_cedar_anchor_plan(bundle, env_bundle, &pin_ctx_paths, &BTreeSet::new(), false);
+    let mut all_extra = base_query.target_terms.clone();
+    all_extra.extend(anchor_plan.asserts.clone());
+    let mut anchor_ids: Vec<Option<String>> = Vec::with_capacity(assumption_terms.len());
+    for (idx, (_, term)) in assumption_terms.iter().enumerate() {
+        if *term == Term::from(true) || *term == Term::from(false) {
+            anchor_ids.push(None);
+            continue;
+        }
+        let anchor_id = format!("{DOGWOOD_ANCHOR_PREFIX}assump_{idx}");
+        let var = Term::Var(TermVar {
+            id: SmolStr::new(&anchor_id),
+            ty: TermType::Bool,
+        });
+        all_extra.push(term_factory::eq(var, term.clone()));
+        anchor_ids.push(Some(anchor_id));
+    }
+
+    let mut reg_anchor_ids: Vec<Option<String>> = Vec::new();
+    if probe_registered_bools {
+        reg_anchor_ids.reserve(registered_terms.len());
+        for (idx, term) in registered_terms.iter().enumerate() {
+            if *term == Term::from(true) || *term == Term::from(false) {
+                reg_anchor_ids.push(None);
+                continue;
+            }
+            let anchor_id = format!("{DOGWOOD_ANCHOR_PREFIX}probe_{idx}");
+            let var = Term::Var(TermVar {
+                id: SmolStr::new(&anchor_id),
+                ty: TermType::Bool,
+            });
+            all_extra.push(term_factory::eq(var, term.clone()));
+            reg_anchor_ids.push(Some(anchor_id));
+        }
+    }
+
+    let captured = capture_cedar_block(
+        env_bundle.build_query_asserts(all_extra),
+        env_bundle.symenv(),
+    )
+    .await?;
+    if captured.short_circuited_unsat {
+        let (tier, bcert) = match base_query.mode {
+            EnvQueryMode::ZeroHistory | EnvQueryMode::ExactOrBounded => (
+                TierLevel::Tier0ZeroHistory,
+                Some(BoundCertificate::ZeroHistory),
+            ),
+            EnvQueryMode::OverApproxTier1 => (TierLevel::Tier1AbstractOver, None),
+        };
+        let core_status = if assumption_terms.is_empty() {
+            unavailable_core("no assumptions supplied")
+        } else {
+            UnsatCoreStatus::ConfirmedEmpty
+        };
+        return Ok((
+            CustomQuerySessionOutput {
+                outcome: CheckOutcome::Proved {
+                    scope: make_scope(config, provider_tier, tier, schedule, bcert),
+                },
+                core_status,
+                probed_bools: Vec::new(),
+            },
+            false,
+        ));
+    }
+
+    let mut builtins = BTreeSet::new();
+    let clean_items = rename_cedar_block(&captured.items, "", &mut builtins);
+    let cedar_index =
+        index_cedar_items_with_schema(&clean_items, bundle.augmented_schema().as_ref());
+    let literal_entities = collect_literal_entities_from_items(&clean_items, &cedar_index);
+    let cedar_prefix = render_items(&clean_items);
+
+    let mut indexed_assumptions = Vec::with_capacity(assumption_terms.len());
+    for ((caller_name, term), anchor_opt) in assumption_terms.iter().zip(anchor_ids.iter()) {
+        if *term == Term::from(true) {
+            indexed_assumptions.push(IndexedAssumption {
+                caller_name: caller_name.clone(),
+                term_smt: "true".to_string(),
+            });
+        } else if *term == Term::from(false) {
+            indexed_assumptions.push(IndexedAssumption {
+                caller_name: caller_name.clone(),
+                term_smt: "false".to_string(),
+            });
+        } else if let Some(anchor_id) = anchor_opt
+            && let Some((smt_name, _)) = cedar_index.var_smt(anchor_id)
+        {
+            indexed_assumptions.push(IndexedAssumption {
+                caller_name: caller_name.clone(),
+                term_smt: smt_name.to_string(),
+            });
+        } else {
+            let mut merged_query = base_query.clone();
+            merged_query
+                .target_terms
+                .extend(assumption_terms.iter().map(|(_, t)| t.clone()));
+            let (mut out, spawned_mon) = Box::pin(solve_env_custom_query_oneshot_with_proxy(
+                proc_cfg,
+                proxy,
+                bundle,
+                env_bundle,
+                &merged_query,
+                &[],
+                registered_terms,
+                probe_registered_bools,
+                polarities,
+                config,
+            ))
+            .await?;
+            out.core_status = unavailable_core(format!(
+                "missing SMT anchor symbol for assumption `{caller_name}`"
+            ));
+            return Ok((out, spawned_mon));
+        }
+    }
+
+    let mut reg_lits = Vec::new();
+    let mut reg_queries = Vec::new();
+    if probe_registered_bools {
+        for (term, anchor_opt) in registered_terms.iter().zip(reg_anchor_ids.iter()) {
+            if *term == Term::from(true) {
+                reg_lits.push(RegisteredBoolLit::Const(true));
+            } else if *term == Term::from(false) {
+                reg_lits.push(RegisteredBoolLit::Const(false));
+            } else if let Some(anchor_id) = anchor_opt
+                && let Some((smt_name, _)) = cedar_index.var_smt(anchor_id)
+            {
+                reg_queries.push(smt_name.to_string());
+                reg_lits.push(RegisteredBoolLit::Smt(smt_name.to_string()));
+            } else {
+                reg_lits.push(RegisteredBoolLit::Missing);
+            }
+        }
+    }
+
+    let replay_query = if assumption_terms.is_empty() {
+        base_query.clone()
+    } else {
+        let mut q = base_query.clone();
+        q.target_terms
+            .extend(assumption_terms.iter().map(|(_, t)| t.clone()));
+        q
+    };
+
+    let sctx = SingleSideCtx {
+        bundle,
+        env_bundle,
+        universe: &universe,
+        plan: &anchor_plan,
+        index: &cedar_index,
+        literal_entities: &literal_entities,
+        base_builtins: &builtins,
+        cedar_prefix: &cedar_prefix,
+        query: base_query,
+        replay_query: &replay_query,
+        assumptions: &indexed_assumptions,
+        extra_target_asserts: &[],
+        extra_value_queries: &reg_queries,
+        allow_pre_cedar_fail_closed: false,
+        provider_tier,
+    };
+
+    let cert_opt = if matches!(base_query.mode, EnvQueryMode::ExactOrBounded) {
+        Some(classify_bundle_for_query(
+            bundle,
+            Some(&universe),
+            polarities,
+            config,
+        )?)
+    } else {
+        None
+    };
+    let spawned_monitor = cert_opt.as_ref().is_some_and(|c| {
+        matches!(
+            c.fragment,
+            Some(DecidableFragment::PropositionalClockMonitor { .. })
+        )
+    });
+    let (outcome, core_status, sat_map) =
+        dispatch_single_side_ctx(proc_cfg, proxy, &sctx, cert_opt.as_ref(), false, config).await?;
+    let probed_bools = if probe_registered_bools
+        && matches!(outcome, CheckOutcome::Counterexample { .. })
+        && let Some(map) = sat_map.as_ref()
+    {
+        extract_probed_bools(&reg_lits, map)
+    } else {
+        Vec::new()
+    };
+    Ok((
+        CustomQuerySessionOutput {
+            outcome,
+            core_status,
+            probed_bools,
+        },
+        spawned_monitor,
+    ))
+}
+
+/// Solves a custom `Term` query (with optional boolean assumptions and same-model boolean probes)
+/// against a persistent [`EnvCustomQuerySession`].
+///
+/// Pure-static and Tier-1 over-approximation probes built from boolean combinations of registered
+/// terms run inside `(push 1) ... (check-sat-assuming (...)) ... (pop 1)` on the session's single
+/// persistent `cvc5` child process, sharing its [`ScopedCoreCache`] and automatically falling back
+/// to a non-incremental [`JoinedProxySolver`] on incremental `Unknown`.
+pub async fn solve_env_custom_query_with_session(
+    session: &mut EnvCustomQuerySession,
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    base_query: &CustomEnvQuery,
+    assumption_terms: &[(String, Term)],
+    probe_registered_bools: bool,
+    config: &AnalysisConfig,
+) -> Result<CustomQuerySessionOutput> {
+    config.validate()?;
+    if session.env_summary != *env_bundle.env_summary() {
+        return Err(Error::InvalidArgs(format!(
+            "EnvCustomQuerySession 环境不匹配：会话为 `{}`，调用方传入 `{}`",
+            session.env_summary,
+            env_bundle.env_summary()
+        )));
+    }
+    for (name, term) in assumption_terms {
+        if term.type_of() != TermType::Bool {
+            return Err(Error::InvalidArgs(format!(
+                "assumption `{name}` 必须为 Bool 类型，实际为 {:?}",
+                term.type_of()
+            )));
+        }
+    }
+
+    let schedule = DeploymentSchedule::ColdStart;
+    let has_caller_assumptions = !assumption_terms.is_empty();
+
+    if !session.matches_config(config) {
+        let proc_cfg = Cvc5ProcessConfig::from_analysis_config(config)?;
+        let (out, spawned_mon) = solve_env_custom_query_oneshot_with_proxy(
+            &proc_cfg,
+            &mut session.fallback_proxy,
+            bundle,
+            env_bundle,
+            base_query,
+            assumption_terms,
+            &session.registered_terms,
+            probe_registered_bools,
+            &session.polarities,
+            config,
+        )
+        .await?;
+        session.extra_user_probes += 1;
+        session.extra_check_sat_calls += 1;
+        if matches!(out.outcome, CheckOutcome::Counterexample { .. }) {
+            session.extra_replays += 1;
+        }
+        if spawned_mon {
+            session.extra_process_spawns += 1;
+        }
+        session.sync_metrics();
+        return Ok(out);
+    }
+
+    match &session.state {
+        SessionBaseState::NoDecisionSig => {
+            session.extra_user_probes += 1;
+            session.sync_metrics();
+            return Ok(CustomQuerySessionOutput {
+                outcome: CheckOutcome::Proved {
+                    scope: make_scope(
+                        config,
+                        session.provider_tier,
+                        TierLevel::Tier0ZeroHistory,
+                        schedule,
+                        Some(BoundCertificate::ZeroHistory),
+                    ),
+                },
+                core_status: if has_caller_assumptions {
+                    UnsatCoreStatus::ConfirmedEmpty
+                } else {
+                    unavailable_core("no assumptions supplied")
+                },
+                probed_bools: Vec::new(),
+            });
+        }
+        SessionBaseState::ShortCircuitedUnsat => {
+            let (tier, bcert) = match base_query.mode {
+                EnvQueryMode::ZeroHistory | EnvQueryMode::ExactOrBounded => (
+                    TierLevel::Tier0ZeroHistory,
+                    Some(BoundCertificate::ZeroHistory),
+                ),
+                EnvQueryMode::OverApproxTier1 => (TierLevel::Tier1AbstractOver, None),
+            };
+            session.extra_user_probes += 1;
+            session.sync_metrics();
+            return Ok(CustomQuerySessionOutput {
+                outcome: CheckOutcome::Proved {
+                    scope: make_scope(config, session.provider_tier, tier, schedule, bcert),
+                },
+                core_status: if has_caller_assumptions {
+                    UnsatCoreStatus::ConfirmedEmpty
+                } else {
+                    unavailable_core("no assumptions supplied")
+                },
+                probed_bools: Vec::new(),
+            });
+        }
+        SessionBaseState::Ready(_) => {}
+    }
+
+    let allow_pre_cedar_fail_closed = false;
+    let guard_prov_err =
+        should_guard_single_side_provider_errors(base_query, allow_pre_cedar_fail_closed);
+    let frame_id = session.next_frame_id;
+    session.next_frame_id = session.next_frame_id.wrapping_add(1);
+
+    let prov_ok_opt = match &session.state {
+        SessionBaseState::Ready(ready) if guard_prov_err => ready.prov_ok_lit.clone(),
+        _ => None,
+    };
+
+    let compiled_probe = compile_incremental_probe(
+        &base_query.target_terms,
+        assumption_terms,
+        prov_ok_opt.as_deref(),
+        &session.term_to_smt,
+        frame_id,
+    );
+
+    let (frame_assertions, assumptions, lit_to_caller, exact_target_exprs, exact_assumptions) =
+        match compiled_probe {
+            CompiledIncrementalProbe::TargetAlwaysFalse => {
+                let (tier, bcert) = match base_query.mode {
+                    EnvQueryMode::OverApproxTier1 if session.has_leaves => {
+                        (TierLevel::Tier1AbstractOver, None)
+                    }
+                    _ => (
+                        TierLevel::Tier0ZeroHistory,
+                        Some(BoundCertificate::ZeroHistory),
+                    ),
+                };
+                session.extra_user_probes += 1;
+                session.sync_metrics();
+                return Ok(CustomQuerySessionOutput {
+                    outcome: CheckOutcome::Proved {
+                        scope: make_scope(config, session.provider_tier, tier, schedule, bcert),
+                    },
+                    core_status: if has_caller_assumptions {
+                        UnsatCoreStatus::ConfirmedEmpty
+                    } else {
+                        unavailable_core("no assumptions supplied")
+                    },
+                    probed_bools: Vec::new(),
+                });
+            }
+            CompiledIncrementalProbe::AssumptionAlwaysFalse(name) => {
+                let (tier, bcert) = match base_query.mode {
+                    EnvQueryMode::OverApproxTier1 if session.has_leaves => {
+                        (TierLevel::Tier1AbstractOver, None)
+                    }
+                    _ => (
+                        TierLevel::Tier0ZeroHistory,
+                        Some(BoundCertificate::ZeroHistory),
+                    ),
+                };
+                session.extra_user_probes += 1;
+                session.sync_metrics();
+                return Ok(CustomQuerySessionOutput {
+                    outcome: CheckOutcome::Proved {
+                        scope: make_scope(config, session.provider_tier, tier, schedule, bcert),
+                    },
+                    core_status: UnsatCoreStatus::Assumptions(vec![name]),
+                    probed_bools: Vec::new(),
+                });
+            }
+            CompiledIncrementalProbe::NeedsFreshCapture => {
+                let (out, spawned_mon) = solve_env_custom_query_oneshot_with_proxy(
+                    &session.proc_cfg,
+                    &mut session.fallback_proxy,
+                    bundle,
+                    env_bundle,
+                    base_query,
+                    assumption_terms,
+                    &session.registered_terms,
+                    probe_registered_bools,
+                    &session.polarities,
+                    config,
+                )
+                .await?;
+                session.extra_user_probes += 1;
+                session.extra_check_sat_calls += 1;
+                if matches!(out.outcome, CheckOutcome::Counterexample { .. }) {
+                    session.extra_replays += 1;
+                }
+                if spawned_mon {
+                    session.extra_process_spawns += 1;
+                }
+                session.sync_metrics();
+                return Ok(out);
+            }
+            CompiledIncrementalProbe::Ready {
+                frame_assertions,
+                assumptions,
+                lit_to_caller,
+                exact_target_exprs,
+                exact_assumptions,
+            } => (
+                frame_assertions,
+                assumptions,
+                lit_to_caller,
+                exact_target_exprs,
+                exact_assumptions,
+            ),
+        };
+
+    let replay_query = if assumption_terms.is_empty() {
+        base_query.clone()
+    } else {
+        let mut q = base_query.clone();
+        q.target_terms
+            .extend(assumption_terms.iter().map(|(_, t)| t.clone()));
+        q
+    };
+
+    // Fast path 1: pure-static env (`!has_leaves`) handles all modes directly on the persistent
+    // incremental `cvc5` process with pointwise deterministic Rhai global lemmas and core caching.
+    if !session.has_leaves {
+        let max_probe_rounds = config.tier2.provider_cegar_max_rounds;
+        let mut probe_rounds_used = 0usize;
+        let out = loop {
+            let check_res = {
+                let SessionBaseState::Ready(ready) = &mut session.state else {
+                    return Err(Error::Serialization(
+                        "session state unexpectedly empty".into(),
+                    ));
+                };
+                if let Some(reason) = &ready.base_unsupported {
+                    break CustomQuerySessionOutput {
+                        outcome: CheckOutcome::Unknown {
+                            reason: reason.clone(),
+                        },
+                        core_status: unavailable_core("query was not proved unsat"),
+                        probed_bools: Vec::new(),
+                    };
+                }
+                let value_queries = build_session_value_queries(
+                    &ready.root_value_queries,
+                    &ready.registered_value_queries,
+                    probe_registered_bools,
+                );
+                let frame = SmtFrame {
+                    frame_id,
+                    fresh_anchors: Vec::new(),
+                    extension_script: frame_assertions.clone(),
+                    value_queries,
+                    assumptions: assumptions.clone(),
+                };
+                ready
+                    .inc_session
+                    .check_scoped_frame_or_fallback(
+                        &frame,
+                        true,
+                        CoreValidity::Unbounded,
+                        Some(&mut session.core_cache),
+                        &mut session.fallback_proxy,
+                    )
+                    .await?
+            };
+
+            match check_res {
+                IncrementalCheckResult::Unsat { core } => {
+                    let total_rounds = session
+                        .pw_cache
+                        .rounds_used()
+                        .saturating_add(session.error_blocks.len());
+                    let eff_tier =
+                        effective_provider_tier_after_cache(session.provider_tier, total_rounds);
+                    let mapped =
+                        map_session_core_status(core, &lit_to_caller, has_caller_assumptions);
+                    break CustomQuerySessionOutput {
+                        outcome: CheckOutcome::Proved {
+                            scope: make_scope(
+                                config,
+                                eff_tier,
+                                TierLevel::Tier0ZeroHistory,
+                                schedule,
+                                Some(BoundCertificate::ZeroHistory),
+                            ),
+                        },
+                        core_status: mapped,
+                        probed_bools: Vec::new(),
+                    };
+                }
+                IncrementalCheckResult::Unknown { reason } => {
+                    break CustomQuerySessionOutput {
+                        outcome: CheckOutcome::Unknown { reason },
+                        core_status: unavailable_core("query was not proved unsat"),
+                        probed_bools: Vec::new(),
+                    };
+                }
+                IncrementalCheckResult::Sat {
+                    raw_model,
+                    extracted_values,
+                    ..
+                } => {
+                    let map = values_to_map(&extracted_values);
+                    let cedar = {
+                        let SessionBaseState::Ready(ready) = &session.state else {
+                            return Err(Error::Serialization(
+                                "session state unexpectedly empty".into(),
+                            ));
+                        };
+                        decode_cedar_state(
+                            &raw_model,
+                            &map,
+                            &ready.anchor_plan,
+                            &ready.cedar_index,
+                            &ready.literal_entities,
+                            bundle,
+                            env_bundle,
+                        )?
+                    };
+                    let vs = bundle.augmented_schema().as_ref();
+                    let events =
+                        materialize_pure_cedar_event(&cedar, &session.universe, vs, config.mirror)?;
+                    let (replay_res, prov_obs, entered_cedar, _) = replay_single_side_capturing(
+                        bundle,
+                        env_bundle,
+                        &replay_query,
+                        allow_pre_cedar_fail_closed,
+                        &events,
+                        config,
+                    );
+                    if let SessionBaseState::Ready(ready) = &mut session.state {
+                        ready.inc_session.record_replay();
+                    }
+                    match replay_res {
+                        Ok(witness) => {
+                            let probed_bools = if probe_registered_bools {
+                                extract_probed_bools(&session.registered_lits, &map)
+                            } else {
+                                Vec::new()
+                            };
+                            break CustomQuerySessionOutput {
+                                outcome: CheckOutcome::Counterexample { witness },
+                                core_status: unavailable_core("query was not proved unsat"),
+                                probed_bools,
+                            };
+                        }
+                        Err(Error::ReplayMismatch { detail, .. })
+                            if session.provider_tier
+                                == ProviderModelTier::UninterpretedCongruence =>
+                        {
+                            let last_conformed = events.last().is_some_and(|ev| {
+                                bundle
+                                    .lowered()
+                                    .check_event_conformance(ev, config.mirror.as_mirror_rule())
+                                    .is_ok()
+                            });
+                            let prev_obs_len = session.pw_cache.observations().len();
+                            let prev_eb_len = session.error_blocks.len();
+                            let learned = probe_rounds_used < max_probe_rounds && {
+                                let SessionBaseState::Ready(ready) = &session.state else {
+                                    return Err(Error::Serialization(
+                                        "session state unexpectedly empty".into(),
+                                    ));
+                                };
+                                record_pointwise_observations(
+                                    bundle,
+                                    &ready.base_prov_bindings,
+                                    &cedar,
+                                    &prov_obs,
+                                    entered_cedar,
+                                    last_conformed,
+                                    guard_prov_err,
+                                    &mut session.pw_cache,
+                                    &mut session.error_blocks,
+                                )
+                            };
+                            if learned {
+                                probe_rounds_used += 1;
+                                if let SessionBaseState::Ready(ready) = &mut session.state {
+                                    push_new_pointwise_global_lemmas(
+                                        ready,
+                                        &session.pw_cache,
+                                        prev_obs_len,
+                                        &session.error_blocks,
+                                        prev_eb_len,
+                                        session.provider_tier,
+                                    )
+                                    .await?;
+                                }
+                                continue;
+                            }
+                            break CustomQuerySessionOutput {
+                                outcome: CheckOutcome::Unknown {
+                                    reason: format!(
+                                        "ProviderModelTier::UninterpretedCongruence 原生 Rhai 复核未复现候选模型（已精化 {probe_rounds_used} 轮）: {detail}"
+                                    ),
+                                },
+                                core_status: unavailable_core("query was not proved unsat"),
+                                probed_bools: Vec::new(),
+                            };
+                        }
+                        Err(err) => {
+                            session.sync_metrics();
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        };
+        session.sync_metrics();
+        return Ok(out);
+    }
+
+    // Fast path 2: stateful env (`has_leaves == true`) runs Tier-1 over-approx checks on the
+    // persistent incremental `cvc5` process (`want_model = false`), with core caching.
+    let run_tier1_inc = matches!(
+        base_query.mode,
+        EnvQueryMode::OverApproxTier1 | EnvQueryMode::ExactOrBounded
+    );
+    if run_tier1_inc {
+        let t1_res = {
+            let SessionBaseState::Ready(ready) = &mut session.state else {
+                return Err(Error::Serialization(
+                    "session state unexpectedly empty".into(),
+                ));
+            };
+            if let Some(reason) = &ready.base_unsupported {
+                IncrementalCheckResult::Unknown {
+                    reason: reason.clone(),
+                }
+            } else {
+                let frame = SmtFrame {
+                    frame_id,
+                    fresh_anchors: Vec::new(),
+                    extension_script: frame_assertions,
+                    value_queries: Vec::new(),
+                    assumptions,
+                };
+                ready
+                    .inc_session
+                    .check_scoped_frame_or_fallback(
+                        &frame,
+                        false,
+                        CoreValidity::Unbounded,
+                        Some(&mut session.core_cache),
+                        &mut session.fallback_proxy,
+                    )
+                    .await?
+            }
+        };
+
+        match t1_res {
+            IncrementalCheckResult::Unsat { core } => {
+                let mapped = map_session_core_status(core, &lit_to_caller, has_caller_assumptions);
+                let bcert = if matches!(base_query.mode, EnvQueryMode::ExactOrBounded)
+                    && session.tier_cert.tier == TierLevel::Tier2ExactDecidable
+                {
+                    session.tier_cert.bound_certificate.clone()
+                } else {
+                    None
+                };
+                session.sync_metrics();
+                return Ok(CustomQuerySessionOutput {
+                    outcome: CheckOutcome::Proved {
+                        scope: make_scope(
+                            config,
+                            session.provider_tier,
+                            TierLevel::Tier1AbstractOver,
+                            schedule,
+                            bcert,
+                        ),
+                    },
+                    core_status: mapped,
+                    probed_bools: Vec::new(),
+                });
+            }
+            IncrementalCheckResult::Sat { .. }
+                if matches!(base_query.mode, EnvQueryMode::OverApproxTier1) =>
+            {
+                session.sync_metrics();
+                return Ok(CustomQuerySessionOutput {
+                    outcome: CheckOutcome::Unknown {
+                        reason: "Tier-1 过近似可满足，需转精确层或有界展开".into(),
+                    },
+                    core_status: unavailable_core("query was not proved unsat"),
+                    probed_bools: Vec::new(),
+                });
+            }
+            IncrementalCheckResult::Unknown { reason }
+                if matches!(base_query.mode, EnvQueryMode::OverApproxTier1) =>
+            {
+                session.sync_metrics();
+                return Ok(CustomQuerySessionOutput {
+                    outcome: CheckOutcome::Unknown { reason },
+                    core_status: unavailable_core("query was not proved unsat"),
+                    probed_bools: Vec::new(),
+                });
+            }
+            IncrementalCheckResult::Sat { .. } | IncrementalCheckResult::Unknown { .. } => {}
+        }
+    }
+
+    // Exact / ZeroHistory delegation for stateful env: reuses pre-captured Cedar base,
+    // `session.universe`, `session.tier_cert`, and `session.fallback_proxy` (skipping redundant
+    // Tier-1 pre-check already completed above when `run_tier1_inc == true`).
+    let (outcome, core_status, sat_map) = {
+        let SessionBaseState::Ready(ready) = &session.state else {
+            return Err(Error::Serialization(
+                "session state unexpectedly empty".into(),
+            ));
+        };
+        let extra_vq: &[String] = if probe_registered_bools {
+            &ready.registered_value_queries
+        } else {
+            &[]
+        };
+        let sctx = SingleSideCtx {
+            bundle,
+            env_bundle,
+            universe: &session.universe,
+            plan: &ready.anchor_plan,
+            index: &ready.cedar_index,
+            literal_entities: &ready.literal_entities,
+            base_builtins: &ready.base_builtins,
+            cedar_prefix: &ready.cedar_prefix,
+            query: base_query,
+            replay_query: &replay_query,
+            assumptions: &exact_assumptions,
+            extra_target_asserts: &exact_target_exprs,
+            extra_value_queries: extra_vq,
+            allow_pre_cedar_fail_closed,
+            provider_tier: session.provider_tier,
+        };
+        dispatch_single_side_ctx(
+            &session.proc_cfg,
+            &mut session.fallback_proxy,
+            &sctx,
+            Some(&session.tier_cert),
+            run_tier1_inc,
+            config,
+        )
+        .await?
+    };
+
+    if !run_tier1_inc {
+        session.extra_user_probes += 1;
+    }
+    session.extra_check_sat_calls += 1;
+    if matches!(outcome, CheckOutcome::Counterexample { .. }) {
+        session.extra_replays += 1;
+    }
+    if matches!(base_query.mode, EnvQueryMode::ExactOrBounded)
+        && matches!(
+            session.tier_cert.fragment,
+            Some(DecidableFragment::PropositionalClockMonitor { .. })
+        )
+    {
+        session.extra_process_spawns += 1;
+    }
+    let probed_bools = if probe_registered_bools
+        && matches!(outcome, CheckOutcome::Counterexample { .. })
+        && let Some(map) = sat_map.as_ref()
+    {
+        extract_probed_bools(&session.registered_lits, map)
+    } else {
+        Vec::new()
+    };
+    session.sync_metrics();
+    Ok(CustomQuerySessionOutput {
+        outcome,
+        core_status,
+        probed_bools,
+    })
+}
+
+type ExtractedValueMap = BTreeMap<String, String>;
+type SingleSolveOutput = (CheckOutcome, UnsatCoreStatus, Option<ExtractedValueMap>);
+
+fn append_unique_value_queries(extra: &[String], em: &mut SmtEmitter) {
+    if extra.is_empty() {
+        return;
+    }
+    let mut seen: BTreeSet<String> = em.value_queries.iter().cloned().collect();
+    for q in extra {
+        if seen.insert(q.clone()) {
+            em.query_value(q.clone());
+        }
+    }
+}
+
+fn emit_extra_target_asserts(extra_targets: &[String], em: &mut SmtEmitter) {
+    for expr in extra_targets {
+        if expr != "true" {
+            em.assert(expr.clone());
+        }
+    }
+}
+
+struct SingleSideCtx<'a> {
+    bundle: &'a CompiledDogwoodBundle,
+    env_bundle: &'a CompiledEnvBundle,
+    universe: &'a EventUniverse,
+    plan: &'a CedarAnchorPlan,
+    index: &'a CedarScriptIndex,
+    literal_entities: &'a BTreeSet<(String, String)>,
+    base_builtins: &'a BTreeSet<String>,
+    cedar_prefix: &'a str,
+    query: &'a CustomEnvQuery,
+    replay_query: &'a CustomEnvQuery,
+    assumptions: &'a [IndexedAssumption],
+    extra_target_asserts: &'a [String],
+    extra_value_queries: &'a [String],
+    allow_pre_cedar_fail_closed: bool,
+    provider_tier: ProviderModelTier,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn solve_env_custom_query_internal(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    base_query: &CustomEnvQuery,
+    assumption_terms: &[(String, Term)],
+    polarities: &BTreeMap<String, LeafPolarity>,
+    allow_pre_cedar_fail_closed: bool,
+    config: &AnalysisConfig,
+) -> Result<(CheckOutcome, UnsatCoreStatus)> {
+    config.validate()?;
+    for (name, term) in assumption_terms {
+        if term.type_of() != TermType::Bool {
+            return Err(Error::InvalidArgs(format!(
+                "assumption `{name}` 必须为 Bool 类型，实际为 {:?}",
+                term.type_of()
+            )));
+        }
+    }
+
+    let schedule = DeploymentSchedule::ColdStart;
+    let provider_tier = env_provider_tier(bundle, env_bundle, config);
+    let universe = build_universe_for_config(&[bundle], env_bundle.env(), config);
+    if !universe.has_decision_sig() {
+        let core = if assumption_terms.is_empty() {
+            unavailable_core("no assumptions supplied")
+        } else {
+            UnsatCoreStatus::ConfirmedEmpty
+        };
+        return Ok((
+            CheckOutcome::Proved {
+                scope: make_scope(
+                    config,
+                    provider_tier,
+                    TierLevel::Tier0ZeroHistory,
+                    schedule,
+                    Some(BoundCertificate::ZeroHistory),
+                ),
+            },
+            core,
+        ));
     }
 
     let pin_ctx_paths = collect_pin_context_paths(&universe);
     let anchor_plan =
         build_cedar_anchor_plan(bundle, env_bundle, &pin_ctx_paths, &BTreeSet::new(), false);
 
-    let mut all_extra = query.target_terms.clone();
+    let mut all_extra = base_query.target_terms.clone();
     all_extra.extend(anchor_plan.asserts.clone());
+    let mut anchor_ids: Vec<Option<String>> = Vec::with_capacity(assumption_terms.len());
+    for (idx, (_, term)) in assumption_terms.iter().enumerate() {
+        if *term == Term::from(true) || *term == Term::from(false) {
+            anchor_ids.push(None);
+            continue;
+        }
+        let anchor_id = format!("{DOGWOOD_ANCHOR_PREFIX}assump_{idx}");
+        let var = Term::Var(TermVar {
+            id: SmolStr::new(&anchor_id),
+            ty: TermType::Bool,
+        });
+        all_extra.push(term_factory::eq(var, term.clone()));
+        anchor_ids.push(Some(anchor_id));
+    }
     let asserts = env_bundle.build_query_asserts(all_extra);
 
     let captured = capture_cedar_block(asserts, env_bundle.symenv()).await?;
     if captured.short_circuited_unsat {
-        let tier = match query.mode {
-            EnvQueryMode::ZeroHistory => TierLevel::Tier0ZeroHistory,
-            EnvQueryMode::OverApproxTier1 => TierLevel::Tier1AbstractOver,
-            EnvQueryMode::ExactOrBounded => TierLevel::Tier0ZeroHistory,
+        let (tier, bcert) = match base_query.mode {
+            EnvQueryMode::ZeroHistory => (
+                TierLevel::Tier0ZeroHistory,
+                Some(BoundCertificate::ZeroHistory),
+            ),
+            EnvQueryMode::OverApproxTier1 => (TierLevel::Tier1AbstractOver, None),
+            EnvQueryMode::ExactOrBounded => (
+                TierLevel::Tier0ZeroHistory,
+                Some(BoundCertificate::ZeroHistory),
+            ),
         };
-        return Ok(CheckOutcome::Proved {
-            scope: ProofScope::from_config(config, provider_tier, tier),
-        });
+        // 所有附加等式均为 `fresh_var == term`（必可满足），短路 UNSAT 严格证明基础查询本身不可满足。
+        let core = if assumption_terms.is_empty() {
+            unavailable_core("no assumptions supplied")
+        } else {
+            UnsatCoreStatus::ConfirmedEmpty
+        };
+        return Ok((
+            CheckOutcome::Proved {
+                scope: make_scope(config, provider_tier, tier, schedule, bcert),
+            },
+            core,
+        ));
     }
 
     let mut builtins = BTreeSet::new();
     let clean_items = rename_cedar_block(&captured.items, "", &mut builtins);
-    let cedar_index = index_cedar_items(&clean_items);
+    let cedar_index =
+        index_cedar_items_with_schema(&clean_items, bundle.augmented_schema().as_ref());
     let literal_entities = collect_literal_entities_from_items(&clean_items, &cedar_index);
     let cedar_prefix = render_items(&clean_items);
 
-    let proc_cfg = Cvc5ProcessConfig::from_analysis_config(config)?;
-    let mut proxy = JoinedProxySolver::new(proc_cfg);
-    let has_leaves = !bundle.executable_leaves().is_empty();
-
-    let outcome = match query.mode {
-        EnvQueryMode::ZeroHistory => {
-            solve_single_tier3_or_pure(
-                &mut proxy,
+    let mut indexed_assumptions = Vec::with_capacity(assumption_terms.len());
+    for ((caller_name, term), anchor_opt) in assumption_terms.iter().zip(anchor_ids.iter()) {
+        if *term == Term::from(true) {
+            indexed_assumptions.push(IndexedAssumption {
+                caller_name: caller_name.clone(),
+                term_smt: "true".to_string(),
+            });
+        } else if *term == Term::from(false) {
+            indexed_assumptions.push(IndexedAssumption {
+                caller_name: caller_name.clone(),
+                term_smt: "false".to_string(),
+            });
+        } else if let Some(anchor_id) = anchor_opt
+            && let Some((smt_name, _)) = cedar_index.var_smt(anchor_id)
+        {
+            indexed_assumptions.push(IndexedAssumption {
+                caller_name: caller_name.clone(),
+                term_smt: smt_name.to_string(),
+            });
+        } else {
+            // 若 symcc 省略了某个锚符号，回退为将全部假设直接并入 target_terms，保证健全性并标 Unavailable。
+            let mut merged_query = base_query.clone();
+            merged_query
+                .target_terms
+                .extend(assumption_terms.iter().map(|(_, t)| t.clone()));
+            let (outcome, _) = Box::pin(solve_env_custom_query_internal(
                 bundle,
                 env_bundle,
-                &universe,
-                &anchor_plan,
-                &cedar_index,
-                &literal_entities,
-                &cedar_prefix,
+                &merged_query,
+                &[],
+                polarities,
+                allow_pre_cedar_fail_closed,
+                config,
+            ))
+            .await?;
+            return Ok((
+                outcome,
+                unavailable_core(format!(
+                    "missing SMT anchor symbol for assumption `{caller_name}`"
+                )),
+            ));
+        }
+    }
+
+    let replay_query = if assumption_terms.is_empty() {
+        base_query.clone()
+    } else {
+        let mut q = base_query.clone();
+        q.target_terms
+            .extend(assumption_terms.iter().map(|(_, t)| t.clone()));
+        q
+    };
+
+    let sctx = SingleSideCtx {
+        bundle,
+        env_bundle,
+        universe: &universe,
+        plan: &anchor_plan,
+        index: &cedar_index,
+        literal_entities: &literal_entities,
+        base_builtins: &builtins,
+        cedar_prefix: &cedar_prefix,
+        query: base_query,
+        replay_query: &replay_query,
+        assumptions: &indexed_assumptions,
+        extra_target_asserts: &[],
+        extra_value_queries: &[],
+        allow_pre_cedar_fail_closed,
+        provider_tier,
+    };
+
+    let proc_cfg = Cvc5ProcessConfig::from_analysis_config(config)?;
+    let mut proxy = JoinedProxySolver::new(proc_cfg.clone());
+    let cert_opt = if matches!(base_query.mode, EnvQueryMode::ExactOrBounded) {
+        Some(classify_bundle_for_query(
+            bundle,
+            Some(&universe),
+            polarities,
+            config,
+        )?)
+    } else {
+        None
+    };
+    let (outcome, core, _) = dispatch_single_side_ctx(
+        &proc_cfg,
+        &mut proxy,
+        &sctx,
+        cert_opt.as_ref(),
+        false,
+        config,
+    )
+    .await?;
+    proxy.clean_up().await;
+    Ok((outcome, core))
+}
+
+async fn dispatch_single_side_ctx(
+    proc_cfg: &Cvc5ProcessConfig,
+    proxy: &mut JoinedProxySolver,
+    sctx: &SingleSideCtx<'_>,
+    precomputed_cert: Option<&TierCertificate>,
+    skip_tier1_precheck: bool,
+    config: &AnalysisConfig,
+) -> Result<SingleSolveOutput> {
+    let schedule = DeploymentSchedule::ColdStart;
+    let has_leaves = !sctx.bundle.executable_leaves().is_empty();
+
+    match sctx.query.mode {
+        EnvQueryMode::ZeroHistory => {
+            let bcert = if has_leaves {
+                Some(BoundCertificate::BoundedFallback { max_history_k: 0 })
+            } else {
+                Some(BoundCertificate::ZeroHistory)
+            };
+            solve_single_tier3_or_pure(
+                proxy,
+                sctx,
                 if has_leaves { Some(0) } else { None },
                 TierLevel::Tier0ZeroHistory,
-                provider_tier,
-                query,
+                bcert,
+                !has_leaves,
                 config,
             )
-            .await?
+            .await
         }
         EnvQueryMode::OverApproxTier1 => {
             if !has_leaves {
                 solve_single_tier3_or_pure(
-                    &mut proxy,
-                    bundle,
-                    env_bundle,
-                    &universe,
-                    &anchor_plan,
-                    &cedar_index,
-                    &literal_entities,
-                    &cedar_prefix,
+                    proxy,
+                    sctx,
                     None,
                     TierLevel::Tier0ZeroHistory,
-                    provider_tier,
-                    query,
+                    Some(BoundCertificate::ZeroHistory),
+                    true,
                     config,
                 )
-                .await?
+                .await
             } else {
-                match run_single_tier1(
-                    &mut proxy,
-                    bundle,
-                    &anchor_plan,
-                    &cedar_index,
-                    &cedar_prefix,
-                    config,
-                )
-                .await?
-                {
-                    ProxyCheckResult::Unsat { .. } => CheckOutcome::Proved {
-                        scope: ProofScope::from_config(
-                            config,
-                            provider_tier,
-                            TierLevel::Tier1AbstractOver,
-                        ),
-                    },
-                    ProxyCheckResult::Sat { .. } => CheckOutcome::Unknown {
-                        reason: "Tier-1 过近似可满足，需转精确层或有界展开".into(),
-                    },
-                    ProxyCheckResult::Unknown { reason } => CheckOutcome::Unknown { reason },
+                let (res, act_map) = run_single_tier1(proxy, sctx, config).await?;
+                match res {
+                    ProxyCheckResult::Unsat { core_status, .. } => {
+                        let mapped = if sctx.assumptions.is_empty() {
+                            unavailable_core("no assumptions supplied")
+                        } else {
+                            map_core_status(core_status, &act_map)
+                        };
+                        Ok((
+                            CheckOutcome::Proved {
+                                scope: make_scope(
+                                    config,
+                                    sctx.provider_tier,
+                                    TierLevel::Tier1AbstractOver,
+                                    schedule,
+                                    None,
+                                ),
+                            },
+                            mapped,
+                            None,
+                        ))
+                    }
+                    ProxyCheckResult::Sat { .. } => Ok((
+                        CheckOutcome::Unknown {
+                            reason: "Tier-1 过近似可满足，需转精确层或有界展开".into(),
+                        },
+                        unavailable_core("query was not proved unsat"),
+                        None,
+                    )),
+                    ProxyCheckResult::Unknown { reason } => Ok((
+                        CheckOutcome::Unknown { reason },
+                        unavailable_core("query was not proved unsat"),
+                        None,
+                    )),
                 }
             }
         }
         EnvQueryMode::ExactOrBounded => {
-            let cert = classify_bundle(bundle, config)?;
+            let owned_cert;
+            let cert = match precomputed_cert {
+                Some(c) => c,
+                None => {
+                    let pols = all_leaves_bipolar(sctx.bundle.executable_leaves());
+                    owned_cert =
+                        classify_bundle_for_query(sctx.bundle, Some(sctx.universe), &pols, config)?;
+                    &owned_cert
+                }
+            };
             match cert.tier {
                 TierLevel::Tier0ZeroHistory => {
                     solve_single_tier3_or_pure(
-                        &mut proxy,
-                        bundle,
-                        env_bundle,
-                        &universe,
-                        &anchor_plan,
-                        &cedar_index,
-                        &literal_entities,
-                        &cedar_prefix,
+                        proxy,
+                        sctx,
                         None,
                         TierLevel::Tier0ZeroHistory,
-                        provider_tier,
-                        query,
+                        cert.bound_certificate.clone(),
+                        true,
                         config,
                     )
-                    .await?
+                    .await
                 }
-                TierLevel::Tier1AbstractOver => unreachable!("classify_bundle 不直接返回 Tier1"),
+                TierLevel::Tier1AbstractOver => Err(Error::Serialization(
+                    "classify_bundle_for_query 不应直接返回 Tier1AbstractOver".into(),
+                )),
                 TierLevel::Tier2ExactDecidable => {
-                    // 先走 Tier-1 极速全域过近似预检。
-                    if let ProxyCheckResult::Unsat { .. } = run_single_tier1(
-                        &mut proxy,
-                        bundle,
-                        &anchor_plan,
-                        &cedar_index,
-                        &cedar_prefix,
-                        config,
-                    )
-                    .await?
-                    {
-                        proxy.clean_up().await;
-                        return Ok(CheckOutcome::Proved {
-                            scope: ProofScope::from_config(
-                                config,
-                                provider_tier,
-                                TierLevel::Tier1AbstractOver,
-                            ),
-                        });
+                    if !skip_tier1_precheck {
+                        // 先走 Tier-1 极速全域过近似预检（UNSAT 即全域无界证明且可提取健全假设核）。
+                        let (t1_res, t1_map) = run_single_tier1(proxy, sctx, config).await?;
+                        if let ProxyCheckResult::Unsat { core_status, .. } = t1_res {
+                            let mapped = if sctx.assumptions.is_empty() {
+                                unavailable_core("no assumptions supplied")
+                            } else {
+                                map_core_status(core_status, &t1_map)
+                            };
+                            return Ok((
+                                CheckOutcome::Proved {
+                                    scope: make_scope(
+                                        config,
+                                        sctx.provider_tier,
+                                        TierLevel::Tier1AbstractOver,
+                                        schedule,
+                                        cert.bound_certificate.clone(),
+                                    ),
+                                },
+                                mapped,
+                                None,
+                            ));
+                        }
                     }
                     match cert.fragment {
                         Some(DecidableFragment::FlatMultiplicity) => {
@@ -274,102 +3895,151 @@ pub async fn solve_env_custom_query(
                                 .map(|s| s.stages.clone())
                                 .unwrap_or_else(|| vec![1]);
                             solve_single_tier2_widening(
-                                &mut proxy,
-                                bundle,
-                                env_bundle,
-                                &universe,
-                                &anchor_plan,
-                                &cedar_index,
-                                &literal_entities,
-                                &cedar_prefix,
+                                proxy,
+                                sctx,
                                 &stages,
-                                provider_tier,
-                                query,
+                                cert.bound_certificate.clone(),
+                                config,
+                            )
+                            .await
+                        }
+                        Some(DecidableFragment::BapaDistinct { .. }) => {
+                            if let Some(plan) = analyze_bapa_distinct_leaves(
+                                sctx.bundle.executable_leaves(),
+                                sctx.universe,
+                                config.clock,
+                            ) {
+                                solve_single_bapa_distinct(
+                                    proxy,
+                                    sctx,
+                                    &plan,
+                                    cert.bound_certificate.clone(),
+                                    config,
+                                )
+                                .await
+                            } else {
+                                let k = config.max_history_k;
+                                solve_single_tier3_or_pure(
+                                    proxy,
+                                    sctx,
+                                    Some(k),
+                                    TierLevel::Tier3BoundedK(k),
+                                    Some(BoundCertificate::BoundedFallback { max_history_k: k }),
+                                    false,
+                                    config,
+                                )
+                                .await
+                            }
+                        }
+                        Some(DecidableFragment::SmallTraceMem0 { complete_k, .. }) => {
+                            solve_single_tier3_or_pure(
+                                proxy,
+                                sctx,
+                                Some(complete_k),
+                                TierLevel::Tier2ExactDecidable,
+                                cert.bound_certificate.clone(),
+                                true,
+                                config,
+                            )
+                            .await
+                        }
+                        Some(DecidableFragment::PropositionalClockMonitor { .. }) => {
+                            if let Some((outcome, vals)) = solve_single_clock_monitor(
+                                proc_cfg,
+                                sctx,
+                                cert.bound_certificate.clone(),
                                 config,
                             )
                             .await?
+                            {
+                                Ok((
+                                    outcome,
+                                    unavailable_core(
+                                        "clock-monitor CEGAR proof does not expose assumption core",
+                                    ),
+                                    vals,
+                                ))
+                            } else {
+                                let k = config.max_history_k;
+                                solve_single_tier3_or_pure(
+                                    proxy,
+                                    sctx,
+                                    Some(k),
+                                    TierLevel::Tier3BoundedK(k),
+                                    Some(BoundCertificate::BoundedFallback { max_history_k: k }),
+                                    false,
+                                    config,
+                                )
+                                .await
+                            }
                         }
                         Some(DecidableFragment::HorizonDensityBounded { complete_k }) => {
                             solve_single_tier3_or_pure(
-                                &mut proxy,
-                                bundle,
-                                env_bundle,
-                                &universe,
-                                &anchor_plan,
-                                &cedar_index,
-                                &literal_entities,
-                                &cedar_prefix,
+                                proxy,
+                                sctx,
                                 Some(complete_k),
                                 TierLevel::Tier2ExactDecidable,
-                                provider_tier,
-                                query,
+                                cert.bound_certificate.clone(),
+                                true,
                                 config,
                             )
-                            .await?
+                            .await
                         }
                         _ => {
+                            let k = config.max_history_k;
                             solve_single_tier3_or_pure(
-                                &mut proxy,
-                                bundle,
-                                env_bundle,
-                                &universe,
-                                &anchor_plan,
-                                &cedar_index,
-                                &literal_entities,
-                                &cedar_prefix,
-                                Some(config.max_history_k),
-                                TierLevel::Tier3BoundedK(config.max_history_k),
-                                provider_tier,
-                                query,
+                                proxy,
+                                sctx,
+                                Some(k),
+                                TierLevel::Tier3BoundedK(k),
+                                Some(BoundCertificate::BoundedFallback { max_history_k: k }),
+                                false,
                                 config,
                             )
-                            .await?
+                            .await
                         }
                     }
                 }
                 TierLevel::Tier3BoundedK(k) => {
-                    if let ProxyCheckResult::Unsat { .. } = run_single_tier1(
-                        &mut proxy,
-                        bundle,
-                        &anchor_plan,
-                        &cedar_index,
-                        &cedar_prefix,
-                        config,
-                    )
-                    .await?
-                    {
-                        proxy.clean_up().await;
-                        return Ok(CheckOutcome::Proved {
-                            scope: ProofScope::from_config(
-                                config,
-                                provider_tier,
-                                TierLevel::Tier1AbstractOver,
-                            ),
-                        });
+                    if !skip_tier1_precheck {
+                        let (t1_res, t1_map) = run_single_tier1(proxy, sctx, config).await?;
+                        if let ProxyCheckResult::Unsat { core_status, .. } = t1_res {
+                            let mapped = if sctx.assumptions.is_empty() {
+                                unavailable_core("no assumptions supplied")
+                            } else {
+                                map_core_status(core_status, &t1_map)
+                            };
+                            return Ok((
+                                CheckOutcome::Proved {
+                                    scope: make_scope(
+                                        config,
+                                        sctx.provider_tier,
+                                        TierLevel::Tier1AbstractOver,
+                                        schedule,
+                                        None,
+                                    ),
+                                },
+                                mapped,
+                                None,
+                            ));
+                        }
                     }
                     solve_single_tier3_or_pure(
-                        &mut proxy,
-                        bundle,
-                        env_bundle,
-                        &universe,
-                        &anchor_plan,
-                        &cedar_index,
-                        &literal_entities,
-                        &cedar_prefix,
+                        proxy,
+                        sctx,
                         Some(k),
                         TierLevel::Tier3BoundedK(k),
-                        provider_tier,
-                        query,
+                        cert.bound_certificate
+                            .clone()
+                            .or(Some(BoundCertificate::BoundedFallback { max_history_k: k })),
+                        false,
                         config,
                     )
-                    .await?
+                    .await
                 }
             }
         }
-    };
-
-    proxy.clean_up().await;
-    Ok(outcome)
+    }
 }
 
 pub(crate) fn collect_pin_context_paths(universe: &EventUniverse) -> BTreeSet<Vec<String>> {
@@ -388,74 +4058,414 @@ pub(crate) fn collect_pin_context_paths(universe: &EventUniverse) -> BTreeSet<Ve
 
 async fn run_single_tier1(
     proxy: &mut JoinedProxySolver,
-    bundle: &CompiledDogwoodBundle,
-    plan: &CedarAnchorPlan,
-    index: &CedarScriptIndex,
-    cedar_prefix: &str,
+    ctx: &SingleSideCtx<'_>,
     config: &AnalysisConfig,
-) -> Result<ProxyCheckResult> {
+) -> Result<(ProxyCheckResult, BTreeMap<String, String>)> {
     let mut frame = proxy.begin_frame();
     let mut em = SmtEmitter::new(frame.frame_id);
-    let bridge = CedarBridge::build(plan, index, &mut em);
-    encode_tier1_over_approx(&[(bundle, &bridge)], DeploymentSchedule::ColdStart, config, &mut em);
-    emit_provider_euf_congruence(&[(bundle, &bridge, index)], &mut em);
+    let bridge = CedarBridge::build(ctx.plan, ctx.index, &mut em);
+    encode_tier1_over_approx_with_universe(
+        &[(ctx.bundle, &bridge)],
+        Some(ctx.universe),
+        DeploymentSchedule::ColdStart,
+        config,
+        &mut em,
+    );
+    let bindings =
+        emit_provider_constraints(&[(ctx.bundle, &bridge, ctx.index)], None, config, &mut em);
+    apply_single_side_provider_err_guards(
+        &bindings,
+        ctx.query,
+        ctx.allow_pre_cedar_fail_closed,
+        &mut em,
+    );
+    emit_extra_target_asserts(ctx.extra_target_asserts, &mut em);
+    if !em.unsupported_reasons.is_empty() {
+        return Ok((
+            ProxyCheckResult::Unknown {
+                reason: format!(
+                    "保守回退（存在暂不支持的符号类型或表达式）: {}",
+                    em.unsupported_reasons.join("; ")
+                ),
+            },
+            BTreeMap::new(),
+        ));
+    }
+    let (act_lits, act_map) = emit_assumption_activations(ctx.assumptions, &mut em);
     frame.extension_script = em.lines;
     frame.value_queries = em.value_queries;
-    proxy.execute_raw_frame(cedar_prefix, &frame).await
+    frame.assumptions = act_lits;
+    let res = proxy.execute_raw_frame(ctx.cedar_prefix, &frame).await?;
+    Ok((res, act_map))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn solve_single_tier2_widening(
     proxy: &mut JoinedProxySolver,
-    bundle: &CompiledDogwoodBundle,
-    env_bundle: &CompiledEnvBundle,
-    universe: &EventUniverse,
-    plan: &CedarAnchorPlan,
-    index: &CedarScriptIndex,
-    literal_entities: &BTreeSet<(String, String)>,
-    cedar_prefix: &str,
+    ctx: &SingleSideCtx<'_>,
     stages: &[usize],
-    provider_tier: ProviderModelTier,
-    query: &CustomEnvQuery,
+    bound_cert: Option<BoundCertificate>,
     config: &AnalysisConfig,
-) -> Result<CheckOutcome> {
-    for &num_slots in stages {
-        let (res, meta) = run_single_tier2_stage(
+) -> Result<SingleSolveOutput> {
+    let schedule = DeploymentSchedule::ColdStart;
+    let mut pw_cache = PointwiseProviderCache::new(config.tier2.provider_cegar_max_rounds);
+    let mut error_blocks: Vec<ProviderErrorBlock> = Vec::new();
+    let allow_error_blocking =
+        should_guard_single_side_provider_errors(ctx.query, ctx.allow_pre_cedar_fail_closed);
+    let mut final_core = unavailable_core("no assumptions supplied");
+
+    for (stage_idx, &num_slots) in stages.iter().enumerate() {
+        let is_final_stage = stage_idx + 1 == stages.len();
+        loop {
+            let cache_opt = (ctx.provider_tier == ProviderModelTier::UninterpretedCongruence
+                && pw_cache.rounds_used() > 0)
+                .then_some(&pw_cache);
+            let (res, meta, bindings, act_map) = run_single_tier2_stage(
+                proxy,
+                ctx,
+                num_slots,
+                None,
+                cache_opt,
+                &error_blocks,
+                config,
+            )
+            .await?;
+            match res {
+                ProxyCheckResult::Unsat { core_status, .. } => {
+                    if is_final_stage && !ctx.assumptions.is_empty() {
+                        final_core = map_core_status(core_status, &act_map);
+                    }
+                    break;
+                }
+                ProxyCheckResult::Unknown { reason } => {
+                    return Ok((
+                        CheckOutcome::Unknown { reason },
+                        unavailable_core("query was not proved unsat"),
+                        None,
+                    ));
+                }
+                ProxyCheckResult::Sat {
+                    extracted_values, ..
+                } => {
+                    let mut map = values_to_map(&extracted_values);
+                    let mut raw_model = proxy.last_raw_model().unwrap_or("").to_string();
+                    let mut used_meta = meta;
+                    let mut used_bindings = bindings;
+
+                    // 若总重数超过重放预算，先在预算内尝试一次更小重数模型；仍不可满足则确认超预算。
+                    if tier2_total_history(&used_meta, &map)
+                        > config.replay_budget.max_replay_events as u128
+                    {
+                        let cap = config.replay_budget.max_replay_events as u64;
+                        let (small_res, small_meta, small_bindings, _) = run_single_tier2_stage(
+                            proxy,
+                            ctx,
+                            num_slots,
+                            Some(cap),
+                            cache_opt,
+                            &error_blocks,
+                            config,
+                        )
+                        .await?;
+                        if let ProxyCheckResult::Sat {
+                            extracted_values: sv,
+                            ..
+                        } = small_res
+                        {
+                            map = values_to_map(&sv);
+                            raw_model = proxy.last_raw_model().unwrap_or("").to_string();
+                            used_meta = small_meta;
+                            used_bindings = small_bindings;
+                        }
+                    }
+
+                    let cedar = decode_cedar_state(
+                        &raw_model,
+                        &map,
+                        ctx.plan,
+                        ctx.index,
+                        ctx.literal_entities,
+                        ctx.bundle,
+                        ctx.env_bundle,
+                    )?;
+                    let vs = ctx.bundle.augmented_schema().as_ref();
+                    match materialize_tier2_or_budget(
+                        &used_meta,
+                        &map,
+                        &cedar,
+                        ctx.universe,
+                        vs,
+                        schedule,
+                        config,
+                    )? {
+                        MaterializedTrace::OverBudget {
+                            required_len,
+                            witness,
+                        } => {
+                            let total_rounds =
+                                pw_cache.rounds_used().saturating_add(error_blocks.len());
+                            let eff_tier = effective_provider_tier_after_cache(
+                                ctx.provider_tier,
+                                total_rounds,
+                            );
+                            if !provider_tier_is_exact(eff_tier) {
+                                return Ok((
+                                    CheckOutcome::Unknown {
+                                        reason: format!(
+                                            "ProviderModelTier::{eff_tier:?} Tier-2 模型总历史事件数 ({required_len}) 超过 replay_budget.max_replay_events={} 且未经原生 Rhai 复核，保守降级 Unknown",
+                                            config.replay_budget.max_replay_events
+                                        ),
+                                    },
+                                    unavailable_core("query was not proved unsat"),
+                                    None,
+                                ));
+                            }
+                            return Ok((
+                                CheckOutcome::SymbolicSat {
+                                    scope: make_scope(
+                                        config,
+                                        eff_tier,
+                                        TierLevel::Tier2ExactDecidable,
+                                        schedule,
+                                        bound_cert,
+                                    ),
+                                    required_len,
+                                    reason: format!(
+                                        "Tier-2 精确重数模型总历史事件数超过 replay_budget.max_replay_events={}，按决策 2A 签发 SymbolicSatOverBudget",
+                                        config.replay_budget.max_replay_events
+                                    ),
+                                    witness: Some(witness),
+                                },
+                                unavailable_core("query was not proved unsat"),
+                                None,
+                            ));
+                        }
+                        MaterializedTrace::Events(events) => {
+                            let (replay_res, prov_obs, entered_cedar, _) =
+                                replay_single_side_capturing(
+                                    ctx.bundle,
+                                    ctx.env_bundle,
+                                    ctx.replay_query,
+                                    ctx.allow_pre_cedar_fail_closed,
+                                    &events,
+                                    config,
+                                );
+                            match replay_res {
+                                Ok(witness) => {
+                                    return Ok((
+                                        CheckOutcome::Counterexample { witness },
+                                        unavailable_core("query was not proved unsat"),
+                                        Some(map),
+                                    ));
+                                }
+                                Err(Error::ReplayMismatch { detail, .. })
+                                    if ctx.provider_tier
+                                        == ProviderModelTier::UninterpretedCongruence =>
+                                {
+                                    let last_conformed = events.last().is_some_and(|ev| {
+                                        ctx.bundle
+                                            .lowered()
+                                            .check_event_conformance(
+                                                ev,
+                                                config.mirror.as_mirror_rule(),
+                                            )
+                                            .is_ok()
+                                    });
+                                    if record_pointwise_observations(
+                                        ctx.bundle,
+                                        &used_bindings,
+                                        &cedar,
+                                        &prov_obs,
+                                        entered_cedar,
+                                        last_conformed,
+                                        allow_error_blocking,
+                                        &mut pw_cache,
+                                        &mut error_blocks,
+                                    ) {
+                                        continue;
+                                    }
+                                    return Ok((
+                                        CheckOutcome::Unknown {
+                                            reason: format!(
+                                                "ProviderModelTier::UninterpretedCongruence 原生 Rhai 复核未复现候选模型（已精化 {} 轮）: {detail}",
+                                                pw_cache
+                                                    .rounds_used()
+                                                    .saturating_add(error_blocks.len())
+                                            ),
+                                        },
+                                        unavailable_core("query was not proved unsat"),
+                                        None,
+                                    ));
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let eff_tier = effective_provider_tier_after_cache(
+        ctx.provider_tier,
+        pw_cache.rounds_used().saturating_add(error_blocks.len()),
+    );
+    Ok((
+        CheckOutcome::Proved {
+            scope: make_scope(
+                config,
+                eff_tier,
+                TierLevel::Tier2ExactDecidable,
+                schedule,
+                bound_cert,
+            ),
+        },
+        final_core,
+        None,
+    ))
+}
+
+async fn run_single_tier2_stage(
+    proxy: &mut JoinedProxySolver,
+    ctx: &SingleSideCtx<'_>,
+    num_slots: usize,
+    max_hist_override: Option<u64>,
+    pointwise_cache: Option<&PointwiseProviderCache>,
+    error_blocks: &[ProviderErrorBlock],
+    config: &AnalysisConfig,
+) -> Result<(
+    ProxyCheckResult,
+    Tier2EncodedMeta,
+    Vec<ProviderCallBinding>,
+    BTreeMap<String, String>,
+)> {
+    let mut frame = proxy.begin_frame();
+    let mut em = SmtEmitter::new(frame.frame_id);
+    add_root_value_queries(ctx.plan, ctx.index, ctx.literal_entities, &mut em);
+    let bridge = CedarBridge::build(ctx.plan, ctx.index, &mut em);
+    let meta = encode_tier2_flat_multiplicity(
+        &[(ctx.bundle, &bridge)],
+        ctx.universe,
+        num_slots,
+        max_hist_override,
+        config,
+        &mut em,
+    );
+    let bindings = emit_provider_constraints(
+        &[(ctx.bundle, &bridge, ctx.index)],
+        pointwise_cache,
+        config,
+        &mut em,
+    );
+    emit_provider_error_blocks(&bindings, error_blocks, &mut em);
+    apply_single_side_provider_err_guards(
+        &bindings,
+        ctx.query,
+        ctx.allow_pre_cedar_fail_closed,
+        &mut em,
+    );
+    emit_extra_target_asserts(ctx.extra_target_asserts, &mut em);
+    if !em.unsupported_reasons.is_empty() {
+        return Ok((
+            ProxyCheckResult::Unknown {
+                reason: format!(
+                    "保守回退（存在暂不支持的符号类型或表达式）: {}",
+                    em.unsupported_reasons.join("; ")
+                ),
+            },
+            meta,
+            bindings,
+            BTreeMap::new(),
+        ));
+    }
+    let (act_lits, act_map) = emit_assumption_activations(ctx.assumptions, &mut em);
+    append_unique_value_queries(ctx.extra_value_queries, &mut em);
+    frame.extension_script = em.lines;
+    frame.value_queries = em.value_queries;
+    frame.assumptions = act_lits;
+    let res = proxy.execute_raw_frame(ctx.cedar_prefix, &frame).await?;
+    Ok((res, meta, bindings, act_map))
+}
+
+async fn solve_single_bapa_distinct(
+    proxy: &mut JoinedProxySolver,
+    ctx: &SingleSideCtx<'_>,
+    bapa_plan: &BapaDistinctPlan,
+    bound_cert: Option<BoundCertificate>,
+    config: &AnalysisConfig,
+) -> Result<SingleSolveOutput> {
+    let schedule = DeploymentSchedule::ColdStart;
+    let mut pw_cache = PointwiseProviderCache::new(config.tier2.provider_cegar_max_rounds);
+    let mut error_blocks: Vec<ProviderErrorBlock> = Vec::new();
+    let allow_error_blocking =
+        should_guard_single_side_provider_errors(ctx.query, ctx.allow_pre_cedar_fail_closed);
+
+    loop {
+        let cache_opt = (ctx.provider_tier == ProviderModelTier::UninterpretedCongruence
+            && pw_cache.rounds_used() > 0)
+            .then_some(&pw_cache);
+        let (res, meta, bindings, act_map) = run_single_bapa_stage(
             proxy,
-            bundle,
-            universe,
-            plan,
-            index,
-            literal_entities,
-            cedar_prefix,
-            num_slots,
+            ctx,
+            bapa_plan,
             None,
+            cache_opt,
+            &error_blocks,
             config,
         )
         .await?;
         match res {
-            ProxyCheckResult::Unsat { .. } => continue,
-            ProxyCheckResult::Unknown { reason } => return Ok(CheckOutcome::Unknown { reason }),
-            ProxyCheckResult::Sat { extracted_values, .. } => {
+            ProxyCheckResult::Unsat { core_status, .. } => {
+                let eff_tier = effective_provider_tier_after_cache(
+                    ctx.provider_tier,
+                    pw_cache.rounds_used().saturating_add(error_blocks.len()),
+                );
+                let mapped = if ctx.assumptions.is_empty() {
+                    unavailable_core("no assumptions supplied")
+                } else {
+                    map_core_status(core_status, &act_map)
+                };
+                return Ok((
+                    CheckOutcome::Proved {
+                        scope: make_scope(
+                            config,
+                            eff_tier,
+                            TierLevel::Tier2ExactDecidable,
+                            schedule,
+                            bound_cert,
+                        ),
+                    },
+                    mapped,
+                    None,
+                ));
+            }
+            ProxyCheckResult::Unknown { reason } => {
+                return Ok((
+                    CheckOutcome::Unknown { reason },
+                    unavailable_core("query was not proved unsat"),
+                    None,
+                ));
+            }
+            ProxyCheckResult::Sat {
+                extracted_values, ..
+            } => {
                 let mut map = values_to_map(&extracted_values);
                 let mut raw_model = proxy.last_raw_model().unwrap_or("").to_string();
                 let mut used_meta = meta;
+                let mut used_bindings = bindings;
 
-                // 若总重数超过重放预算，先在预算内尝试一次更小重数模型；仍不可满足则确认超预算。
-                if tier2_total_history(&used_meta, &map)
-                    > config.replay_budget.max_replay_events as u128
-                {
+                let total_hist = map
+                    .get(&used_meta.total_history_var)
+                    .and_then(|s| decode_smt_int(s))
+                    .map(|v| v.max(0) as u128)
+                    .unwrap_or(0);
+                if total_hist > config.replay_budget.max_replay_events as u128 {
                     let cap = config.replay_budget.max_replay_events as u64;
-                    let (small_res, small_meta) = run_single_tier2_stage(
+                    let (small_res, small_meta, small_bindings, _) = run_single_bapa_stage(
                         proxy,
-                        bundle,
-                        universe,
-                        plan,
-                        index,
-                        literal_entities,
-                        cedar_prefix,
-                        num_slots,
+                        ctx,
+                        bapa_plan,
                         Some(cap),
+                        cache_opt,
+                        &error_blocks,
                         config,
                     )
                     .await?;
@@ -467,91 +4477,170 @@ async fn solve_single_tier2_widening(
                         map = values_to_map(&sv);
                         raw_model = proxy.last_raw_model().unwrap_or("").to_string();
                         used_meta = small_meta;
+                        used_bindings = small_bindings;
                     }
                 }
 
                 let cedar = decode_cedar_state(
                     &raw_model,
                     &map,
-                    plan,
-                    index,
-                    literal_entities,
-                    bundle,
-                    env_bundle,
+                    ctx.plan,
+                    ctx.index,
+                    ctx.literal_entities,
+                    ctx.bundle,
+                    ctx.env_bundle,
                 )?;
-                let vs = bundle.augmented_schema().as_ref();
-                match materialize_tier2_or_budget(
+                let vs = ctx.bundle.augmented_schema().as_ref();
+                match materialize_bapa_to_events(
                     &used_meta,
                     &map,
                     &cedar,
-                    universe,
+                    ctx.universe,
                     vs,
-                    DeploymentSchedule::ColdStart,
                     config,
                 )? {
                     MaterializedTrace::OverBudget {
                         required_len,
                         witness,
                     } => {
-                        return Ok(CheckOutcome::SymbolicSat {
-                            scope: ProofScope::from_config(
-                                config,
-                                provider_tier,
-                                TierLevel::Tier2ExactDecidable,
-                            ),
-                            required_len,
-                            reason: format!(
-                                "Tier-2 精确重数模型总历史事件数超过 replay_budget.max_replay_events={}，按决策 2A 签发 SymbolicSatOverBudget",
-                                config.replay_budget.max_replay_events
-                            ),
-                            witness: Some(witness),
-                        });
+                        let total_rounds =
+                            pw_cache.rounds_used().saturating_add(error_blocks.len());
+                        let eff_tier =
+                            effective_provider_tier_after_cache(ctx.provider_tier, total_rounds);
+                        if !provider_tier_is_exact(eff_tier) {
+                            return Ok((
+                                CheckOutcome::Unknown {
+                                    reason: format!(
+                                        "ProviderModelTier::{eff_tier:?} BAPA 模型总事件数 ({required_len}) 超过 replay_budget.max_replay_events={} 且未经原生 Rhai 复核，保守降级 Unknown",
+                                        config.replay_budget.max_replay_events
+                                    ),
+                                },
+                                unavailable_core("query was not proved unsat"),
+                                None,
+                            ));
+                        }
+                        return Ok((
+                            CheckOutcome::SymbolicSat {
+                                scope: make_scope(
+                                    config,
+                                    eff_tier,
+                                    TierLevel::Tier2ExactDecidable,
+                                    schedule,
+                                    bound_cert,
+                                ),
+                                required_len,
+                                reason: format!(
+                                    "BAPA count_distinct_within 精确模型总事件数超过 replay_budget.max_replay_events={}，签发 SymbolicSatOverBudget",
+                                    config.replay_budget.max_replay_events
+                                ),
+                                witness: Some(witness),
+                            },
+                            unavailable_core("query was not proved unsat"),
+                            None,
+                        ));
                     }
                     MaterializedTrace::Events(events) => {
-                        return replay_single_side(
-                            bundle,
-                            env_bundle,
-                            query,
-                            provider_tier,
+                        let (replay_res, prov_obs, entered_cedar, _) = replay_single_side_capturing(
+                            ctx.bundle,
+                            ctx.env_bundle,
+                            ctx.replay_query,
+                            ctx.allow_pre_cedar_fail_closed,
                             &events,
                             config,
                         );
+                        match replay_res {
+                            Ok(witness) => {
+                                return Ok((
+                                    CheckOutcome::Counterexample { witness },
+                                    unavailable_core("query was not proved unsat"),
+                                    Some(map),
+                                ));
+                            }
+                            Err(Error::ReplayMismatch { detail, .. })
+                                if ctx.provider_tier
+                                    == ProviderModelTier::UninterpretedCongruence =>
+                            {
+                                let last_conformed = events.last().is_some_and(|ev| {
+                                    ctx.bundle
+                                        .lowered()
+                                        .check_event_conformance(ev, config.mirror.as_mirror_rule())
+                                        .is_ok()
+                                });
+                                if record_pointwise_observations(
+                                    ctx.bundle,
+                                    &used_bindings,
+                                    &cedar,
+                                    &prov_obs,
+                                    entered_cedar,
+                                    last_conformed,
+                                    allow_error_blocking,
+                                    &mut pw_cache,
+                                    &mut error_blocks,
+                                ) {
+                                    continue;
+                                }
+                                return Ok((
+                                    CheckOutcome::Unknown {
+                                        reason: format!(
+                                            "ProviderModelTier::UninterpretedCongruence 原生 Rhai 复核未复现候选模型（已精化 {} 轮）: {detail}",
+                                            pw_cache
+                                                .rounds_used()
+                                                .saturating_add(error_blocks.len())
+                                        ),
+                                    },
+                                    unavailable_core("query was not proved unsat"),
+                                    None,
+                                ));
+                            }
+                            Err(err) => return Err(err),
+                        }
                     }
                 }
             }
         }
     }
-    Ok(CheckOutcome::Proved {
-        scope: ProofScope::from_config(config, provider_tier, TierLevel::Tier2ExactDecidable),
-    })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_single_tier2_stage(
+async fn run_single_bapa_stage(
     proxy: &mut JoinedProxySolver,
-    bundle: &CompiledDogwoodBundle,
-    universe: &EventUniverse,
-    plan: &CedarAnchorPlan,
-    index: &CedarScriptIndex,
-    literal_entities: &BTreeSet<(String, String)>,
-    cedar_prefix: &str,
-    num_slots: usize,
+    ctx: &SingleSideCtx<'_>,
+    bapa_plan: &BapaDistinctPlan,
     max_hist_override: Option<u64>,
+    pointwise_cache: Option<&PointwiseProviderCache>,
+    error_blocks: &[ProviderErrorBlock],
     config: &AnalysisConfig,
-) -> Result<(ProxyCheckResult, Tier2EncodedMeta)> {
+) -> Result<(
+    ProxyCheckResult,
+    BapaEncodedMeta,
+    Vec<ProviderCallBinding>,
+    BTreeMap<String, String>,
+)> {
     let mut frame = proxy.begin_frame();
     let mut em = SmtEmitter::new(frame.frame_id);
-    add_root_value_queries(plan, index, literal_entities, &mut em);
-    let bridge = CedarBridge::build(plan, index, &mut em);
-    let meta = encode_tier2_flat_multiplicity(
-        &[(bundle, &bridge)],
-        universe,
-        num_slots,
+    add_root_value_queries(ctx.plan, ctx.index, ctx.literal_entities, &mut em);
+    let bridge = CedarBridge::build(ctx.plan, ctx.index, &mut em);
+    let meta = encode_bapa_distinct(
+        &[(ctx.bundle, &bridge)],
+        bapa_plan,
+        ctx.universe,
         max_hist_override,
         config,
         &mut em,
     );
-    emit_provider_euf_congruence(&[(bundle, &bridge, index)], &mut em);
+    let bindings = emit_provider_constraints(
+        &[(ctx.bundle, &bridge, ctx.index)],
+        pointwise_cache,
+        config,
+        &mut em,
+    );
+    emit_provider_error_blocks(&bindings, error_blocks, &mut em);
+    apply_single_side_provider_err_guards(
+        &bindings,
+        ctx.query,
+        ctx.allow_pre_cedar_fail_closed,
+        &mut em,
+    );
+    emit_extra_target_asserts(ctx.extra_target_asserts, &mut em);
     if !em.unsupported_reasons.is_empty() {
         return Ok((
             ProxyCheckResult::Unknown {
@@ -561,91 +4650,701 @@ async fn run_single_tier2_stage(
                 ),
             },
             meta,
+            bindings,
+            BTreeMap::new(),
         ));
     }
+    let (act_lits, act_map) = emit_assumption_activations(ctx.assumptions, &mut em);
+    append_unique_value_queries(ctx.extra_value_queries, &mut em);
     frame.extension_script = em.lines;
     frame.value_queries = em.value_queries;
-    let res = proxy.execute_raw_frame(cedar_prefix, &frame).await?;
-    Ok((res, meta))
+    frame.assumptions = act_lits;
+    let res = proxy.execute_raw_frame(ctx.cedar_prefix, &frame).await?;
+    Ok((res, meta, bindings, act_map))
 }
 
-#[allow(clippy::too_many_arguments)]
+fn is_valid_terminal_letter(
+    compiled: &CompiledClockMonitor,
+    universe: &EventUniverse,
+    num_streams: usize,
+    letter_id: usize,
+    vis_mask: u8,
+) -> bool {
+    let Some(letter) = compiled.alphabet.get(letter_id) else {
+        return false;
+    };
+    let Some(sid) = letter.sig_id else {
+        return false;
+    };
+    if !universe.current_decision_sigs.contains(&sid) {
+        return false;
+    }
+    let Some(sig) = universe.signatures.get(sid) else {
+        return false;
+    };
+    let mut expected_mask = 0u8;
+    for s in 0..num_streams {
+        if sig.side_valid.get(s).copied().unwrap_or(false) {
+            expected_mask |= 1u8 << s;
+        }
+    }
+    vis_mask == expected_mask
+}
+
+fn monitor_outputs_match(assign: &[(usize, bool)], outputs: &[bool]) -> bool {
+    assign
+        .iter()
+        .all(|&(node_idx, expected)| outputs.get(node_idx).copied() == Some(expected))
+}
+
+fn run_monitor_terminal_check(
+    zone_graph: Option<&MonitorZoneGraph>,
+    compiled: &CompiledClockMonitor,
+    is_terminal_bad: &dyn Fn(usize, u8, &[bool]) -> bool,
+    search_cfg: &MonitorSearchConfig,
+) -> MonitorSearchResult {
+    match zone_graph {
+        Some(graph) => graph.check_terminal(
+            &compiled.program,
+            &compiled.alphabet,
+            is_terminal_bad,
+            search_cfg.verify_unsat_invariant,
+        ),
+        None => check_monitor_reachability(
+            &compiled.program,
+            &compiled.alphabet,
+            is_terminal_bad,
+            search_cfg,
+        ),
+    }
+}
+
+async fn solve_single_clock_monitor(
+    proc_cfg: &Cvc5ProcessConfig,
+    ctx: &SingleSideCtx<'_>,
+    bound_cert: Option<BoundCertificate>,
+    config: &AnalysisConfig,
+) -> Result<Option<(CheckOutcome, Option<ExtractedValueMap>)>> {
+    let schedule = DeploymentSchedule::ColdStart;
+    let mon_leaves = localized_monitor_leaves(ctx.bundle, config);
+    let has_pks = !ctx.bundle.lowered().partition_keys().is_empty()
+        || ctx
+            .universe
+            .side_partition_keys
+            .first()
+            .is_some_and(|p| !p.is_empty());
+    let Ok(compiled) = compile_conditions_to_monitor_with_partition_keys(
+        &[mon_leaves.as_slice()],
+        ctx.universe,
+        &[has_pks],
+        config,
+    ) else {
+        return Ok(None);
+    };
+
+    let mut base_em = SmtEmitter::new(0);
+    add_root_value_queries(ctx.plan, ctx.index, ctx.literal_entities, &mut base_em);
+    let bridge = CedarBridge::build(ctx.plan, ctx.index, &mut base_em);
+    encode_tier1_over_approx_with_universe(
+        &[(ctx.bundle, &bridge)],
+        Some(ctx.universe),
+        schedule,
+        config,
+        &mut base_em,
+    );
+    let prov_bindings = emit_provider_constraints(
+        &[(ctx.bundle, &bridge, ctx.index)],
+        None,
+        config,
+        &mut base_em,
+    );
+    apply_single_side_provider_err_guards(
+        &prov_bindings,
+        ctx.query,
+        ctx.allow_pre_cedar_fail_closed,
+        &mut base_em,
+    );
+    emit_extra_target_asserts(ctx.extra_target_asserts, &mut base_em);
+    for a in ctx.assumptions {
+        base_em.assert(a.term_smt.clone());
+    }
+    if !base_em.unsupported_reasons.is_empty() {
+        return Ok(Some((
+            CheckOutcome::Unknown {
+                reason: format!(
+                    "保守回退（存在暂不支持的符号类型或表达式）: {}",
+                    base_em.unsupported_reasons.join("; ")
+                ),
+            },
+            None,
+        )));
+    }
+
+    let mut seen_queries: BTreeSet<String> = base_em.value_queries.iter().cloned().collect();
+    let mut leaf_bindings: Vec<(String, usize)> = Vec::new();
+    if let Some(node_map) = compiled.leaf_node_map.first() {
+        for (leaf_id, smt_name) in &bridge.leaf_smt {
+            if let Some(&node_idx) = node_map.get(leaf_id) {
+                leaf_bindings.push((smt_name.clone(), node_idx));
+                if seen_queries.insert(smt_name.clone()) {
+                    base_em.query_value(smt_name.clone());
+                }
+            }
+        }
+    }
+    for q in ctx.extra_value_queries {
+        if seen_queries.insert(q.clone()) {
+            base_em.query_value(q.clone());
+        }
+    }
+
+    let mut base_script = String::with_capacity(ctx.cedar_prefix.len() + base_em.lines.len() * 64);
+    base_script.push_str(ctx.cedar_prefix);
+    for line in &base_em.lines {
+        base_script.push_str(line);
+        base_script.push('\n');
+    }
+
+    let scope_key = CoreScopeKey {
+        policy_fingerprint: compute_fingerprint(&[ctx.cedar_prefix]),
+        env: ctx.env_bundle.env_summary().clone(),
+        effective_domain: effective_symbolic_domain(config.domain),
+        clock: config.clock,
+        mirror: config.mirror,
+        decision_mode: config.decision_mode,
+        engine_mode: config.engine_mode,
+        max_phys_history: config.tier2.max_phys_history,
+        schedule,
+        provider_tier: ctx.provider_tier,
+        platform_contract: config.tier2.platform_contract.clone(),
+        comparison_kind: None,
+        pointwise_digest: 0,
+        compile_pure_rhai: config.tier2.compile_pure_rhai,
+    };
+
+    let leaf_hints = extract_monitor_leaf_hints(&[mon_leaves.as_slice()], ctx.universe);
+    let mut session = EnvIncrementalSession::new(proc_cfg.clone(), scope_key.clone(), base_script);
+    let search_cfg = MonitorSearchConfig::default();
+    let pref_search_cfg = MonitorSearchConfig {
+        verify_unsat_invariant: false,
+        ..search_cfg
+    };
+    let zone_graph =
+        MonitorZoneGraph::build(&compiled.program, &compiled.alphabet, &search_cfg).ok();
+    let value_queries = base_em.value_queries;
+    let vs = ctx.bundle.augmented_schema().as_ref();
+
+    for _ in 0..CLOCK_MONITOR_CEGAR_MAX_ITERS {
+        let step_res = session
+            .check_scoped(&[], &[], &value_queries, true, CoreValidity::Unbounded)
+            .await?;
+        match step_res {
+            IncrementalCheckResult::Unsat { .. } => {
+                session.close().await;
+                return Ok(Some((
+                    CheckOutcome::Proved {
+                        scope: make_scope(
+                            config,
+                            ctx.provider_tier,
+                            TierLevel::Tier2ExactDecidable,
+                            schedule,
+                            bound_cert,
+                        ),
+                    },
+                    None,
+                )));
+            }
+            IncrementalCheckResult::Unknown { reason } => {
+                session.close().await;
+                return Ok(Some((CheckOutcome::Unknown { reason }, None)));
+            }
+            IncrementalCheckResult::Sat {
+                raw_model,
+                extracted_values,
+                ..
+            } => {
+                let map = values_to_map(&extracted_values);
+                let mut cand_assign = Vec::with_capacity(leaf_bindings.len());
+                let mut blocked_lits = Vec::with_capacity(leaf_bindings.len());
+                let mut clause_lits = Vec::with_capacity(leaf_bindings.len());
+                for (smt_name, node_idx) in &leaf_bindings {
+                    let val = match map.get(smt_name).map(String::as_str).map(str::trim) {
+                        Some("true") => true,
+                        Some("false") => false,
+                        _ => {
+                            session.close().await;
+                            return Ok(None);
+                        }
+                    };
+                    cand_assign.push((*node_idx, val));
+                    if val {
+                        blocked_lits.push(smt_name.clone());
+                        clause_lits.push(format!("(not {smt_name})"));
+                    } else {
+                        blocked_lits.push(format!("(not {smt_name})"));
+                        clause_lits.push(smt_name.clone());
+                    }
+                }
+
+                let active_set: BTreeSet<String> = blocked_lits.iter().cloned().collect();
+                if session.core_cache().is_assignment_blocked(
+                    &scope_key,
+                    &active_set,
+                    CoreValidity::Unbounded,
+                ) {
+                    session.close().await;
+                    return Ok(None);
+                }
+
+                let cedar = decode_cedar_state(
+                    &raw_model,
+                    &map,
+                    ctx.plan,
+                    ctx.index,
+                    ctx.literal_entities,
+                    ctx.bundle,
+                    ctx.env_bundle,
+                )?;
+
+                // 优先搜索末端字母与当前 `cedar` 镜像一致的见证；其 `Unreachable` 结论不入缓存，跳过不变式校验。
+                // 若不可达，再执行带独立不变式校验的无限制搜索以确保 UNSAT 阻塞子句全域健全。
+                let pref_res = run_monitor_terminal_check(
+                    zone_graph.as_ref(),
+                    &compiled,
+                    &|letter_id, vis_mask, vals| {
+                        is_valid_terminal_letter(&compiled, ctx.universe, 1, letter_id, vis_mask)
+                            && monitor_outputs_match(&cand_assign, vals)
+                            && compiled.alphabet.get(letter_id).is_some_and(|l| {
+                                terminal_letter_matches_cedar(
+                                    l,
+                                    &compiled,
+                                    &leaf_hints,
+                                    &cedar,
+                                    ctx.universe,
+                                    vs,
+                                )
+                            })
+                    },
+                    &pref_search_cfg,
+                );
+
+                let (segments, total_events, terminal_matched_cedar) = match pref_res {
+                    MonitorSearchResult::Reachable {
+                        segments,
+                        total_events,
+                        ..
+                    } => (segments, total_events, true),
+                    _ => {
+                        match run_monitor_terminal_check(
+                            zone_graph.as_ref(),
+                            &compiled,
+                            &|letter_id, vis_mask, vals| {
+                                is_valid_terminal_letter(
+                                    &compiled,
+                                    ctx.universe,
+                                    1,
+                                    letter_id,
+                                    vis_mask,
+                                ) && monitor_outputs_match(&cand_assign, vals)
+                            },
+                            &search_cfg,
+                        ) {
+                            MonitorSearchResult::Unreachable {
+                                inductive_verified, ..
+                            } => {
+                                if !inductive_verified {
+                                    session.close().await;
+                                    return Ok(None);
+                                }
+                                session.core_cache_mut().insert_core(
+                                    scope_key.clone(),
+                                    blocked_lits,
+                                    CoreValidity::Unbounded,
+                                );
+                                let refs: Vec<&str> =
+                                    clause_lits.iter().map(String::as_str).collect();
+                                let blocking_clause = smt_or_many(&refs);
+                                session.add_global_lemma(blocking_clause).await?;
+                                continue;
+                            }
+                            MonitorSearchResult::ResourceCapped { .. } => {
+                                session.close().await;
+                                return Ok(None);
+                            }
+                            MonitorSearchResult::Reachable {
+                                segments,
+                                total_events,
+                                ..
+                            } => (segments, total_events, false),
+                        }
+                    }
+                };
+
+                if total_events.saturating_sub(1) > u128::from(config.tier2.max_phys_history) {
+                    session.close().await;
+                    return Ok(None);
+                }
+
+                match expand_witness_path(&segments, config.replay_budget.max_replay_events) {
+                    ExpandedPath::OverBudget {
+                        total_events: req_len,
+                        summary,
+                    } => {
+                        session.close().await;
+                        if !terminal_matched_cedar {
+                            return Ok(Some((
+                                CheckOutcome::Unknown {
+                                    reason: format!(
+                                        "时钟监视器超预算候选路径来自无末端镜像约束的回退搜索，无法确认与当前 Cedar 请求一致，保守降级 Unknown: {summary}"
+                                    ),
+                                },
+                                None,
+                            )));
+                        }
+                        if !provider_tier_is_exact(ctx.provider_tier) {
+                            return Ok(Some((
+                                CheckOutcome::Unknown {
+                                    reason: format!(
+                                        "ProviderModelTier::{:?} 时钟监视器候选路径超过重放预算且未经原生 Rhai 复核，保守降级 Unknown: {summary}",
+                                        ctx.provider_tier
+                                    ),
+                                },
+                                None,
+                            )));
+                        }
+                        return Ok(Some((
+                            CheckOutcome::SymbolicSat {
+                                scope: make_scope(
+                                    config,
+                                    ctx.provider_tier,
+                                    TierLevel::Tier2ExactDecidable,
+                                    schedule,
+                                    bound_cert,
+                                ),
+                                required_len: req_len,
+                                reason: summary,
+                                witness: Some(make_over_budget_witness(
+                                    req_len,
+                                    config.replay_budget.max_replay_events,
+                                    schedule,
+                                    &cedar,
+                                )),
+                            },
+                            None,
+                        )));
+                    }
+                    ExpandedPath::Exact(steps) => {
+                        let Ok(events) = materialize_clock_monitor_to_events(
+                            &compiled,
+                            &leaf_hints,
+                            &steps,
+                            &cedar,
+                            ctx.universe,
+                            vs,
+                            config,
+                        ) else {
+                            session.close().await;
+                            return Ok(None);
+                        };
+                        session.record_replay();
+                        let (replay_res, _, _, _) = replay_single_side_capturing(
+                            ctx.bundle,
+                            ctx.env_bundle,
+                            ctx.replay_query,
+                            ctx.allow_pre_cedar_fail_closed,
+                            &events,
+                            config,
+                        );
+                        session.close().await;
+                        match replay_res {
+                            Ok(witness) => {
+                                return Ok(Some((
+                                    CheckOutcome::Counterexample { witness },
+                                    Some(map),
+                                )));
+                            }
+                            Err(Error::ReplayMismatch { detail, .. })
+                                if ctx.provider_tier
+                                    == ProviderModelTier::UninterpretedCongruence =>
+                            {
+                                return Ok(Some((
+                                    CheckOutcome::Unknown {
+                                        reason: format!(
+                                            "ProviderModelTier::UninterpretedCongruence 原生 Rhai 复核未复现候选模型: {detail}"
+                                        ),
+                                    },
+                                    None,
+                                )));
+                            }
+                            Err(Error::ReplayMismatch { .. }) => {
+                                // 若命题字母未捕获的细粒度 schema/镜像/属性约束导致重放失配，保守回退 Tier-3 有界检验。
+                                return Ok(None);
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    session.close().await;
+    Ok(None)
+}
+
+fn effective_provider_tier_after_cache(
+    base: ProviderModelTier,
+    rounds_used: usize,
+) -> ProviderModelTier {
+    if base == ProviderModelTier::UninterpretedCongruence && rounds_used > 0 {
+        ProviderModelTier::PointRefined
+    } else {
+        base
+    }
+}
+
 async fn solve_single_tier3_or_pure(
     proxy: &mut JoinedProxySolver,
-    bundle: &CompiledDogwoodBundle,
-    env_bundle: &CompiledEnvBundle,
-    universe: &EventUniverse,
-    plan: &CedarAnchorPlan,
-    index: &CedarScriptIndex,
-    literal_entities: &BTreeSet<(String, String)>,
-    cedar_prefix: &str,
+    ctx: &SingleSideCtx<'_>,
     history_k: Option<usize>,
     tier_used: TierLevel,
-    provider_tier: ProviderModelTier,
-    query: &CustomEnvQuery,
+    bound_cert: Option<BoundCertificate>,
+    emit_core_on_unsat: bool,
     config: &AnalysisConfig,
-) -> Result<CheckOutcome> {
-    let mut frame = proxy.begin_frame();
-    let mut em = SmtEmitter::new(frame.frame_id);
-    add_root_value_queries(plan, index, literal_entities, &mut em);
-    let bridge = CedarBridge::build(plan, index, &mut em);
-    let tier3_meta: Option<Tier3EncodedMeta> = history_k.map(|k| {
-        encode_tier3_bounded(
-            &[(bundle, &bridge)],
-            universe,
-            k,
-            DeploymentSchedule::ColdStart,
+) -> Result<SingleSolveOutput> {
+    let schedule = DeploymentSchedule::ColdStart;
+    let mut pw_cache = PointwiseProviderCache::new(config.tier2.provider_cegar_max_rounds);
+    let mut error_blocks: Vec<ProviderErrorBlock> = Vec::new();
+    let allow_error_blocking =
+        should_guard_single_side_provider_errors(ctx.query, ctx.allow_pre_cedar_fail_closed);
+
+    let prepared_contract = match history_k {
+        Some(k) => prepare_single_platform_contract_blocks(ctx, k, config).await?,
+        None => None,
+    };
+    let prefix_to_use = prepared_contract
+        .as_ref()
+        .map(|p| p.combined_prefix.as_str())
+        .unwrap_or(ctx.cedar_prefix);
+    let literals_to_use = prepared_contract
+        .as_ref()
+        .map(|p| &p.all_literals)
+        .unwrap_or(ctx.literal_entities);
+
+    loop {
+        let mut frame = proxy.begin_frame();
+        let mut em = SmtEmitter::new(frame.frame_id);
+        add_root_value_queries(ctx.plan, ctx.index, literals_to_use, &mut em);
+        let bridge = CedarBridge::build(ctx.plan, ctx.index, &mut em);
+        let tier3_meta: Option<Tier3EncodedMeta> = history_k.map(|k| {
+            encode_tier3_bounded(
+                &[(ctx.bundle, &bridge)],
+                ctx.universe,
+                k,
+                schedule,
+                config,
+                &mut em,
+            )
+        });
+        let mut relaxed_req_sigs = BTreeSet::new();
+        if let Some(meta) = &tier3_meta {
+            let slot_allowed = if let Some(prepared) = &prepared_contract {
+                let (terms, relaxed) =
+                    build_single_slot_allowed_terms(ctx, &bridge, meta, prepared, config, &mut em);
+                relaxed_req_sigs = relaxed;
+                terms
+            } else {
+                None
+            };
+            emit_tier3_platform_contract_axioms(
+                meta,
+                ctx.universe,
+                slot_allowed.as_deref(),
+                config,
+                &mut em,
+            );
+        }
+        let cache_opt = (ctx.provider_tier == ProviderModelTier::UninterpretedCongruence
+            && pw_cache.rounds_used() > 0)
+            .then_some(&pw_cache);
+        let bindings = emit_provider_constraints(
+            &[(ctx.bundle, &bridge, ctx.index)],
+            cache_opt,
             config,
             &mut em,
-        )
-    });
-    emit_provider_euf_congruence(&[(bundle, &bridge, index)], &mut em);
-    if !em.unsupported_reasons.is_empty() {
-        return Ok(CheckOutcome::Unknown {
-            reason: format!(
-                "保守回退（存在暂不支持的符号类型或表达式）: {}",
-                em.unsupported_reasons.join("; ")
-            ),
-        });
-    }
-    frame.extension_script = em.lines;
-    frame.value_queries = em.value_queries;
+        );
+        emit_provider_error_blocks(&bindings, &error_blocks, &mut em);
+        apply_single_side_provider_err_guards(
+            &bindings,
+            ctx.query,
+            ctx.allow_pre_cedar_fail_closed,
+            &mut em,
+        );
+        emit_extra_target_asserts(ctx.extra_target_asserts, &mut em);
+        if !em.unsupported_reasons.is_empty() {
+            return Ok((
+                CheckOutcome::Unknown {
+                    reason: format!(
+                        "保守回退（存在暂不支持的符号类型或表达式）: {}",
+                        em.unsupported_reasons.join("; ")
+                    ),
+                },
+                unavailable_core("query was not proved unsat"),
+                None,
+            ));
+        }
+        let (act_lits, act_map) = emit_assumption_activations(ctx.assumptions, &mut em);
+        append_unique_value_queries(ctx.extra_value_queries, &mut em);
+        frame.extension_script = em.lines;
+        frame.value_queries = em.value_queries;
+        frame.assumptions = act_lits;
 
-    match proxy.execute_raw_frame(cedar_prefix, &frame).await? {
-        ProxyCheckResult::Unsat { .. } => Ok(CheckOutcome::Proved {
-            scope: ProofScope::from_config(config, provider_tier, tier_used),
-        }),
-        ProxyCheckResult::Unknown { reason } => Ok(CheckOutcome::Unknown { reason }),
-        ProxyCheckResult::Sat { extracted_values, .. } => {
-            let map = values_to_map(&extracted_values);
-            let raw_model = proxy.last_raw_model().unwrap_or("");
-            let cedar = decode_cedar_state(
-                raw_model,
-                &map,
-                plan,
-                index,
-                literal_entities,
-                bundle,
-                env_bundle,
-            )?;
-            let vs = bundle.augmented_schema().as_ref();
-            let events = match &tier3_meta {
-                Some(meta) => materialize_tier3_trace(meta, &map, &cedar, universe, vs, config.mirror)?,
-                None => materialize_pure_cedar_event(&cedar, universe, vs, config.mirror)?,
-            };
-            replay_single_side(bundle, env_bundle, query, provider_tier, &events, config)
+        match proxy.execute_raw_frame(prefix_to_use, &frame).await? {
+            ProxyCheckResult::Unsat { core_status, .. } => {
+                let eff_tier = effective_provider_tier_after_cache(
+                    ctx.provider_tier,
+                    pw_cache.rounds_used().saturating_add(error_blocks.len()),
+                );
+                let mapped = if ctx.assumptions.is_empty() {
+                    unavailable_core("no assumptions supplied")
+                } else if emit_core_on_unsat {
+                    map_core_status(core_status, &act_map)
+                } else if tier_used == TierLevel::Tier0ZeroHistory {
+                    unavailable_core(
+                        "bounded zero-history (K=0) UNSAT does not establish an unbounded core",
+                    )
+                } else {
+                    unavailable_core("bounded Tier-3 UNSAT does not establish an unbounded core")
+                };
+                return Ok((
+                    CheckOutcome::Proved {
+                        scope: make_scope(config, eff_tier, tier_used, schedule, bound_cert),
+                    },
+                    mapped,
+                    None,
+                ));
+            }
+            ProxyCheckResult::Unknown { reason } => {
+                return Ok((
+                    CheckOutcome::Unknown { reason },
+                    unavailable_core("query was not proved unsat"),
+                    None,
+                ));
+            }
+            ProxyCheckResult::Sat {
+                extracted_values, ..
+            } => {
+                let map = values_to_map(&extracted_values);
+                let raw_model = proxy.last_raw_model().unwrap_or("");
+                let cedar = decode_cedar_state(
+                    raw_model,
+                    &map,
+                    ctx.plan,
+                    ctx.index,
+                    literals_to_use,
+                    ctx.bundle,
+                    ctx.env_bundle,
+                )?;
+                let vs = ctx.bundle.augmented_schema().as_ref();
+                let events = match &tier3_meta {
+                    Some(meta) => materialize_tier3_trace(
+                        meta,
+                        &map,
+                        &cedar,
+                        ctx.universe,
+                        vs,
+                        config.mirror,
+                    )?,
+                    None => materialize_pure_cedar_event(&cedar, ctx.universe, vs, config.mirror)?,
+                };
+                let (replay_res, prov_obs, entered_cedar, step_decisions) =
+                    replay_single_side_capturing(
+                        ctx.bundle,
+                        ctx.env_bundle,
+                        ctx.replay_query,
+                        ctx.allow_pre_cedar_fail_closed,
+                        &events,
+                        config,
+                    );
+                match replay_res {
+                    Ok(witness) => {
+                        if let Some(meta) = &tier3_meta
+                            && !verify_concrete_platform_contract_responses(
+                                meta,
+                                &map,
+                                ctx.universe,
+                                &relaxed_req_sigs,
+                                &step_decisions,
+                                config,
+                            )
+                        {
+                            return Ok((
+                                CheckOutcome::Unknown {
+                                    reason: "platform_contract: candidate response step relies on an unencoded/temporal or denied prior request decision".into(),
+                                },
+                                unavailable_core("query was not proved unsat"),
+                                None,
+                            ));
+                        }
+                        return Ok((
+                            CheckOutcome::Counterexample { witness },
+                            unavailable_core("query was not proved unsat"),
+                            Some(map),
+                        ));
+                    }
+                    Err(Error::ReplayMismatch { detail, .. })
+                        if ctx.provider_tier == ProviderModelTier::UninterpretedCongruence =>
+                    {
+                        let last_conformed = events.last().is_some_and(|ev| {
+                            ctx.bundle
+                                .lowered()
+                                .check_event_conformance(ev, config.mirror.as_mirror_rule())
+                                .is_ok()
+                        });
+                        if record_pointwise_observations(
+                            ctx.bundle,
+                            &bindings,
+                            &cedar,
+                            &prov_obs,
+                            entered_cedar,
+                            last_conformed,
+                            allow_error_blocking,
+                            &mut pw_cache,
+                            &mut error_blocks,
+                        ) {
+                            continue;
+                        }
+                        return Ok((
+                            CheckOutcome::Unknown {
+                                reason: format!(
+                                    "ProviderModelTier::UninterpretedCongruence 原生 Rhai 复核未复现候选模型（已精化 {} 轮）: {detail}",
+                                    pw_cache.rounds_used().saturating_add(error_blocks.len())
+                                ),
+                            },
+                            unavailable_core("query was not proved unsat"),
+                            None,
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
         }
     }
 }
 
-pub(crate) fn replay_single_side(
+fn replay_single_side_capturing(
     bundle: &CompiledDogwoodBundle,
     env_bundle: &CompiledEnvBundle,
     query: &CustomEnvQuery,
-    provider_tier: ProviderModelTier,
+    allow_pre_cedar_fail_closed: bool,
     events: &[dogwood_language::Event],
     config: &AnalysisConfig,
-) -> Result<CheckOutcome> {
+) -> (
+    Result<TraceWitness>,
+    BTreeMap<String, serde_json::Value>,
+    bool,
+    Vec<Option<DecisionKind>>,
+) {
     let verifier = ReplayVerifier::new(config.clone());
     let spec = ReplaySideSpec {
         label: "policy",
@@ -655,47 +5354,174 @@ pub(crate) fn replay_single_side(
         expect_error: query.expect_error,
         expected_leaves: &query.expected_leaves,
     };
-    let check_res = verifier.verify_sides(&[spec], DeploymentSchedule::ColdStart, events).and_then(
-        |run| {
-            if !query.target_terms.is_empty() {
-                let step = events.len().saturating_sub(1);
-                let Some((concrete_req, concrete_ents)) =
-                    run.last_cedar_envs.first().and_then(Option::as_ref)
-                else {
+    let attempt = verifier.verify_sides_capturing(&[spec], DeploymentSchedule::ColdStart, events);
+    let entered_cedar = attempt.entered_cedar.first().copied().unwrap_or(false);
+    let prov_obs = attempt.provider_observations;
+    let mut step_decisions = Vec::new();
+    let check_res = attempt.result.and_then(|run| {
+        step_decisions = run.step_decisions.first().cloned().unwrap_or_default();
+        if !query.target_terms.is_empty() {
+            let step = events.len().saturating_sub(1);
+            match run.last_cedar_envs.first().and_then(Option::as_ref) {
+                Some((concrete_req, concrete_ents)) => {
+                    verify_target_terms_on_concrete_env(
+                        env_bundle,
+                        bundle.augmented_schema(),
+                        concrete_req,
+                        concrete_ents,
+                        &query.target_terms,
+                        step,
+                    )?;
+                }
+                None if allow_pre_cedar_fail_closed
+                    && run
+                        .witness
+                        .verdicts
+                        .first()
+                        .is_some_and(|v| !v.errors.is_empty()) =>
+                {
+                    // Provider 在进入 Cedar 前触发运行时错误并 fail-closed 返回 Deny，
+                    // 已通过 `expected_decision` / `expect_error` 核验。
+                }
+                None => {
                     return Err(Error::ReplayMismatch {
                         step,
                         detail: "末端事件未进入 Cedar 策略引擎，无法具体复核 target_terms".into(),
                     });
-                };
-                verify_target_terms_on_concrete_env(
-                    env_bundle,
-                    bundle.augmented_schema(),
-                    concrete_req,
-                    concrete_ents,
-                    &query.target_terms,
-                    step,
-                )?;
+                }
             }
-            Ok(run.witness)
-        },
-    );
-    match check_res {
-        Ok(witness) => Ok(CheckOutcome::Counterexample { witness }),
-        Err(Error::ReplayMismatch { detail, .. })
-            if provider_tier == ProviderModelTier::UninterpretedCongruence =>
-        {
-            // 决策 1A：外部 Rhai Provider 单次原生复核不符，保守降级为 Unknown（绝不做多轮 CEGAR 循环）。
-            Ok(CheckOutcome::Unknown {
-                reason: format!(
-                    "ProviderModelTier::UninterpretedCongruence 单次原生 Rhai 复核未复现候选模型: {detail}"
-                ),
-            })
         }
-        Err(err) => Err(err),
-    }
+        Ok(run.witness)
+    });
+    (check_res, prov_obs, entered_cedar, step_decisions)
 }
 
-pub(crate) fn tier2_total_history(meta: &Tier2EncodedMeta, extracted: &BTreeMap<String, String>) -> u128 {
+/// 单独核查静态编译的非可选纯 Rhai Provider 是否存在可触发 `err_smt`（溢出/除零/缺失字段）的输入，
+/// 防止 `check_always_allows` 与 `check_never_errors` 漏掉在进入 Cedar 前 fail-closed 的运行时错误。
+async fn check_provider_error_reachable(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    expected_decision: Option<DecisionKind>,
+    expect_error: bool,
+    config: &AnalysisConfig,
+) -> Result<Option<CheckOutcome>> {
+    let universe = EventUniverse::build(&[bundle], env_bundle.env());
+    if !universe.has_decision_sig() {
+        return Ok(None);
+    }
+    let pin_ctx_paths = collect_pin_context_paths(&universe);
+    let anchor_plan =
+        build_cedar_anchor_plan(bundle, env_bundle, &pin_ctx_paths, &BTreeSet::new(), false);
+    let asserts = env_bundle.build_query_asserts(anchor_plan.asserts.clone());
+    let captured = capture_cedar_block(asserts, env_bundle.symenv()).await?;
+    if captured.short_circuited_unsat {
+        return Ok(None);
+    }
+
+    let mut builtins = BTreeSet::new();
+    let clean_items = rename_cedar_block(&captured.items, "", &mut builtins);
+    let cedar_index =
+        index_cedar_items_with_schema(&clean_items, bundle.augmented_schema().as_ref());
+    let literal_entities = collect_literal_entities_from_items(&clean_items, &cedar_index);
+    let cedar_prefix = render_items(&clean_items);
+
+    let proc_cfg = Cvc5ProcessConfig::from_analysis_config(config)?;
+    let mut proxy = JoinedProxySolver::new(proc_cfg);
+    let mut frame = proxy.begin_frame();
+    let mut em = SmtEmitter::new(frame.frame_id);
+    add_root_value_queries(&anchor_plan, &cedar_index, &literal_entities, &mut em);
+    let bridge = CedarBridge::build(&anchor_plan, &cedar_index, &mut em);
+    let bindings =
+        emit_provider_constraints(&[(bundle, &bridge, &cedar_index)], None, config, &mut em);
+    if !em.unsupported_reasons.is_empty() {
+        proxy.clean_up().await;
+        return Ok(Some(CheckOutcome::Unknown {
+            reason: format!(
+                "保守回退（存在暂不支持的符号类型或表达式）: {}",
+                em.unsupported_reasons.join("; ")
+            ),
+        }));
+    }
+    let compiled_or_opt_ids: BTreeSet<&str> = bindings
+        .iter()
+        .filter(|b| b.compiled || b.out_is_optional)
+        .map(|b| b.provider_id.as_str())
+        .collect();
+    let has_uncompiled_non_opt = bindings.iter().any(|b| !b.compiled && !b.out_is_optional)
+        || bundle
+            .lowered()
+            .provider_fields()
+            .any(|pf| !compiled_or_opt_ids.contains(pf.id.as_str()));
+    let uncompiled_unknown = || {
+        CheckOutcome::Unknown {
+        reason: "ProviderModelTier::UninterpretedCongruence 保守回退：存在未静态编译的非可选 Provider，无法排除进入 Cedar 前 fail-closed 的运行时错误".into(),
+    }
+    };
+    let errs: Vec<&str> = bindings
+        .iter()
+        .filter(|b| !b.out_is_optional)
+        .filter_map(|b| b.out_err_smt.as_deref())
+        .filter(|&e| e != "false")
+        .collect();
+    if errs.is_empty() {
+        proxy.clean_up().await;
+        return Ok(has_uncompiled_non_opt.then(uncompiled_unknown));
+    }
+    em.assert(smt_or_many(&errs));
+    frame.extension_script = em.lines;
+    frame.value_queries = em.value_queries;
+
+    let res = proxy.execute_raw_frame(&cedar_prefix, &frame).await?;
+    let outcome = match res {
+        ProxyCheckResult::Unsat { .. } => has_uncompiled_non_opt.then(uncompiled_unknown),
+        ProxyCheckResult::Unknown { reason } => Some(CheckOutcome::Unknown { reason }),
+        ProxyCheckResult::Sat {
+            extracted_values, ..
+        } => {
+            let map = values_to_map(&extracted_values);
+            let raw_model = proxy.last_raw_model().unwrap_or("");
+            let cedar = decode_cedar_state(
+                raw_model,
+                &map,
+                &anchor_plan,
+                &cedar_index,
+                &literal_entities,
+                bundle,
+                env_bundle,
+            )?;
+            let vs = bundle.augmented_schema().as_ref();
+            let events = materialize_pure_cedar_event(&cedar, &universe, vs, config.mirror)?;
+            let err_query = CustomEnvQuery {
+                target_terms: Vec::new(),
+                mode: EnvQueryMode::ZeroHistory,
+                expected_decision,
+                expect_error,
+                expected_leaves: BTreeMap::new(),
+            };
+            let (replay_res, _, _, _) =
+                replay_single_side_capturing(bundle, env_bundle, &err_query, true, &events, config);
+            match replay_res {
+                Ok(witness) => Some(CheckOutcome::Counterexample { witness }),
+                Err(Error::ReplayMismatch { detail, .. }) => Some(CheckOutcome::Unknown {
+                    reason: format!(
+                        "ProviderModelTier::UninterpretedCongruence 保守回退：静态 Rhai 错误候选未在原生重放复现: {detail}"
+                    ),
+                }),
+                Err(err) => {
+                    proxy.clean_up().await;
+                    return Err(err);
+                }
+            }
+        }
+    };
+    proxy.clean_up().await;
+    Ok(outcome)
+}
+
+pub(crate) fn tier2_total_history(
+    meta: &Tier2EncodedMeta,
+    extracted: &BTreeMap<String, String>,
+) -> u128 {
     meta.slots
         .iter()
         .map(|s| {
@@ -735,40 +5561,72 @@ pub async fn compare_bundles(
             }
             (Some(le), None) => match kind {
                 ComparisonKind::Disjoint => CheckOutcome::Proved {
-                    scope: ProofScope::from_config(
+                    scope: make_scope(
                         config,
-                        env_provider_tier(lhs, le),
+                        env_provider_tier(lhs, le, config),
                         TierLevel::Tier0ZeroHistory,
+                        schedule,
+                        Some(BoundCertificate::ZeroHistory),
                     ),
                 },
                 ComparisonKind::Implies | ComparisonKind::Equivalent => {
-                    let q = CustomEnvQuery {
-                        target_terms: vec![le.decision_term(config.decision_mode).clone()],
-                        mode: EnvQueryMode::ExactOrBounded,
-                        expected_decision: Some(DecisionKind::Allow),
-                        expect_error: false,
-                        expected_leaves: BTreeMap::new(),
-                    };
-                    solve_env_custom_query(lhs, le, &q, config).await?
+                    if let DeploymentSchedule::LiveUpdate { switch_at } = schedule
+                        && switch_at > 0
+                    {
+                        CheckOutcome::Unknown {
+                            reason: format!(
+                                "单侧 RequestEnv 暂不支持 LiveUpdate(switch_at={switch_at}) 日程编码，保守降级为 Unknown"
+                            ),
+                        }
+                    } else {
+                        let q = CustomEnvQuery {
+                            target_terms: vec![le.decision_term(config.decision_mode).clone()],
+                            mode: EnvQueryMode::ExactOrBounded,
+                            expected_decision: Some(DecisionKind::Allow),
+                            expect_error: false,
+                            expected_leaves: BTreeMap::new(),
+                        };
+                        let pols = scan_bundle_leaf_polarities(lhs, false);
+                        let (out, _) =
+                            solve_env_custom_query_internal(lhs, le, &q, &[], &pols, false, config)
+                                .await?;
+                        stamp_outcome_schedule(out, schedule)
+                    }
                 }
             },
             (None, Some(re)) => match kind {
                 ComparisonKind::Implies | ComparisonKind::Disjoint => CheckOutcome::Proved {
-                    scope: ProofScope::from_config(
+                    scope: make_scope(
                         config,
-                        env_provider_tier(rhs, re),
+                        env_provider_tier(rhs, re, config),
                         TierLevel::Tier0ZeroHistory,
+                        schedule,
+                        Some(BoundCertificate::ZeroHistory),
                     ),
                 },
                 ComparisonKind::Equivalent => {
-                    let q = CustomEnvQuery {
-                        target_terms: vec![re.decision_term(config.decision_mode).clone()],
-                        mode: EnvQueryMode::ExactOrBounded,
-                        expected_decision: Some(DecisionKind::Allow),
-                        expect_error: false,
-                        expected_leaves: BTreeMap::new(),
-                    };
-                    solve_env_custom_query(rhs, re, &q, config).await?
+                    if let DeploymentSchedule::LiveUpdate { switch_at } = schedule
+                        && switch_at > 0
+                    {
+                        CheckOutcome::Unknown {
+                            reason: format!(
+                                "单侧 RequestEnv 暂不支持 LiveUpdate(switch_at={switch_at}) 日程编码，保守降级为 Unknown"
+                            ),
+                        }
+                    } else {
+                        let q = CustomEnvQuery {
+                            target_terms: vec![re.decision_term(config.decision_mode).clone()],
+                            mode: EnvQueryMode::ExactOrBounded,
+                            expected_decision: Some(DecisionKind::Allow),
+                            expect_error: false,
+                            expected_leaves: BTreeMap::new(),
+                        };
+                        let pols = scan_bundle_leaf_polarities(rhs, false);
+                        let (out, _) =
+                            solve_env_custom_query_internal(rhs, re, &q, &[], &pols, false, config)
+                                .await?;
+                        stamp_outcome_schedule(out, schedule)
+                    }
                 }
             },
             (None, None) => unreachable!("来自两侧 RequestEnv 并集"),
@@ -793,7 +5651,9 @@ struct DualSideCtx<'a> {
     rhs_index: &'a CedarScriptIndex,
     literal_entities: &'a BTreeSet<(String, String)>,
     combined_prefix: &'a str,
-    relation_assert: &'a str,
+    lhs_dec_smt: &'a str,
+    rhs_dec_smt: &'a str,
+    kind: ComparisonKind,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -806,18 +5666,21 @@ async fn compare_shared_env(
     schedule: DeploymentSchedule,
     config: &AnalysisConfig,
 ) -> Result<CheckOutcome> {
-    let provider_tier = match (env_provider_tier(lhs, lhs_env), env_provider_tier(rhs, rhs_env)) {
-        (ProviderModelTier::UninterpretedCongruence, _)
-        | (_, ProviderModelTier::UninterpretedCongruence) => {
-            ProviderModelTier::UninterpretedCongruence
-        }
-        _ => ProviderModelTier::None,
-    };
+    let provider_tier = combine_provider_tiers(
+        env_provider_tier(lhs, lhs_env, config),
+        env_provider_tier(rhs, rhs_env, config),
+    );
 
-    let universe = EventUniverse::build(&[lhs, rhs], lhs_env.env());
+    let universe = build_universe_for_config(&[lhs, rhs], lhs_env.env(), config);
     if !universe.has_decision_sig() {
         return Ok(CheckOutcome::Proved {
-            scope: ProofScope::from_config(config, provider_tier, TierLevel::Tier0ZeroHistory),
+            scope: make_scope(
+                config,
+                provider_tier,
+                TierLevel::Tier0ZeroHistory,
+                schedule,
+                Some(BoundCertificate::ZeroHistory),
+            ),
         });
     }
     let pin_ctx = collect_pin_context_paths(&universe);
@@ -856,15 +5719,21 @@ async fn compare_shared_env(
 
     if lhs_cap.short_circuited_unsat || rhs_cap.short_circuited_unsat {
         return Ok(CheckOutcome::Proved {
-            scope: ProofScope::from_config(config, provider_tier, TierLevel::Tier0ZeroHistory),
+            scope: make_scope(
+                config,
+                provider_tier,
+                TierLevel::Tier0ZeroHistory,
+                schedule,
+                Some(BoundCertificate::ZeroHistory),
+            ),
         });
     }
 
     let mut builtins = BTreeSet::new();
     let lhs_items = rename_cedar_block(&lhs_cap.items, "", &mut builtins);
     let rhs_items = rename_cedar_block(&rhs_cap.items, "rhs_", &mut builtins);
-    let lhs_index = index_cedar_items(&lhs_items);
-    let rhs_index = index_cedar_items(&rhs_items);
+    let lhs_index = index_cedar_items_with_schema(&lhs_items, lhs.augmented_schema().as_ref());
+    let rhs_index = index_cedar_items_with_schema(&rhs_items, rhs.augmented_schema().as_ref());
     let mut literal_entities = collect_literal_entities_from_items(&lhs_items, &lhs_index);
     literal_entities.extend(collect_literal_entities_from_items(&rhs_items, &rhs_index));
 
@@ -878,12 +5747,6 @@ async fn compare_shared_env(
         .map(|(s, _)| s.to_string())
         .ok_or_else(|| Error::Serialization("缺少 rhs 决策锚".into()))?;
 
-    let relation_assert = match kind {
-        ComparisonKind::Implies => format!("(and {lhs_dec_smt} (not {rhs_dec_smt}))"),
-        ComparisonKind::Equivalent => format!("(not (= {lhs_dec_smt} {rhs_dec_smt}))"),
-        ComparisonKind::Disjoint => format!("(and {lhs_dec_smt} {rhs_dec_smt})"),
-    };
-
     let dctx = DualSideCtx {
         lhs,
         lhs_env,
@@ -896,12 +5759,14 @@ async fn compare_shared_env(
         rhs_index: &rhs_index,
         literal_entities: &literal_entities,
         combined_prefix: &combined_prefix,
-        relation_assert: &relation_assert,
+        lhs_dec_smt: &lhs_dec_smt,
+        rhs_dec_smt: &rhs_dec_smt,
+        kind,
     };
 
-    let cert = classify_bundles_pair(lhs, rhs, schedule, config)?;
+    let cert = classify_bundles_pair_for_query(lhs, rhs, Some(&universe), kind, schedule, config)?;
     let proc_cfg = Cvc5ProcessConfig::from_analysis_config(config)?;
-    let mut proxy = JoinedProxySolver::new(proc_cfg);
+    let mut proxy = JoinedProxySolver::new(proc_cfg.clone());
 
     let outcome = match cert.tier {
         TierLevel::Tier0ZeroHistory => {
@@ -910,26 +5775,36 @@ async fn compare_shared_env(
                 &dctx,
                 None,
                 TierLevel::Tier0ZeroHistory,
-                kind,
+                cert.bound_certificate.clone(),
                 schedule,
                 provider_tier,
                 config,
             )
             .await?
         }
-        TierLevel::Tier1AbstractOver => unreachable!(),
+        TierLevel::Tier1AbstractOver => {
+            proxy.clean_up().await;
+            return Err(Error::Serialization(
+                "classify_bundles_pair_for_query 不应直接返回 Tier1AbstractOver".into(),
+            ));
+        }
         TierLevel::Tier2ExactDecidable => {
             if let ProxyCheckResult::Unsat { .. } =
                 run_dual_tier1(&mut proxy, &dctx, schedule, config).await?
             {
                 proxy.clean_up().await;
-                return Ok(CheckOutcome::Proved {
-                    scope: ProofScope::from_config(
+                let proved = CheckOutcome::Proved {
+                    scope: make_scope(
                         config,
                         provider_tier,
                         TierLevel::Tier1AbstractOver,
+                        schedule,
+                        cert.bound_certificate.clone(),
                     ),
-                });
+                };
+                return Ok(guard_dual_proved_provider_outcome(
+                    proved, lhs, lhs_env, rhs, rhs_env, kind, config,
+                ));
             }
             match cert.fragment {
                 Some(DecidableFragment::FlatMultiplicity) => {
@@ -942,12 +5817,58 @@ async fn compare_shared_env(
                         &mut proxy,
                         &dctx,
                         &stages,
-                        kind,
+                        cert.bound_certificate.clone(),
                         schedule,
                         provider_tier,
                         config,
                     )
                     .await?
+                }
+                Some(DecidableFragment::SmallTraceMem0 { complete_k, .. }) => {
+                    solve_dual_tier3_or_pure(
+                        &mut proxy,
+                        &dctx,
+                        Some(complete_k),
+                        TierLevel::Tier2ExactDecidable,
+                        cert.bound_certificate.clone(),
+                        schedule,
+                        provider_tier,
+                        config,
+                    )
+                    .await?
+                }
+                Some(DecidableFragment::PropositionalClockMonitor { .. })
+                    if matches!(
+                        schedule,
+                        DeploymentSchedule::ColdStart
+                            | DeploymentSchedule::LiveUpdate { switch_at: 0 }
+                    ) =>
+                {
+                    if let Some(outcome) = solve_dual_clock_monitor(
+                        &proc_cfg,
+                        &dctx,
+                        cert.bound_certificate.clone(),
+                        schedule,
+                        provider_tier,
+                        config,
+                    )
+                    .await?
+                    {
+                        outcome
+                    } else {
+                        let k = config.max_history_k;
+                        solve_dual_tier3_or_pure(
+                            &mut proxy,
+                            &dctx,
+                            Some(k),
+                            TierLevel::Tier3BoundedK(k),
+                            Some(BoundCertificate::BoundedFallback { max_history_k: k }),
+                            schedule,
+                            provider_tier,
+                            config,
+                        )
+                        .await?
+                    }
                 }
                 Some(DecidableFragment::HorizonDensityBounded { complete_k }) => {
                     solve_dual_tier3_or_pure(
@@ -955,7 +5876,7 @@ async fn compare_shared_env(
                         &dctx,
                         Some(complete_k),
                         TierLevel::Tier2ExactDecidable,
-                        kind,
+                        cert.bound_certificate.clone(),
                         schedule,
                         provider_tier,
                         config,
@@ -963,12 +5884,13 @@ async fn compare_shared_env(
                     .await?
                 }
                 _ => {
+                    let k = config.max_history_k;
                     solve_dual_tier3_or_pure(
                         &mut proxy,
                         &dctx,
-                        Some(config.max_history_k),
-                        TierLevel::Tier3BoundedK(config.max_history_k),
-                        kind,
+                        Some(k),
+                        TierLevel::Tier3BoundedK(k),
+                        Some(BoundCertificate::BoundedFallback { max_history_k: k }),
                         schedule,
                         provider_tier,
                         config,
@@ -982,20 +5904,27 @@ async fn compare_shared_env(
                 run_dual_tier1(&mut proxy, &dctx, schedule, config).await?
             {
                 proxy.clean_up().await;
-                return Ok(CheckOutcome::Proved {
-                    scope: ProofScope::from_config(
+                let proved = CheckOutcome::Proved {
+                    scope: make_scope(
                         config,
                         provider_tier,
                         TierLevel::Tier1AbstractOver,
+                        schedule,
+                        None,
                     ),
-                });
+                };
+                return Ok(guard_dual_proved_provider_outcome(
+                    proved, lhs, lhs_env, rhs, rhs_env, kind, config,
+                ));
             }
             solve_dual_tier3_or_pure(
                 &mut proxy,
                 &dctx,
                 Some(k),
                 TierLevel::Tier3BoundedK(k),
-                kind,
+                cert.bound_certificate
+                    .clone()
+                    .or(Some(BoundCertificate::BoundedFallback { max_history_k: k })),
                 schedule,
                 provider_tier,
                 config,
@@ -1005,7 +5934,9 @@ async fn compare_shared_env(
     };
 
     proxy.clean_up().await;
-    Ok(outcome)
+    Ok(guard_dual_proved_provider_outcome(
+        outcome, lhs, lhs_env, rhs, rhs_env, kind, config,
+    ))
 }
 
 async fn run_dual_tier1(
@@ -1030,23 +5961,398 @@ async fn run_dual_tier1(
         ctx.literal_entities,
         &mut em,
     );
-    em.assert(ctx.relation_assert.to_string());
-    encode_tier1_over_approx(
+    encode_tier1_over_approx_with_universe(
         &[(ctx.lhs, &lhs_bridge), (ctx.rhs, &rhs_bridge)],
+        Some(ctx.universe),
         schedule,
         config,
         &mut em,
     );
-    emit_provider_euf_congruence(
+    let bindings = emit_provider_constraints(
         &[
             (ctx.lhs, &lhs_bridge, ctx.lhs_index),
             (ctx.rhs, &rhs_bridge, ctx.rhs_index),
         ],
+        None,
+        config,
         &mut em,
     );
+    em.assert(dual_effective_relation_assert(
+        ctx.kind,
+        ctx.lhs_dec_smt,
+        ctx.rhs_dec_smt,
+        &bindings,
+    ));
+    if !em.unsupported_reasons.is_empty() {
+        return Ok(ProxyCheckResult::Unknown {
+            reason: format!(
+                "保守回退（存在暂不支持的符号类型或表达式）: {}",
+                em.unsupported_reasons.join("; ")
+            ),
+        });
+    }
     frame.extension_script = em.lines;
     frame.value_queries = em.value_queries;
     proxy.execute_raw_frame(ctx.combined_prefix, &frame).await
+}
+
+async fn solve_dual_clock_monitor(
+    proc_cfg: &Cvc5ProcessConfig,
+    ctx: &DualSideCtx<'_>,
+    bound_cert: Option<BoundCertificate>,
+    schedule: DeploymentSchedule,
+    provider_tier: ProviderModelTier,
+    config: &AnalysisConfig,
+) -> Result<Option<CheckOutcome>> {
+    let lhs_mon = localized_monitor_leaves(ctx.lhs, config);
+    let rhs_mon = localized_monitor_leaves(ctx.rhs, config);
+    let lhs_has_pks = !ctx.lhs.lowered().partition_keys().is_empty()
+        || ctx
+            .universe
+            .side_partition_keys
+            .first()
+            .is_some_and(|p| !p.is_empty());
+    let rhs_has_pks = !ctx.rhs.lowered().partition_keys().is_empty()
+        || ctx
+            .universe
+            .side_partition_keys
+            .get(1)
+            .is_some_and(|p| !p.is_empty());
+    let Ok(compiled) = compile_conditions_to_monitor_with_partition_keys(
+        &[lhs_mon.as_slice(), rhs_mon.as_slice()],
+        ctx.universe,
+        &[lhs_has_pks, rhs_has_pks],
+        config,
+    ) else {
+        return Ok(None);
+    };
+
+    let mut base_em = SmtEmitter::new(0);
+    add_root_value_queries(
+        ctx.lhs_plan,
+        ctx.lhs_index,
+        ctx.literal_entities,
+        &mut base_em,
+    );
+    let lhs_bridge = CedarBridge::build(ctx.lhs_plan, ctx.lhs_index, &mut base_em);
+    let rhs_bridge = CedarBridge::build(ctx.rhs_plan, ctx.rhs_index, &mut base_em);
+    emit_dual_side_cedar_bridge(
+        ctx.lhs_env,
+        ctx.lhs_plan,
+        ctx.lhs_index,
+        &lhs_bridge,
+        ctx.rhs_env,
+        ctx.rhs_plan,
+        ctx.rhs_index,
+        &rhs_bridge,
+        ctx.literal_entities,
+        &mut base_em,
+    );
+    encode_tier1_over_approx_with_universe(
+        &[(ctx.lhs, &lhs_bridge), (ctx.rhs, &rhs_bridge)],
+        Some(ctx.universe),
+        schedule,
+        config,
+        &mut base_em,
+    );
+    let bindings = emit_provider_constraints(
+        &[
+            (ctx.lhs, &lhs_bridge, ctx.lhs_index),
+            (ctx.rhs, &rhs_bridge, ctx.rhs_index),
+        ],
+        None,
+        config,
+        &mut base_em,
+    );
+    base_em.assert(dual_effective_relation_assert(
+        ctx.kind,
+        ctx.lhs_dec_smt,
+        ctx.rhs_dec_smt,
+        &bindings,
+    ));
+    if !base_em.unsupported_reasons.is_empty() {
+        return Ok(Some(CheckOutcome::Unknown {
+            reason: format!(
+                "保守回退（存在暂不支持的符号类型或表达式）: {}",
+                base_em.unsupported_reasons.join("; ")
+            ),
+        }));
+    }
+
+    let mut seen_queries: BTreeSet<String> = base_em.value_queries.iter().cloned().collect();
+    let mut leaf_bindings: Vec<(String, usize)> = Vec::new();
+    for (side_idx, bridge) in [&lhs_bridge, &rhs_bridge].into_iter().enumerate() {
+        if let Some(node_map) = compiled.leaf_node_map.get(side_idx) {
+            for (leaf_id, smt_name) in &bridge.leaf_smt {
+                if let Some(&node_idx) = node_map.get(leaf_id) {
+                    leaf_bindings.push((smt_name.clone(), node_idx));
+                    if seen_queries.insert(smt_name.clone()) {
+                        base_em.query_value(smt_name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut base_script =
+        String::with_capacity(ctx.combined_prefix.len() + base_em.lines.len() * 64);
+    base_script.push_str(ctx.combined_prefix);
+    for line in &base_em.lines {
+        base_script.push_str(line);
+        base_script.push('\n');
+    }
+
+    let scope_key = CoreScopeKey {
+        policy_fingerprint: compute_fingerprint(&[ctx.combined_prefix]),
+        env: ctx.lhs_env.env_summary().clone(),
+        effective_domain: effective_symbolic_domain(config.domain),
+        clock: config.clock,
+        mirror: config.mirror,
+        decision_mode: config.decision_mode,
+        engine_mode: config.engine_mode,
+        max_phys_history: config.tier2.max_phys_history,
+        schedule,
+        provider_tier,
+        platform_contract: config.tier2.platform_contract.clone(),
+        comparison_kind: Some(ctx.kind),
+        pointwise_digest: 0,
+        compile_pure_rhai: config.tier2.compile_pure_rhai,
+    };
+
+    let leaf_hints =
+        extract_monitor_leaf_hints(&[lhs_mon.as_slice(), rhs_mon.as_slice()], ctx.universe);
+    let mut session = EnvIncrementalSession::new(proc_cfg.clone(), scope_key.clone(), base_script);
+    let search_cfg = MonitorSearchConfig::default();
+    let pref_search_cfg = MonitorSearchConfig {
+        verify_unsat_invariant: false,
+        ..search_cfg
+    };
+    let zone_graph =
+        MonitorZoneGraph::build(&compiled.program, &compiled.alphabet, &search_cfg).ok();
+    let value_queries = base_em.value_queries;
+    let vs = ctx.lhs.augmented_schema().as_ref();
+
+    for _ in 0..CLOCK_MONITOR_CEGAR_MAX_ITERS {
+        let step_res = session
+            .check_scoped(&[], &[], &value_queries, true, CoreValidity::Unbounded)
+            .await?;
+        match step_res {
+            IncrementalCheckResult::Unsat { .. } => {
+                session.close().await;
+                return Ok(Some(CheckOutcome::Proved {
+                    scope: make_scope(
+                        config,
+                        provider_tier,
+                        TierLevel::Tier2ExactDecidable,
+                        schedule,
+                        bound_cert,
+                    ),
+                }));
+            }
+            IncrementalCheckResult::Unknown { reason } => {
+                session.close().await;
+                return Ok(Some(CheckOutcome::Unknown { reason }));
+            }
+            IncrementalCheckResult::Sat {
+                raw_model,
+                extracted_values,
+                ..
+            } => {
+                let map = values_to_map(&extracted_values);
+                let mut cand_assign = Vec::with_capacity(leaf_bindings.len());
+                let mut blocked_lits = Vec::with_capacity(leaf_bindings.len());
+                let mut clause_lits = Vec::with_capacity(leaf_bindings.len());
+                for (smt_name, node_idx) in &leaf_bindings {
+                    let val = match map.get(smt_name).map(String::as_str).map(str::trim) {
+                        Some("true") => true,
+                        Some("false") => false,
+                        _ => {
+                            session.close().await;
+                            return Ok(None);
+                        }
+                    };
+                    cand_assign.push((*node_idx, val));
+                    if val {
+                        blocked_lits.push(smt_name.clone());
+                        clause_lits.push(format!("(not {smt_name})"));
+                    } else {
+                        blocked_lits.push(format!("(not {smt_name})"));
+                        clause_lits.push(smt_name.clone());
+                    }
+                }
+
+                let active_set: BTreeSet<String> = blocked_lits.iter().cloned().collect();
+                if session.core_cache().is_assignment_blocked(
+                    &scope_key,
+                    &active_set,
+                    CoreValidity::Unbounded,
+                ) {
+                    session.close().await;
+                    return Ok(None);
+                }
+
+                let cedar = decode_cedar_state(
+                    &raw_model,
+                    &map,
+                    ctx.lhs_plan,
+                    ctx.lhs_index,
+                    ctx.literal_entities,
+                    ctx.lhs,
+                    ctx.lhs_env,
+                )?;
+
+                let pref_res = run_monitor_terminal_check(
+                    zone_graph.as_ref(),
+                    &compiled,
+                    &|letter_id, vis_mask, vals| {
+                        is_valid_terminal_letter(&compiled, ctx.universe, 2, letter_id, vis_mask)
+                            && monitor_outputs_match(&cand_assign, vals)
+                            && compiled.alphabet.get(letter_id).is_some_and(|l| {
+                                terminal_letter_matches_cedar(
+                                    l,
+                                    &compiled,
+                                    &leaf_hints,
+                                    &cedar,
+                                    ctx.universe,
+                                    vs,
+                                )
+                            })
+                    },
+                    &pref_search_cfg,
+                );
+
+                let (segments, total_events, terminal_matched_cedar) = match pref_res {
+                    MonitorSearchResult::Reachable {
+                        segments,
+                        total_events,
+                        ..
+                    } => (segments, total_events, true),
+                    _ => {
+                        match run_monitor_terminal_check(
+                            zone_graph.as_ref(),
+                            &compiled,
+                            &|letter_id, vis_mask, vals| {
+                                is_valid_terminal_letter(
+                                    &compiled,
+                                    ctx.universe,
+                                    2,
+                                    letter_id,
+                                    vis_mask,
+                                ) && monitor_outputs_match(&cand_assign, vals)
+                            },
+                            &search_cfg,
+                        ) {
+                            MonitorSearchResult::Unreachable {
+                                inductive_verified, ..
+                            } => {
+                                if !inductive_verified {
+                                    session.close().await;
+                                    return Ok(None);
+                                }
+                                session.core_cache_mut().insert_core(
+                                    scope_key.clone(),
+                                    blocked_lits,
+                                    CoreValidity::Unbounded,
+                                );
+                                let refs: Vec<&str> =
+                                    clause_lits.iter().map(String::as_str).collect();
+                                let blocking_clause = smt_or_many(&refs);
+                                session.add_global_lemma(blocking_clause).await?;
+                                continue;
+                            }
+                            MonitorSearchResult::ResourceCapped { .. } => {
+                                session.close().await;
+                                return Ok(None);
+                            }
+                            MonitorSearchResult::Reachable {
+                                segments,
+                                total_events,
+                                ..
+                            } => (segments, total_events, false),
+                        }
+                    }
+                };
+
+                if total_events.saturating_sub(1) > u128::from(config.tier2.max_phys_history) {
+                    session.close().await;
+                    return Ok(None);
+                }
+
+                match expand_witness_path(&segments, config.replay_budget.max_replay_events) {
+                    ExpandedPath::OverBudget {
+                        total_events: req_len,
+                        summary,
+                    } => {
+                        session.close().await;
+                        if !terminal_matched_cedar {
+                            return Ok(Some(CheckOutcome::Unknown {
+                                reason: format!(
+                                    "时钟监视器超预算候选路径来自无末端镜像约束的回退搜索，无法确认与当前 Cedar 请求一致，保守降级 Unknown: {summary}"
+                                ),
+                            }));
+                        }
+                        if !provider_tier_is_exact(provider_tier) {
+                            return Ok(Some(CheckOutcome::Unknown {
+                                reason: format!(
+                                    "ProviderModelTier::{provider_tier:?} 时钟监视器候选路径超过重放预算且未经原生 Rhai 复核，保守降级 Unknown: {summary}"
+                                ),
+                            }));
+                        }
+                        return Ok(Some(CheckOutcome::SymbolicSat {
+                            scope: make_scope(
+                                config,
+                                provider_tier,
+                                TierLevel::Tier2ExactDecidable,
+                                schedule,
+                                bound_cert,
+                            ),
+                            required_len: req_len,
+                            reason: summary,
+                            witness: Some(make_over_budget_witness(
+                                req_len,
+                                config.replay_budget.max_replay_events,
+                                schedule,
+                                &cedar,
+                            )),
+                        }));
+                    }
+                    ExpandedPath::Exact(steps) => {
+                        let Ok(events) = materialize_clock_monitor_to_events(
+                            &compiled,
+                            &leaf_hints,
+                            &steps,
+                            &cedar,
+                            ctx.universe,
+                            vs,
+                            config,
+                        ) else {
+                            session.close().await;
+                            return Ok(None);
+                        };
+                        session.record_replay();
+                        let res = replay_dual_side(
+                            ctx.lhs,
+                            ctx.rhs,
+                            ctx.kind,
+                            schedule,
+                            provider_tier,
+                            &events,
+                            config,
+                        );
+                        session.close().await;
+                        match res {
+                            Ok(outcome) => return Ok(Some(outcome)),
+                            Err(Error::ReplayMismatch { .. }) => return Ok(None),
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    session.close().await;
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1054,7 +6360,7 @@ async fn solve_dual_tier2_widening(
     proxy: &mut JoinedProxySolver,
     ctx: &DualSideCtx<'_>,
     stages: &[usize],
-    kind: ComparisonKind,
+    bound_cert: Option<BoundCertificate>,
     schedule: DeploymentSchedule,
     provider_tier: ProviderModelTier,
     config: &AnalysisConfig,
@@ -1064,7 +6370,9 @@ async fn solve_dual_tier2_widening(
         match res {
             ProxyCheckResult::Unsat { .. } => continue,
             ProxyCheckResult::Unknown { reason } => return Ok(CheckOutcome::Unknown { reason }),
-            ProxyCheckResult::Sat { extracted_values, .. } => {
+            ProxyCheckResult::Sat {
+                extracted_values, ..
+            } => {
                 let mut map = values_to_map(&extracted_values);
                 let mut raw_model = proxy.last_raw_model().unwrap_or("").to_string();
                 let mut used_meta = meta;
@@ -1109,11 +6417,21 @@ async fn solve_dual_tier2_widening(
                         required_len,
                         witness,
                     } => {
+                        if !provider_tier_is_exact(provider_tier) {
+                            return Ok(CheckOutcome::Unknown {
+                                reason: format!(
+                                    "ProviderModelTier::{provider_tier:?} 双侧 Tier-2 模型总历史事件数 ({required_len}) 超过 replay_budget.max_replay_events={} 且未经原生 Rhai 复核，保守降级 Unknown",
+                                    config.replay_budget.max_replay_events
+                                ),
+                            });
+                        }
                         return Ok(CheckOutcome::SymbolicSat {
-                            scope: ProofScope::from_config(
+                            scope: make_scope(
                                 config,
                                 provider_tier,
                                 TierLevel::Tier2ExactDecidable,
+                                schedule,
+                                bound_cert,
                             ),
                             required_len,
                             reason: format!(
@@ -1127,7 +6445,7 @@ async fn solve_dual_tier2_widening(
                         return replay_dual_side(
                             ctx.lhs,
                             ctx.rhs,
-                            kind,
+                            ctx.kind,
                             schedule,
                             provider_tier,
                             &events,
@@ -1139,7 +6457,13 @@ async fn solve_dual_tier2_widening(
         }
     }
     Ok(CheckOutcome::Proved {
-        scope: ProofScope::from_config(config, provider_tier, TierLevel::Tier2ExactDecidable),
+        scope: make_scope(
+            config,
+            provider_tier,
+            TierLevel::Tier2ExactDecidable,
+            schedule,
+            bound_cert,
+        ),
     })
 }
 
@@ -1167,7 +6491,6 @@ async fn run_dual_tier2_stage(
         ctx.literal_entities,
         &mut em,
     );
-    em.assert(ctx.relation_assert.to_string());
     let meta = encode_tier2_flat_multiplicity(
         &[(ctx.lhs, &lhs_bridge), (ctx.rhs, &rhs_bridge)],
         ctx.universe,
@@ -1176,13 +6499,21 @@ async fn run_dual_tier2_stage(
         config,
         &mut em,
     );
-    emit_provider_euf_congruence(
+    let bindings = emit_provider_constraints(
         &[
             (ctx.lhs, &lhs_bridge, ctx.lhs_index),
             (ctx.rhs, &rhs_bridge, ctx.rhs_index),
         ],
+        None,
+        config,
         &mut em,
     );
+    em.assert(dual_effective_relation_assert(
+        ctx.kind,
+        ctx.lhs_dec_smt,
+        ctx.rhs_dec_smt,
+        &bindings,
+    ));
     if !em.unsupported_reasons.is_empty() {
         return Ok((
             ProxyCheckResult::Unknown {
@@ -1206,7 +6537,7 @@ async fn solve_dual_tier3_or_pure(
     ctx: &DualSideCtx<'_>,
     history_k: Option<usize>,
     tier_used: TierLevel,
-    kind: ComparisonKind,
+    bound_cert: Option<BoundCertificate>,
     schedule: DeploymentSchedule,
     provider_tier: ProviderModelTier,
     config: &AnalysisConfig,
@@ -1228,7 +6559,6 @@ async fn solve_dual_tier3_or_pure(
         ctx.literal_entities,
         &mut em,
     );
-    em.assert(ctx.relation_assert.to_string());
     let meta = history_k.map(|k| {
         encode_tier3_bounded(
             &[(ctx.lhs, &lhs_bridge), (ctx.rhs, &rhs_bridge)],
@@ -1239,13 +6569,37 @@ async fn solve_dual_tier3_or_pure(
             &mut em,
         )
     });
-    emit_provider_euf_congruence(
+    if let Some(m) = &meta {
+        let slot_allowed = dual_platform_contract_slot_allowed(
+            ctx.lhs,
+            ctx.rhs,
+            ctx.universe,
+            m.slots.len(),
+            config,
+        );
+        emit_tier3_platform_contract_axioms(
+            m,
+            ctx.universe,
+            slot_allowed.as_deref(),
+            config,
+            &mut em,
+        );
+    }
+    let bindings = emit_provider_constraints(
         &[
             (ctx.lhs, &lhs_bridge, ctx.lhs_index),
             (ctx.rhs, &rhs_bridge, ctx.rhs_index),
         ],
+        None,
+        config,
         &mut em,
     );
+    em.assert(dual_effective_relation_assert(
+        ctx.kind,
+        ctx.lhs_dec_smt,
+        ctx.rhs_dec_smt,
+        &bindings,
+    ));
     if !em.unsupported_reasons.is_empty() {
         return Ok(CheckOutcome::Unknown {
             reason: format!(
@@ -1259,10 +6613,12 @@ async fn solve_dual_tier3_or_pure(
 
     match proxy.execute_raw_frame(ctx.combined_prefix, &frame).await? {
         ProxyCheckResult::Unsat { .. } => Ok(CheckOutcome::Proved {
-            scope: ProofScope::from_config(config, provider_tier, tier_used),
+            scope: make_scope(config, provider_tier, tier_used, schedule, bound_cert),
         }),
         ProxyCheckResult::Unknown { reason } => Ok(CheckOutcome::Unknown { reason }),
-        ProxyCheckResult::Sat { extracted_values, .. } => {
+        ProxyCheckResult::Sat {
+            extracted_values, ..
+        } => {
             let map = values_to_map(&extracted_values);
             let raw_model = proxy.last_raw_model().unwrap_or("");
             let cedar = decode_cedar_state(
@@ -1284,7 +6640,7 @@ async fn solve_dual_tier3_or_pure(
             replay_dual_side(
                 ctx.lhs,
                 ctx.rhs,
-                kind,
+                ctx.kind,
                 schedule,
                 provider_tier,
                 &events,
@@ -1339,7 +6695,7 @@ fn replay_dual_side(
                     });
                 }
                 return Err(Error::ReplayMismatch {
-                    step: events.len() - 1,
+                    step: events.len().saturating_sub(1),
                     detail: format!(
                         "check_equivalent 期望两侧裁决不同，实际均为 {}",
                         run.witness.verdicts[0].decision
@@ -1363,18 +6719,85 @@ fn replay_dual_side(
     }
 }
 
+fn tier_level_rank(tier: TierLevel) -> u8 {
+    match tier {
+        TierLevel::Tier0ZeroHistory => 0,
+        TierLevel::Tier1AbstractOver => 1,
+        TierLevel::Tier2ExactDecidable => 2,
+        TierLevel::Tier3BoundedK(_) => 3,
+    }
+}
+
 /// 跨全部分支 `RequestEnv` 聚合单策略查询结果。
 fn merge_env_proved_scope(current: Option<ProofScope>, next: ProofScope) -> ProofScope {
     match current {
         None => next,
         Some(mut prev) => {
-            if next.tier_used > prev.tier_used {
-                prev.tier_used = next.tier_used;
-                prev.history_bound = next.history_bound;
+            match (prev.tier_used, next.tier_used) {
+                (TierLevel::Tier3BoundedK(k1), TierLevel::Tier3BoundedK(k2)) => {
+                    let k = k1.min(k2);
+                    prev.tier_used = TierLevel::Tier3BoundedK(k);
+                    prev.history_bound = Some(k);
+                    prev.max_phys_history = None;
+                    if k2 < k1 || prev.bound_certificate.is_none() {
+                        prev.bound_certificate = next.bound_certificate;
+                    }
+                }
+                (pt, nt) if tier_level_rank(nt) > tier_level_rank(pt) => {
+                    let prev_max_phys = prev.max_phys_history;
+                    prev.tier_used = nt;
+                    prev.history_bound = next.history_bound;
+                    prev.max_phys_history = match nt {
+                        TierLevel::Tier3BoundedK(_) | TierLevel::Tier0ZeroHistory => {
+                            next.max_phys_history
+                        }
+                        TierLevel::Tier1AbstractOver | TierLevel::Tier2ExactDecidable => {
+                            match (prev_max_phys, next.max_phys_history) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (a, b) => a.or(b),
+                            }
+                        }
+                    };
+                    prev.bound_certificate = next.bound_certificate;
+                }
+                (pt, nt) if tier_level_rank(nt) == tier_level_rank(pt) => {
+                    prev.history_bound = match (prev.history_bound, next.history_bound) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    prev.max_phys_history = match (prev.max_phys_history, next.max_phys_history) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    if prev.bound_certificate.is_none() {
+                        prev.bound_certificate = next.bound_certificate;
+                    }
+                }
+                _ => {
+                    if matches!(
+                        prev.tier_used,
+                        TierLevel::Tier1AbstractOver | TierLevel::Tier2ExactDecidable
+                    ) {
+                        prev.max_phys_history = match (prev.max_phys_history, next.max_phys_history)
+                        {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                    }
+                }
             }
-            if next.provider_tier == ProviderModelTier::UninterpretedCongruence {
-                prev.provider_tier = ProviderModelTier::UninterpretedCongruence;
-            }
+            prev.requested_domain = prev.requested_domain.or(next.requested_domain);
+            prev.provider_tier = combine_provider_tiers(prev.provider_tier, next.provider_tier);
+            prev.platform_contract
+                .require_response_after_allowed_request |= next
+                .platform_contract
+                .require_response_after_allowed_request;
+            prev.platform_contract
+                .require_at_most_one_outcome_per_request |= next
+                .platform_contract
+                .require_at_most_one_outcome_per_request;
+            prev.platform_contract.require_unique_request_key |=
+                next.platform_contract.require_unique_request_key;
             prev
         }
     }
@@ -1385,6 +6808,7 @@ pub async fn check_never_errors_impl(
     config: &AnalysisConfig,
 ) -> Result<CheckOutcome> {
     config.validate()?;
+    let polarities = all_leaves_bipolar(bundle.executable_leaves());
     let mut best_scope = None;
     let mut fallback: Option<CheckOutcome> = None;
     for env_bundle in bundle.envs() {
@@ -1395,8 +6819,26 @@ pub async fn check_never_errors_impl(
             expect_error: true,
             expected_leaves: BTreeMap::new(),
         };
-        match solve_env_custom_query(bundle, env_bundle, &q, config).await? {
+        let (outcome, _) =
+            solve_env_custom_query_internal(bundle, env_bundle, &q, &[], &polarities, true, config)
+                .await?;
+        match outcome {
             CheckOutcome::Proved { scope } => {
+                if bundle_env_has_fallible_non_opt_provider(bundle, env_bundle, config)
+                    && let Some(err_out) =
+                        check_provider_error_reachable(bundle, env_bundle, None, true, config)
+                            .await?
+                {
+                    match err_out {
+                        c @ CheckOutcome::Counterexample { .. } => return Ok(c),
+                        other => {
+                            if fallback.is_none() {
+                                fallback = Some(other);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 best_scope = Some(merge_env_proved_scope(best_scope, scope));
             }
             c @ CheckOutcome::Counterexample { .. } => return Ok(c),
@@ -1412,7 +6854,13 @@ pub async fn check_never_errors_impl(
     }
     Ok(CheckOutcome::Proved {
         scope: best_scope.unwrap_or_else(|| {
-            ProofScope::from_config(config, ProviderModelTier::None, TierLevel::Tier0ZeroHistory)
+            make_scope(
+                config,
+                ProviderModelTier::None,
+                TierLevel::Tier0ZeroHistory,
+                DeploymentSchedule::ColdStart,
+                Some(BoundCertificate::ZeroHistory),
+            )
         }),
     })
 }
@@ -1422,6 +6870,7 @@ pub async fn check_always_allows_impl(
     config: &AnalysisConfig,
 ) -> Result<CheckOutcome> {
     config.validate()?;
+    let polarities = scan_bundle_leaf_polarities(bundle, true);
     let mut best_scope = None;
     let mut fallback: Option<CheckOutcome> = None;
     for env_bundle in bundle.envs() {
@@ -1433,8 +6882,31 @@ pub async fn check_always_allows_impl(
             expect_error: false,
             expected_leaves: BTreeMap::new(),
         };
-        match solve_env_custom_query(bundle, env_bundle, &q, config).await? {
+        let (outcome, _) =
+            solve_env_custom_query_internal(bundle, env_bundle, &q, &[], &polarities, true, config)
+                .await?;
+        match outcome {
             CheckOutcome::Proved { scope } => {
+                if bundle_env_has_fallible_non_opt_provider(bundle, env_bundle, config)
+                    && let Some(err_out) = check_provider_error_reachable(
+                        bundle,
+                        env_bundle,
+                        Some(DecisionKind::Deny),
+                        false,
+                        config,
+                    )
+                    .await?
+                {
+                    match err_out {
+                        c @ CheckOutcome::Counterexample { .. } => return Ok(c),
+                        other => {
+                            if fallback.is_none() {
+                                fallback = Some(other);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 best_scope = Some(merge_env_proved_scope(best_scope, scope));
             }
             c @ CheckOutcome::Counterexample { .. } => return Ok(c),
@@ -1450,7 +6922,13 @@ pub async fn check_always_allows_impl(
     }
     Ok(CheckOutcome::Proved {
         scope: best_scope.unwrap_or_else(|| {
-            ProofScope::from_config(config, ProviderModelTier::None, TierLevel::Tier0ZeroHistory)
+            make_scope(
+                config,
+                ProviderModelTier::None,
+                TierLevel::Tier0ZeroHistory,
+                DeploymentSchedule::ColdStart,
+                Some(BoundCertificate::ZeroHistory),
+            )
         }),
     })
 }
@@ -1460,6 +6938,7 @@ pub async fn check_always_denies_impl(
     config: &AnalysisConfig,
 ) -> Result<CheckOutcome> {
     config.validate()?;
+    let polarities = scan_bundle_leaf_polarities(bundle, false);
     let mut best_scope = None;
     let mut fallback: Option<CheckOutcome> = None;
     for env_bundle in bundle.envs() {
@@ -1471,7 +6950,17 @@ pub async fn check_always_denies_impl(
             expect_error: false,
             expected_leaves: BTreeMap::new(),
         };
-        match solve_env_custom_query(bundle, env_bundle, &q, config).await? {
+        let (outcome, _) = solve_env_custom_query_internal(
+            bundle,
+            env_bundle,
+            &q,
+            &[],
+            &polarities,
+            false,
+            config,
+        )
+        .await?;
+        match outcome {
             CheckOutcome::Proved { scope } => {
                 best_scope = Some(merge_env_proved_scope(best_scope, scope));
             }
@@ -1488,7 +6977,13 @@ pub async fn check_always_denies_impl(
     }
     Ok(CheckOutcome::Proved {
         scope: best_scope.unwrap_or_else(|| {
-            ProofScope::from_config(config, ProviderModelTier::None, TierLevel::Tier0ZeroHistory)
+            make_scope(
+                config,
+                ProviderModelTier::None,
+                TierLevel::Tier0ZeroHistory,
+                DeploymentSchedule::ColdStart,
+                Some(BoundCertificate::ZeroHistory),
+            )
         }),
     })
 }
@@ -1507,10 +7002,13 @@ pub async fn check_temporal_satisfiable_impl(
         .find(|p| AsRef::<str>::as_ref(p.id()) == rule_id)
         .ok_or_else(|| Error::InvalidArgs(format!("策略集中不存在规则 `{rule_id}`")))?;
     if !bundle.executable_leaves().iter().any(|l| l.id == leaf_id) {
-        return Err(Error::InvalidArgs(format!("策略集中不存在时序叶 `{leaf_id}`")));
+        return Err(Error::InvalidArgs(format!(
+            "策略集中不存在时序叶 `{leaf_id}`"
+        )));
     }
 
     let scope_policy = synthesize_scope_only_policy(target_policy)?;
+    let polarities = BTreeMap::from([(leaf_id.to_string(), LeafPolarity::pos())]);
     let mut best_scope = None;
     let mut fallback: Option<CheckOutcome> = None;
 
@@ -1528,10 +7026,12 @@ pub async fn check_temporal_satisfiable_impl(
         if slice.len() == 1 && slice[0] == Term::from(false) {
             best_scope = Some(merge_env_proved_scope(
                 best_scope,
-                ProofScope::from_config(
+                make_scope(
                     config,
-                    env_provider_tier(bundle, env_bundle),
+                    env_provider_tier(bundle, env_bundle, config),
                     TierLevel::Tier0ZeroHistory,
+                    DeploymentSchedule::ColdStart,
+                    Some(BoundCertificate::ZeroHistory),
                 ),
             ));
             continue;
@@ -1548,7 +7048,17 @@ pub async fn check_temporal_satisfiable_impl(
             expect_error: false,
             expected_leaves: BTreeMap::from([(leaf_id.to_string(), true)]),
         };
-        match solve_env_custom_query(bundle, env_bundle, &q, config).await? {
+        let (outcome, _) = solve_env_custom_query_internal(
+            bundle,
+            env_bundle,
+            &q,
+            &[],
+            &polarities,
+            false,
+            config,
+        )
+        .await?;
+        match outcome {
             CheckOutcome::Proved { scope } => {
                 best_scope = Some(merge_env_proved_scope(best_scope, scope));
             }
@@ -1566,7 +7076,13 @@ pub async fn check_temporal_satisfiable_impl(
     }
     Ok(CheckOutcome::Proved {
         scope: best_scope.unwrap_or_else(|| {
-            ProofScope::from_config(config, ProviderModelTier::None, TierLevel::Tier0ZeroHistory)
+            make_scope(
+                config,
+                ProviderModelTier::None,
+                TierLevel::Tier0ZeroHistory,
+                DeploymentSchedule::ColdStart,
+                Some(BoundCertificate::ZeroHistory),
+            )
         }),
     })
 }
@@ -1607,4 +7123,906 @@ fn expr_references_leaf(expr: &Expr, leaf_id: &str) -> bool {
                     && attr.as_str() == leaf_id
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder::tier3::Tier3SlotVars;
+    use crate::encoder::{SymEventSlot, SymFieldVar};
+    use crate::session::PlatformContractConfig;
+    use dogwood_language::{PolicySchema, ProviderDeclarations, ServiceSchema};
+
+    const TEST_SCHEMA: &str = r#"
+        namespace Demo {
+            entity Agent;
+            entity Account;
+            action "Call" appliesTo {
+                principal: [Agent],
+                resource: [Account],
+                context: {
+                    input: {
+                        amount: Long,
+                    },
+                },
+            };
+            action "Transfer" appliesTo {
+                principal: [Agent],
+                resource: [Account],
+                context: {
+                    input: {
+                        amount: Long,
+                    },
+                },
+            };
+        }
+    "#;
+
+    fn make_sig(
+        id: usize,
+        action: &str,
+        kind: &str,
+        is_decision: bool,
+        has_rk: bool,
+    ) -> EventSigInfo {
+        let mut fields = BTreeMap::new();
+        if has_rk {
+            fields.insert(vec!["requestId".to_string()], (TemporalSort::String, false));
+        }
+        fields.insert(vec!["allowed".to_string()], (TemporalSort::Bool, false));
+        EventSigInfo {
+            id,
+            namespace: vec!["Demo".to_string(), "Action".to_string()],
+            action: action.to_string(),
+            kind: kind.to_string(),
+            is_decision,
+            fields,
+            side_valid: vec![true],
+            side_pins: vec![Vec::new()],
+            dynamic_any_fields: BTreeSet::new(),
+            side_required_fields: BTreeMap::new(),
+            side_field_sorts: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn s10_denied_request_blocks_response_under_platform_contract() {
+        let mut cfg = AnalysisConfig {
+            max_history_k: 3,
+            ..AnalysisConfig::default()
+        };
+        cfg.tier2.platform_contract = PlatformContractConfig::all_enabled();
+        let svc = ServiceSchema::defaults();
+        let pol = PolicySchema::from_cedarschema_str(TEST_SCHEMA).expect("schema parse");
+        // `Call::request` has NO permit rules (always denied); `Transfer` only permits after `Call::response`.
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { temporal { formerly within 10m Demo::Action::"Call"::response{} } };
+            "#,
+            &svc,
+            &pol,
+            &cfg,
+        )
+        .expect("bundle compile");
+
+        let outcome = check_always_denies_impl(&bundle, &cfg)
+            .await
+            .expect("check_always_denies");
+        assert!(
+            matches!(
+                outcome,
+                CheckOutcome::Proved {
+                    scope: ProofScope {
+                        tier_used: TierLevel::Tier3BoundedK(3),
+                        ..
+                    }
+                }
+            ),
+            "denied Call::request must prevent Call::response under platform contract, got {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s10_static_request_decision_enforces_input_predicate() {
+        let mut cfg = AnalysisConfig {
+            max_history_k: 3,
+            ..AnalysisConfig::default()
+        };
+        cfg.tier2.platform_contract = PlatformContractConfig::all_enabled();
+        let svc = ServiceSchema::defaults();
+        let pol = PolicySchema::from_cedarschema_str(TEST_SCHEMA).expect("schema parse");
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Call", resource is Demo::Account)
+            when { context.input.amount <= 10 };
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { temporal { formerly within 10m Demo::Action::"Call"::response{ input.amount: 50 } } };
+            "#,
+            &svc,
+            &pol,
+            &cfg,
+        )
+        .expect("bundle compile");
+
+        let transfer_env = bundle
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .expect("Transfer env");
+        let q = CustomEnvQuery {
+            target_terms: vec![transfer_env.decision_term(cfg.decision_mode).clone()],
+            mode: EnvQueryMode::ExactOrBounded,
+            expected_decision: Some(DecisionKind::Allow),
+            expect_error: false,
+            expected_leaves: BTreeMap::new(),
+        };
+        let outcome = solve_env_custom_query(&bundle, transfer_env, &q, &cfg)
+            .await
+            .expect("solve");
+        assert!(
+            matches!(outcome, CheckOutcome::Proved { .. }),
+            "Call::response(50) cannot follow Call::request permitted only for amount <= 10, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn s10_emit_axioms_enforces_same_action_on_error_and_rejects_missing_allowed_or_key() {
+        let mut cfg = AnalysisConfig::default();
+        cfg.tier2.platform_contract = PlatformContractConfig::all_enabled();
+
+        let rk_path = vec!["requestId".to_string()];
+        let allowed_path = vec!["allowed".to_string()];
+        let mut tracked_fields = BTreeMap::new();
+        tracked_fields.insert(rk_path.clone(), TemporalSort::String);
+        tracked_fields.insert(allowed_path.clone(), TemporalSort::Bool);
+
+        let universe = EventUniverse {
+            signatures: vec![
+                make_sig(0, "Read", "request", true, true),
+                make_sig(1, "Delete", "error", false, true),
+            ],
+            tracked_fields,
+            current_decision_sigs: vec![0],
+            side_partition_keys: vec![Vec::new()],
+            side_unlogged_isolation: vec![false],
+            enum_entities: BTreeMap::new(),
+            side_enum_entities: BTreeMap::new(),
+        };
+
+        let make_slot = |sig_id: usize, rk_pres: &str, rk_val: &str| {
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                rk_path.clone(),
+                SymFieldVar {
+                    sort: TemporalSort::String,
+                    pres_var: rk_pres.to_string(),
+                    val_var: rk_val.to_string(),
+                    ty_var: None,
+                },
+            );
+            fields.insert(
+                allowed_path.clone(),
+                SymFieldVar {
+                    sort: TemporalSort::Bool,
+                    pres_var: "true".to_string(),
+                    val_var: "true".to_string(),
+                    ty_var: None,
+                },
+            );
+            Tier3SlotVars {
+                active_var: "true".to_string(),
+                ts_var: "0".to_string(),
+                event_slot: SymEventSlot {
+                    sig_var: format!("sig_{sig_id}"),
+                    fixed_sig: Some(sig_id),
+                    fields,
+                },
+            }
+        };
+
+        let meta = Tier3EncodedMeta {
+            slots: vec![
+                make_slot(0, "p0", "\"rk-1\""),
+                make_slot(1, "p1", "\"rk-1\""),
+            ],
+        };
+
+        // (a) `slot_allowed_smt == None` must note unsupported and ignore unrelated logged `allowed` field.
+        let mut em_none = SmtEmitter::new(0);
+        emit_tier3_platform_contract_axioms(&meta, &universe, None, &cfg, &mut em_none);
+        assert!(
+            em_none
+                .unsupported_reasons
+                .iter()
+                .any(|r| r.contains("prior request policy decisions not encoded")),
+            "expected unsupported note when slot_allowed_smt is None, got {:?}",
+            em_none.unsupported_reasons
+        );
+
+        // (b) `Delete::error` cannot match `Read::request` even with equal `requestId`.
+        let mut em_err = SmtEmitter::new(1);
+        let allowed = vec!["false".to_string(), "false".to_string()];
+        emit_tier3_platform_contract_axioms(&meta, &universe, Some(&allowed), &cfg, &mut em_err);
+        assert!(em_err.unsupported_reasons.is_empty());
+        assert!(
+            em_err.lines.iter().any(|l| l == "(assert false)"),
+            "expected same_action on is_error to refute Read::request -> Delete::error, lines={:?}",
+            em_err.lines
+        );
+
+        // (c) Slot with absent request-key (`pres_var == "false"`) must note unsupported.
+        let meta_absent_rk = Tier3EncodedMeta {
+            slots: vec![
+                make_slot(0, "false", "\"rk-1\""),
+                make_slot(1, "p1", "\"rk-1\""),
+            ],
+        };
+        let mut em_rk = SmtEmitter::new(2);
+        emit_tier3_platform_contract_axioms(
+            &meta_absent_rk,
+            &universe,
+            Some(&allowed),
+            &cfg,
+            &mut em_rk,
+        );
+        assert!(
+            !em_rk.unsupported_reasons.is_empty(),
+            "expected unsupported note when request-key pres_var is false"
+        );
+    }
+
+    #[tokio::test]
+    async fn s11_fallible_compiled_rhai_expected_decision_none_no_replay_mismatch() {
+        let schema_src = r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: {
+                        input: {
+                            d: Long,
+                            y: Long,
+                        },
+                    },
+                };
+            }
+        "#;
+        let decls = ProviderDeclarations::from_json(
+            r#"{
+                "availableProviders": {
+                    "Risk::Div": {
+                        "argumentTypes": [{ "paramType": "integer" }],
+                        "outputType": { "paramType": "integer" },
+                        "implementation": { "kind": "rhai", "script": "fn evaluate(d) { 100 / d }" }
+                    }
+                }
+            }"#,
+        )
+        .expect("provider decls");
+        let svc = ServiceSchema::builder()
+            .providers(decls)
+            .build()
+            .expect("service schema");
+        let pol = PolicySchema::from_cedarschema_str(schema_src).expect("policy schema");
+        let cfg = AnalysisConfig::default();
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { Risk::Div(context.input.d) >= 1 && context.input.y == 1 };
+            "#,
+            &svc,
+            &pol,
+            &cfg,
+        )
+        .expect("bundle compile");
+        let env_b = &bundle.envs()[0];
+        assert_eq!(
+            env_provider_tier(&bundle, env_b, &cfg),
+            ProviderModelTier::ExactKnown
+        );
+
+        let y_eq_1_pol = Policy::parse(
+            None,
+            r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account) when { context.input.y == 1 };"#,
+        )
+        .expect("parse y==1");
+        let y_eq_1 = bundle
+            .compile_policy_match_term(&y_eq_1_pol, env_b.env())
+            .expect("compile y==1");
+        let q = CustomEnvQuery {
+            target_terms: vec![y_eq_1],
+            mode: EnvQueryMode::ZeroHistory,
+            expected_decision: None,
+            expect_error: false,
+            expected_leaves: BTreeMap::new(),
+        };
+        let outcome = solve_env_custom_query(&bundle, env_b, &q, &cfg)
+            .await
+            .expect("must not fail with ReplayMismatch on d == 0");
+        assert!(
+            matches!(outcome, CheckOutcome::Counterexample { .. }),
+            "expected replayed Counterexample avoiding d == 0, got {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s11_uncompiled_fallible_rhai_blocks_erroring_input_via_cegar() {
+        let schema_src = r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: {
+                        input: {
+                            d: Long,
+                        },
+                    },
+                };
+            }
+        "#;
+        let decls = ProviderDeclarations::from_json(
+            r#"{
+                "availableProviders": {
+                    "Risk::Div": {
+                        "argumentTypes": [{ "paramType": "integer" }],
+                        "outputType": { "paramType": "integer" },
+                        "implementation": { "kind": "rhai", "script": "fn evaluate(d) { 100 / d }" }
+                    }
+                }
+            }"#,
+        )
+        .expect("provider decls");
+        let svc = ServiceSchema::builder()
+            .providers(decls)
+            .build()
+            .expect("service schema");
+        let pol = PolicySchema::from_cedarschema_str(schema_src).expect("policy schema");
+        let mut cfg = AnalysisConfig::default();
+        cfg.tier2.compile_pure_rhai = false;
+        cfg.tier2.provider_cegar_max_rounds = 4;
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { Risk::Div(context.input.d) >= 1 };
+            "#,
+            &svc,
+            &pol,
+            &cfg,
+        )
+        .expect("bundle compile");
+        let env_b = &bundle.envs()[0];
+        let d_eq_0_pol = Policy::parse(
+            None,
+            r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account) when { context.input.d == 0 };"#,
+        )
+        .expect("parse d==0");
+        let d_eq_0 = bundle
+            .compile_policy_match_term(&d_eq_0_pol, env_b.env())
+            .expect("compile d==0");
+        let q = CustomEnvQuery {
+            target_terms: vec![env_b.decision_term(cfg.decision_mode).clone(), d_eq_0],
+            mode: EnvQueryMode::ZeroHistory,
+            expected_decision: Some(DecisionKind::Allow),
+            expect_error: false,
+            expected_leaves: BTreeMap::new(),
+        };
+        let outcome = solve_env_custom_query(&bundle, env_b, &q, &cfg)
+            .await
+            .expect("solve");
+        assert!(
+            matches!(
+                outcome,
+                CheckOutcome::Proved {
+                    scope: ProofScope {
+                        provider_tier: ProviderModelTier::PointRefined,
+                        ..
+                    }
+                }
+            ),
+            "CEGAR must block failing input d == 0 and prove PointRefined UNSAT, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn s15_provider_fields_same_eval_detects_enum_mismatch() {
+        let schema_src = r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { tag: String } },
+                };
+            }
+        "#;
+        let make_decls = |members: &str| {
+            ProviderDeclarations::from_json(&format!(
+                r#"{{
+                    "entityTypes": {{ "Guard::Level": {{ "enum": [{members}] }} }},
+                    "availableProviders": {{
+                        "Guard::Check": {{
+                            "argumentTypes": [{{ "paramType": "string" }}],
+                            "outputType": {{
+                                "paramType": "record",
+                                "fields": {{
+                                    "ok": {{ "paramType": "bool" }},
+                                    "level": {{ "paramType": "entity", "entityType": "Guard::Level" }}
+                                }},
+                                "required": ["ok", "level"]
+                            }},
+                            "implementation": {{ "kind": "rhai", "script": "fn evaluate(s) {{ #{{ ok: true, level: \"LOW\" }} }}" }}
+                        }}
+                    }}
+                }}"#
+            ))
+            .expect("provider decls")
+        };
+        let cfg = AnalysisConfig::default();
+        let pol = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let policy_src = r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { Guard::Check(context.input.tag).ok };
+        "#;
+        let svc_wide = ServiceSchema::builder()
+            .providers(make_decls("\"LOW\", \"HIGH\""))
+            .build()
+            .expect("wide svc");
+        let svc_narrow = ServiceSchema::builder()
+            .providers(make_decls("\"LOW\""))
+            .build()
+            .expect("narrow svc");
+        let b_wide =
+            CompiledDogwoodBundle::from_source(policy_src, &svc_wide, &pol, &cfg).expect("wide");
+        let b_narrow = CompiledDogwoodBundle::from_source(policy_src, &svc_narrow, &pol, &cfg)
+            .expect("narrow");
+        let pf_wide = b_wide
+            .lowered()
+            .provider_fields()
+            .next()
+            .expect("wide provider");
+        let pf_narrow = b_narrow
+            .lowered()
+            .provider_fields()
+            .next()
+            .expect("narrow provider");
+
+        assert!(provider_fields_same_eval(pf_wide, pf_wide));
+        assert!(
+            !provider_fields_same_eval(pf_wide, pf_narrow),
+            "narrowed enum entity_types must not compare equal"
+        );
+
+        let mut renamed = pf_wide.clone();
+        renamed
+            .entity_type_names
+            .insert("Guard::Level".to_string(), "Other::Guard_Level".to_string());
+        assert!(
+            !provider_fields_same_eval(pf_wide, &renamed),
+            "divergent entity_type_names must not compare equal"
+        );
+    }
+
+    #[tokio::test]
+    async fn s19_over_budget_downgrades_to_unknown_under_inexact_provider_tiers() {
+        assert!(provider_tier_is_exact(ProviderModelTier::None));
+        assert!(provider_tier_is_exact(ProviderModelTier::ExactKnown));
+        assert!(!provider_tier_is_exact(
+            ProviderModelTier::UninterpretedCongruence
+        ));
+        assert!(!provider_tier_is_exact(ProviderModelTier::PointRefined));
+        assert!(!provider_tier_is_exact(
+            ProviderModelTier::ContractOverApprox
+        ));
+
+        let decls = ProviderDeclarations::from_json(
+            r#"{
+                "availableProviders": {
+                    "Risk::Gate": {
+                        "argumentTypes": [{ "paramType": "integer" }],
+                        "outputType": { "paramType": "bool" },
+                        "implementation": { "kind": "rhai", "script": "fn evaluate(x) { false }" }
+                    }
+                }
+            }"#,
+        )
+        .expect("decls");
+        let svc = ServiceSchema::builder()
+            .providers(decls)
+            .build()
+            .expect("svc");
+        let pol = PolicySchema::from_cedarschema_str(TEST_SCHEMA).expect("pol");
+        let mut cfg = AnalysisConfig::default();
+        cfg.tier2.compile_pure_rhai = false;
+        cfg.replay_budget.max_replay_events = 5;
+
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when {
+                Risk::Gate(context.input.amount)
+                && temporal { count_within(1h, Demo::Action::"Transfer"::request{}) >= 50 }
+            };
+            "#,
+            &svc,
+            &pol,
+            &cfg,
+        )
+        .expect("bundle");
+
+        let outcome = check_always_denies_impl(&bundle, &cfg)
+            .await
+            .expect("check_always_denies");
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "OverBudget under UninterpretedCongruence must downgrade to Unknown, got {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s27_zero_history_with_leaves_returns_unavailable_core() {
+        let cfg = AnalysisConfig::default();
+        let svc = ServiceSchema::defaults();
+        let pol = PolicySchema::from_cedarschema_str(TEST_SCHEMA).expect("pol");
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { temporal { formerly within 10m Demo::Action::"Call"::request{} } };
+            "#,
+            &svc,
+            &pol,
+            &cfg,
+        )
+        .expect("bundle");
+        let transfer_env = bundle
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .expect("Transfer env");
+        let amt_pol = Policy::parse(
+            None,
+            r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account) when { context.input.amount >= 1 };"#,
+        )
+        .expect("parse");
+        let amt_term = bundle
+            .compile_policy_match_term(&amt_pol, transfer_env.env())
+            .expect("compile");
+        let q = CustomEnvQuery {
+            target_terms: vec![transfer_env.decision_term(cfg.decision_mode).clone()],
+            mode: EnvQueryMode::ZeroHistory,
+            expected_decision: Some(DecisionKind::Allow),
+            expect_error: false,
+            expected_leaves: BTreeMap::new(),
+        };
+        let (outcome, core) = solve_env_custom_query_with_core(
+            &bundle,
+            transfer_env,
+            &q,
+            &[("dim_amt".to_string(), amt_term)],
+            &cfg,
+        )
+        .await
+        .expect("solve");
+        assert!(
+            matches!(outcome, CheckOutcome::Proved { .. }),
+            "expected K=0 Proved, got {outcome:?}"
+        );
+        assert!(
+            matches!(core, UnsatCoreStatus::Unavailable { .. }),
+            "ZeroHistory with temporal leaves must not leak a K=0 unsat core, got {core:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn p2_env_custom_query_session_reuses_single_process_and_probes_bools() {
+        let schema_src = r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: {
+                        input: {
+                            x: Long,
+                            y: Long,
+                        },
+                    },
+                };
+            }
+        "#;
+        let cfg = AnalysisConfig::default();
+        let svc = ServiceSchema::defaults();
+        let pol = PolicySchema::from_cedarschema_str(schema_src).expect("pol");
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { context.input.x >= 10 && context.input.y >= 10 };
+            "#,
+            &svc,
+            &pol,
+            &cfg,
+        )
+        .expect("bundle");
+        let env_b = &bundle.envs()[0];
+
+        let compile_pred = |cond: &str| {
+            let p = Policy::parse(
+                None,
+                format!(
+                    r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account) when {{ {cond} }};"#
+                ),
+            )
+            .expect("parse pred");
+            bundle
+                .compile_policy_match_term(&p, env_b.env())
+                .expect("compile pred")
+        };
+
+        let x_ge_10 = compile_pred("context.input.x >= 10");
+        let x_lt_10 = compile_pred("context.input.x < 10");
+        let y_ge_10 = compile_pred("context.input.y >= 10");
+        let y_lt_10 = compile_pred("context.input.y < 10");
+        let x_eq_42 = compile_pred("context.input.x == 42");
+        let registered = vec![
+            x_ge_10,
+            x_lt_10.clone(),
+            y_ge_10.clone(),
+            y_lt_10,
+            x_eq_42.clone(),
+        ];
+
+        let mut session = EnvCustomQuerySession::new(&bundle, env_b, &registered, &cfg)
+            .await
+            .expect("session init");
+        assert_eq!(session.registered_len(), 5);
+        assert_eq!(session.tier_certificate().tier, TierLevel::Tier0ZeroHistory);
+
+        let allow = env_b.decision_term(cfg.decision_mode).clone();
+        let base_q = CustomEnvQuery {
+            target_terms: vec![allow.clone()],
+            mode: EnvQueryMode::ExactOrBounded,
+            expected_decision: Some(DecisionKind::Allow),
+            expect_error: false,
+            expected_leaves: BTreeMap::new(),
+        };
+
+        // Probe 1: UNSAT (`Allow && x < 10`), caches core `{allow, x_lt_10}`.
+        let out1 = solve_env_custom_query_with_session(
+            &mut session,
+            &bundle,
+            env_b,
+            &base_q,
+            &[("dim_x".to_string(), x_lt_10.clone())],
+            false,
+            &cfg,
+        )
+        .await
+        .expect("probe 1");
+        assert!(matches!(out1.outcome, CheckOutcome::Proved { .. }));
+        assert_eq!(
+            out1.core_status,
+            UnsatCoreStatus::Assumptions(vec!["dim_x".to_string()])
+        );
+        assert!(out1.probed_bools.is_empty());
+
+        // Probe 2: subsumed UNSAT (`Allow && x < 10 && y >= 10`), served from ScopedCoreCache.
+        let out2 = solve_env_custom_query_with_session(
+            &mut session,
+            &bundle,
+            env_b,
+            &base_q,
+            &[
+                ("dim_x".to_string(), x_lt_10),
+                ("dim_y".to_string(), y_ge_10.clone()),
+            ],
+            false,
+            &cfg,
+        )
+        .await
+        .expect("probe 2");
+        assert!(matches!(out2.outcome, CheckOutcome::Proved { .. }));
+        assert_eq!(
+            out2.core_status,
+            UnsatCoreStatus::Assumptions(vec!["dim_x".to_string()])
+        );
+        assert!(
+            session.metrics().core_cache_hits >= 1,
+            "expected zero-SMT core cache hit, metrics={:?}",
+            session.metrics()
+        );
+
+        // Probe 3: SAT (`Allow && x == 42`) with `probe_registered_bools = true`.
+        let sat_q = CustomEnvQuery {
+            target_terms: vec![allow, x_eq_42],
+            mode: EnvQueryMode::ExactOrBounded,
+            expected_decision: Some(DecisionKind::Allow),
+            expect_error: false,
+            expected_leaves: BTreeMap::new(),
+        };
+        let out3 = solve_env_custom_query_with_session(
+            &mut session,
+            &bundle,
+            env_b,
+            &sat_q,
+            &[],
+            true,
+            &cfg,
+        )
+        .await
+        .expect("probe 3");
+        assert!(matches!(out3.outcome, CheckOutcome::Counterexample { .. }));
+        assert_eq!(
+            out3.probed_bools,
+            vec![Some(true), Some(false), Some(true), Some(false), Some(true)]
+        );
+
+        // Probe 4: another SAT (`Allow && y >= 10`) reusing the exact same child process.
+        let out4 = solve_env_custom_query_with_session(
+            &mut session,
+            &bundle,
+            env_b,
+            &base_q,
+            &[("dim_y".to_string(), y_ge_10)],
+            true,
+            &cfg,
+        )
+        .await
+        .expect("probe 4");
+        assert!(matches!(out4.outcome, CheckOutcome::Counterexample { .. }));
+        assert_eq!(out4.probed_bools.first().copied(), Some(Some(true)));
+        assert_eq!(out4.probed_bools.get(2).copied(), Some(Some(true)));
+
+        assert_eq!(
+            session.metrics().process_spawns,
+            1,
+            "expected single persistent cvc5 process spawn across all probes, metrics={:?}",
+            session.metrics()
+        );
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn m_new_1_session_mixed_compiled_and_uncompiled_expect_error_no_false_proved() {
+        use cedar_policy::Policy;
+        use dogwood_language::ProviderDeclarations;
+
+        let schema_src = r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: {
+                        input: {
+                            x: Long,
+                            y: Long,
+                        },
+                    },
+                };
+            }
+        "#;
+        let decls = ProviderDeclarations::from_json(
+            r#"{
+                "availableProviders": {
+                    "Risk::Div": {
+                        "argumentTypes": [{ "paramType": "integer" }],
+                        "outputType": { "paramType": "integer" },
+                        "implementation": { "kind": "rhai", "script": "fn evaluate(x) { 100 / x }" }
+                    },
+                    "Risk::Throw": {
+                        "argumentTypes": [{ "paramType": "integer" }],
+                        "outputType": { "paramType": "integer" },
+                        "implementation": { "kind": "rhai", "script": "fn evaluate(y) { if y == 5 { throw \"boom\"; } else { 1 } }" }
+                    }
+                }
+            }"#,
+        )
+        .expect("provider decls");
+        let svc = ServiceSchema::builder()
+            .providers(decls)
+            .build()
+            .expect("service schema");
+        let pol = PolicySchema::from_cedarschema_str(schema_src).expect("policy schema");
+        let cfg = AnalysisConfig::default();
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { Risk::Div(context.input.x) >= 1 && Risk::Throw(context.input.y) >= 1 };
+            "#,
+            &svc,
+            &pol,
+            &cfg,
+        )
+        .expect("bundle compile");
+        let env_b = &bundle.envs()[0];
+        assert_eq!(
+            env_provider_tier(&bundle, env_b, &cfg),
+            ProviderModelTier::UninterpretedCongruence
+        );
+
+        let x_eq_1_pol = Policy::parse(
+            None,
+            r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account) when { context.input.x == 1 };"#,
+        )
+        .expect("parse x==1");
+        let y_eq_5_pol = Policy::parse(
+            None,
+            r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account) when { context.input.y == 5 };"#,
+        )
+        .expect("parse y==5");
+        let x_eq_1 = bundle
+            .compile_policy_match_term(&x_eq_1_pol, env_b.env())
+            .expect("compile x==1");
+        let y_eq_5 = bundle
+            .compile_policy_match_term(&y_eq_5_pol, env_b.env())
+            .expect("compile y==5");
+
+        let mut session =
+            EnvCustomQuerySession::new(&bundle, env_b, &[x_eq_1.clone(), y_eq_5.clone()], &cfg)
+                .await
+                .expect("session init");
+
+        // Probe 1 (`expect_error: false`): learns global lemma `(=> sess_prov_ok (not (= y 5)))`
+        // after replay throws on `(x = 1, y = 5)`.
+        let no_err_q = CustomEnvQuery {
+            target_terms: vec![x_eq_1.clone(), y_eq_5.clone()],
+            mode: EnvQueryMode::ZeroHistory,
+            expected_decision: Some(DecisionKind::Allow),
+            expect_error: false,
+            expected_leaves: BTreeMap::new(),
+        };
+        let out1 = solve_env_custom_query_with_session(
+            &mut session,
+            &bundle,
+            env_b,
+            &no_err_q,
+            &[
+                ("ax_x".to_string(), x_eq_1.clone()),
+                ("ax_y".to_string(), y_eq_5.clone()),
+            ],
+            false,
+            &cfg,
+        )
+        .await
+        .expect("probe 1");
+        assert!(
+            matches!(out1.outcome, CheckOutcome::Proved { .. }),
+            "probe 1 should refute Allow on throwing (x=1, y=5), got {:?}",
+            out1.outcome
+        );
+
+        // Probe 2 (`expect_error: true`): omits `sess_prov_ok`; must NOT get false Proved
+        // or hit a poisoned ScopedCoreCache entry on `(x = 1, y = 5)`.
+        let err_q = CustomEnvQuery {
+            target_terms: vec![x_eq_1.clone(), y_eq_5.clone()],
+            mode: EnvQueryMode::ZeroHistory,
+            expected_decision: None,
+            expect_error: true,
+            expected_leaves: BTreeMap::new(),
+        };
+        let out2 = solve_env_custom_query_with_session(
+            &mut session,
+            &bundle,
+            env_b,
+            &err_q,
+            &[("ax_x".to_string(), x_eq_1), ("ax_y".to_string(), y_eq_5)],
+            false,
+            &cfg,
+        )
+        .await
+        .expect("probe 2");
+        assert!(
+            !matches!(out2.outcome, CheckOutcome::Proved { .. }),
+            "probe 2 (`expect_error: true`) must NOT return false Proved on throwing (x=1, y=5), got {:?}",
+            out2.outcome
+        );
+        session.shutdown().await;
+    }
 }

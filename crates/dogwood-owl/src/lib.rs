@@ -15,11 +15,19 @@ pub use perimeter::{
 };
 pub use report::{
     AnalyzeReport, ComparisonKind, ComparisonReport, DefectFinding, DefectKind,
-    EnvComparisonOutcome, PerimeterDimension, PerimeterReport, PerimeterViolation, Severity,
-    ValidateReport,
+    EnvComparisonOutcome, GreenlightVerdict, PerimeterDimension, PerimeterReport,
+    PerimeterViolation, Severity, ValidateReport, comparison_greenlight_verdicts,
+    format_comparison_text, outcome_greenlight_verdict,
 };
 pub use sa::{
-    AccessSummaryBudget, AccessSummaryResult, AxisFamily, CompiledPredicateTerm, CubeStatus,
-    DualOracle, LatticeNode, SigmaKind, SummaryCube, TemporalLattice, TemporalLatticeKind,
-    m1_keep_maximal_antichain, m2_serial_prune_redundant, summarize_access,
+    AccessSummaryBudget, AccessSummaryResult, AxisFamily, BfsStepTrace, CompiledPredicateTerm,
+    CubeStatus, DimPriority, DimensionTrace, DualOracle, EnvLatticeBundle, EnvTrace, LatticeNode,
+    LatticeNodeTrace, MinimalityCertificate, MinimalityDeletionGuarantee,
+    MinimalityIrredundancyCert, MinimalityMode, ProjectionReport, RefineDecision, SaTraceReport,
+    SigmaKind, SummaryCube, TOP_LABEL, TemporalLattice, TemporalLatticeKind,
+    ancestor_lift_candidates, build_dim_exclusion_assumptions, compute_deepest_coords,
+    compute_dual_mode_cube_exclusivity_term, deepest_node_in_dim, export_ceiling,
+    export_ceiling_with_schema, export_static_projection_ceiling, m1_keep_maximal_antichain, m2_serial_prune_redundant,
+    m2_serial_prune_with_mode, project_cond_to_may, select_refine_dims_from_core, summarize_access,
+    summarize_access_with_trace, summarize_all_tiers, summarize_all_tiers_with_trace,
 };

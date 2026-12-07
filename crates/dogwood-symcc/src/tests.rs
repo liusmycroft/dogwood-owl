@@ -189,7 +189,10 @@ async fn test_03_decision_2a_over_budget_symbolic_sat() {
             ..
         } => {
             assert_eq!(scope.tier_used, TierLevel::Tier2ExactDecidable);
-            assert!(required_len >= 12_000, "required_len 应 >= 12000，实际 {required_len}");
+            assert!(
+                required_len >= 12_000,
+                "required_len 应 >= 12000，实际 {required_len}"
+            );
             let w = witness.expect("应保留符号见证信息");
             assert!(matches!(
                 w.status,
@@ -260,7 +263,17 @@ async fn test_05_tier3_since_previous_and_temporal_satisfiable() {
     );
 
     let cert = classify_bundle(&p_since, &cfg).expect("since 分类成功");
-    assert_eq!(cert.tier, TierLevel::Tier3BoundedK(4));
+    assert_eq!(cert.tier, TierLevel::Tier2ExactDecidable);
+    assert!(matches!(
+        cert.fragment,
+        Some(DecidableFragment::SmallTraceMem0 { .. })
+    ));
+
+    let mut cfg_bounded = cfg.clone();
+    cfg_bounded.tier2.mem0_complete_k_cap = 0;
+    cfg_bounded.tier2.enable_clock_monitor = false;
+    let cert_bounded = classify_bundle(&p_since, &cfg_bounded).expect("since 关闭 F_mem0 分类成功");
+    assert_eq!(cert_bounded.tier, TierLevel::Tier3BoundedK(4));
 
     let deny_res = check_always_denies(&p_since, &cfg)
         .await
@@ -328,10 +341,18 @@ async fn test_06_arrival_out_of_order_global_vs_partitioned_divergence() {
     assert_eq!(b_part.engine_mode(), EngineMode::Partitioned);
 
     // 乱序 Arrival 下，Global 相对化允许 (Approve@0, Revoke@100, Transfer@1) 通过而 Partitioned 拒绝。
-    let rep = check_implies(&b_global, &b_part, DeploymentSchedule::ColdStart, &global_cfg)
-        .await
-        .expect("Arrival 分歧检查成功");
-    assert!(!rep.passed, "乱序 Arrival 下 Global 与 Partitioned 必须检出分歧");
+    let rep = check_implies(
+        &b_global,
+        &b_part,
+        DeploymentSchedule::ColdStart,
+        &global_cfg,
+    )
+    .await
+    .expect("Arrival 分歧检查成功");
+    assert!(
+        !rep.passed,
+        "乱序 Arrival 下 Global 与 Partitioned 必须检出分歧"
+    );
     let transfer = rep
         .env_outcomes
         .iter()
@@ -382,7 +403,10 @@ async fn test_07_host_strict_overflow_privilege_escalation_and_never_errors() {
     let strict_rep = check_implies(&new_b, &old_b, DeploymentSchedule::ColdStart, &strict_cfg)
         .await
         .expect("HostStrict check_implies 执行成功");
-    assert!(!strict_rep.passed, "HostStrict 下移除溢出 forbid 会扩大 i64::MAX 权限");
+    assert!(
+        !strict_rep.passed,
+        "HostStrict 下移除溢出 forbid 会扩大 i64::MAX 权限"
+    );
     let t_strict = strict_rep
         .env_outcomes
         .iter()
@@ -406,7 +430,10 @@ async fn test_07_host_strict_overflow_privilege_escalation_and_never_errors() {
     let raw_rep = check_implies(&new_b, &old_b, DeploymentSchedule::ColdStart, &raw_cfg)
         .await
         .expect("CedarRaw check_implies 执行成功");
-    assert!(raw_rep.passed, "CedarRaw 下跳过报错 forbid 后 new 蕴含 old: {raw_rep}");
+    assert!(
+        raw_rep.passed,
+        "CedarRaw 下跳过报错 forbid 后 new 蕴含 old: {raw_rep}"
+    );
 }
 
 /// 测试 8：决策 1A——Provider EUF 同余 UNSAT + 单次原生 Rhai 复核（成功签发 VerifiedReplay，不符保守降级 Unknown）。
@@ -458,7 +485,10 @@ async fn test_08_decision_1a_provider_euf_and_single_rhai_replay() {
     let euf_rep = check_implies(&p_ge_80, &p_ge_50, DeploymentSchedule::ColdStart, &cfg)
         .await
         .expect("Provider EUF check_implies 成功");
-    assert!(euf_rep.passed, "同实现 Provider 的阈值收紧应通过 EUF 同余证明: {euf_rep}");
+    assert!(
+        euf_rep.passed,
+        "同实现 Provider 的阈值收紧应通过 EUF 同余证明: {euf_rep}"
+    );
     let t_euf = euf_rep
         .env_outcomes
         .iter()
@@ -466,6 +496,33 @@ async fn test_08_decision_1a_provider_euf_and_single_rhai_replay() {
         .expect("含 Transfer");
     assert!(matches!(
         t_euf.outcome,
+        CheckOutcome::Proved {
+            scope: ProofScope {
+                provider_tier: ProviderModelTier::ExactKnown,
+                ..
+            }
+        }
+    ));
+
+    let mut cfg_euf_only = cfg.clone();
+    cfg_euf_only.tier2.compile_pure_rhai = false;
+    cfg_euf_only.tier2.provider_cegar_max_rounds = 0;
+    let euf_only_rep = check_implies(
+        &p_ge_80,
+        &p_ge_50,
+        DeploymentSchedule::ColdStart,
+        &cfg_euf_only,
+    )
+    .await
+    .expect("Provider EUF-only check_implies 成功");
+    assert!(euf_only_rep.passed);
+    let t_euf_only = euf_only_rep
+        .env_outcomes
+        .iter()
+        .find(|e| e.env.action.contains("Transfer"))
+        .expect("含 Transfer");
+    assert!(matches!(
+        t_euf_only.outcome,
         CheckOutcome::Proved {
             scope: ProofScope {
                 provider_tier: ProviderModelTier::UninterpretedCongruence,
@@ -513,7 +570,22 @@ async fn test_08_decision_1a_provider_euf_and_single_rhai_replay() {
         &cfg,
     )
     .expect("p_unreach 编译成功");
-    let downgrade = check_always_denies(&p_unreach, &cfg)
+    let exact_proved = check_always_denies(&p_unreach, &cfg)
+        .await
+        .expect("Provider 精确 Rhai 编译查询执行成功");
+    assert!(
+        matches!(
+            exact_proved,
+            CheckOutcome::Proved {
+                scope: ProofScope {
+                    provider_tier: ProviderModelTier::ExactKnown,
+                    ..
+                }
+            }
+        ),
+        "纯 Rhai 恒返 0 默认应通过 ExactKnown 直接证明 UNSAT，实际: {exact_proved:?}"
+    );
+    let downgrade = check_always_denies(&p_unreach, &cfg_euf_only)
         .await
         .expect("Provider 降级查询执行成功");
     match downgrade {
@@ -536,7 +608,9 @@ async fn test_09_always_allows_equivalent_and_disjoint() {
         &cfg,
     );
     assert!(matches!(
-        check_always_allows(&allow_all, &cfg).await.expect("always_allows"),
+        check_always_allows(&allow_all, &cfg)
+            .await
+            .expect("always_allows"),
         CheckOutcome::Proved { .. }
     ));
 
@@ -575,7 +649,10 @@ async fn test_09_always_allows_equivalent_and_disjoint() {
     let disj_ok = check_disjoint(&p_a, &p_b, DeploymentSchedule::ColdStart, &cfg)
         .await
         .expect("check_disjoint 通过");
-    assert!(disj_ok.passed, "[10,20] 与 [100,+inf) 应互不相交: {disj_ok}");
+    assert!(
+        disj_ok.passed,
+        "[10,20] 与 [100,+inf) 应互不相交: {disj_ok}"
+    );
 
     let disj_bad = check_disjoint(&p_a, &p_a_equiv, DeploymentSchedule::ColdStart, &cfg)
         .await
@@ -697,9 +774,16 @@ async fn test_11_joined_proxy_solver_streaming_filter_assumptions_and_reserved_s
         .await
         .expect("check-sat-assuming 成功");
     match res {
-        ProxyCheckResult::Unsat { unsat_assumptions } => {
+        ProxyCheckResult::Unsat {
+            unsat_assumptions,
+            core_status,
+        } => {
             assert!(unsat_assumptions.contains(&"dw_q0_a".to_string()));
             assert!(unsat_assumptions.contains(&"dw_q0_b".to_string()));
+            assert!(matches!(
+                core_status,
+                crate::UnsatCoreStatus::Assumptions(_)
+            ));
         }
         other => panic!("期望 Unsat 及假设核，实际: {other:?}"),
     }
@@ -717,9 +801,15 @@ async fn test_11_joined_proxy_solver_streaming_filter_assumptions_and_reserved_s
     let items = crate::sexpr::parse_smt_items(sample).expect("解析 SMT");
     let mut builtins = std::collections::BTreeSet::new();
     let renamed = crate::sexpr::rename_cedar_block(&items, "rhs_", &mut builtins);
-    let text: String = renamed.iter().map(|i| i.expr.render()).collect::<Vec<_>>().join("\n");
+    let text: String = renamed
+        .iter()
+        .map(|i| i.expr.render())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(text.contains("rhs_E0") && text.contains("rhs_t0"));
-    assert!(!text.contains("rhs_Option") && !text.contains("rhs_Decimal") && !text.contains("rhs_some"));
+    assert!(
+        !text.contains("rhs_Option") && !text.contains("rhs_Decimal") && !text.contains("rhs_some")
+    );
 }
 
 /// 测试 12：Phase 4 通用单环境查询接口 `solve_env_custom_query`（含零历史 Observe-Before-Decide 语义）。
@@ -837,7 +927,10 @@ async fn regression_c1_tier1_let_env_cross_window_soundness() {
     let rep = check_implies(&b1, &b2, DeploymentSchedule::ColdStart, &cfg)
         .await
         .expect("check_implies(P1, P2)");
-    assert!(!rep.passed, "P1 不蕴含 P2，严禁在 Tier-1 误判 Proved: {rep}");
+    assert!(
+        !rep.passed,
+        "P1 不蕴含 P2，严禁在 Tier-1 误判 Proved: {rep}"
+    );
     let transfer = rep
         .env_outcomes
         .iter()
@@ -875,7 +968,9 @@ async fn regression_c2_composite_record_set_and_unsupported_ext_fallback() {
         };
     "#;
     let b_rec = CompiledDogwoodBundle::from_source(rec_src, &svc, &pol, &cfg).expect("Record 编译");
-    let res_rec = check_always_denies(&b_rec, &cfg).await.expect("Record 查询");
+    let res_rec = check_always_denies(&b_rec, &cfg)
+        .await
+        .expect("Record 查询");
     assert!(
         matches!(
             res_rec,
@@ -916,7 +1011,8 @@ async fn regression_c2_composite_record_set_and_unsupported_ext_fallback() {
             )
         };
     "#;
-    let b_set = CompiledDogwoodBundle::from_source(set_src, &svc, &set_pol, &cfg).expect("Set 编译");
+    let b_set =
+        CompiledDogwoodBundle::from_source(set_src, &svc, &set_pol, &cfg).expect("Set 编译");
     let res_set = check_always_denies(&b_set, &cfg).await.expect("Set 查询");
     assert!(
         matches!(
@@ -961,7 +1057,9 @@ async fn regression_c2_composite_record_set_and_unsupported_ext_fallback() {
     "#;
     let b_opt =
         CompiledDogwoodBundle::from_source(opt_src, &svc, &opt_pol, &cfg).expect("opt rec 编译");
-    let res_opt = check_always_denies(&b_opt, &cfg).await.expect("opt rec 查询");
+    let res_opt = check_always_denies(&b_opt, &cfg)
+        .await
+        .expect("opt rec 查询");
     assert!(
         matches!(
             res_opt,
@@ -1021,7 +1119,8 @@ async fn regression_c3_tier2_sum_eq_binding_and_or_branch_fallback() {
             )) >= 10
         };
     "#;
-    let b_eq = CompiledDogwoodBundle::from_source(eq_sum_src, &svc, &pol, &cfg).expect("eq sum 编译");
+    let b_eq =
+        CompiledDogwoodBundle::from_source(eq_sum_src, &svc, &pol, &cfg).expect("eq sum 编译");
     let cert_eq = classify_bundle(&b_eq, &cfg).expect("eq sum 分类");
     assert!(
         matches!(cert_eq.tier, TierLevel::Tier3BoundedK(_)),
@@ -1225,11 +1324,7 @@ async fn regression_c5_custom_query_target_terms_provider_and_negative_leaf() {
     let r0 = &env_f.compiled_rules()[0];
     let r0_pset = r0.compiled.clone().into_compiled_policyset();
     let r0_asserts = always_denies_asserts(&r0_pset);
-    let r0_match_term = r0_asserts
-        .asserts()
-        .last()
-        .cloned()
-        .expect("r0 匹配断言");
+    let r0_match_term = r0_asserts.asserts().last().cloned().expect("r0 匹配断言");
 
     let q_r0 = CustomEnvQuery {
         target_terms: vec![
@@ -1318,7 +1413,8 @@ async fn regression_c5_custom_query_target_terms_provider_and_negative_leaf() {
             formerly within 10m Demo::Action::"Approve"::request{}
         };
     "#;
-    let b_neg = CompiledDogwoodBundle::from_source(neg_src, &svc_d, &pol_d, &cfg).expect("负叶编译");
+    let b_neg =
+        CompiledDogwoodBundle::from_source(neg_src, &svc_d, &pol_d, &cfg).expect("负叶编译");
     let leaf_id = b_neg.executable_leaves()[0].id.clone();
     let transfer = b_neg
         .envs()
@@ -1354,7 +1450,7 @@ async fn regression_c5_custom_query_target_terms_provider_and_negative_leaf() {
 async fn regression_m1_m2_performance_09a_and_k8_previous() {
     use std::time::Instant;
 
-    // 1. 09a_sum_quota_guard 性能与 shrink_delta_from_literals 收缩验证。
+    // 1. 09a_sum_quota_guard 性能与健全凸箱 J_box（取代不健全的字面阈值 delta 收缩）验证。
     let fdir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/09_full_operator_matrix/09a_sum_quota_guard");
     let ev_src = std::fs::read_to_string(fdir.join("events.dwschema")).expect("events");
@@ -1369,18 +1465,26 @@ async fn regression_m1_m2_performance_09a_and_k8_previous() {
     let cfg_shrink = AnalysisConfig::default();
     let b_09a = CompiledDogwoodBundle::from_source(&pol_src, &svc_09a, &pol_09a, &cfg_shrink)
         .expect("09a 编译");
-    let cert_shrink = classify_bundle(&b_09a, &cfg_shrink).expect("09a 收缩分类");
+    let cert_shrink = classify_bundle(&b_09a, &cfg_shrink).expect("09a 凸箱分类");
     let sched_shrink = cert_shrink.slot_schedule.as_ref().expect("含重数槽计划");
+    assert_eq!(
+        sched_shrink.delta_bound,
+        crate::I64_MIN_ABS_U64,
+        "任意有符号 i64 求和不得按字面阈值收缩 delta，必须保持 2^63: {sched_shrink:?}"
+    );
     assert!(
-        sched_shrink.delta_bound <= 1001 && sched_shrink.full_slots_j < 200,
-        "shrink_delta_from_literals 应从字面阈值 1000 收缩 delta 与 J，实际: {sched_shrink:?}"
+        sched_shrink.full_slots_j <= 64,
+        "健全整数凸箱快路径应将 09a 满槽界压至 <= 64，实际: {sched_shrink:?}"
     );
     let mut cfg_noshrink = AnalysisConfig::default();
-    cfg_noshrink.tier2.shrink_delta_from_literals = false;
-    let cert_noshrink = classify_bundle(&b_09a, &cfg_noshrink).expect("09a 非收缩分类");
+    cfg_noshrink.tier2.enable_convex_box_bound = false;
+    cfg_noshrink.tier2.shrink_delta_from_literals = true;
+    let cert_noshrink = classify_bundle(&b_09a, &cfg_noshrink).expect("09a 整数锥分类");
+    let sched_noshrink = cert_noshrink.slot_schedule.as_ref().expect("含整数锥计划");
+    assert_eq!(sched_noshrink.delta_bound, crate::I64_MIN_ABS_U64);
     assert!(
-        cert_noshrink.slot_schedule.as_ref().unwrap().delta_bound > sched_shrink.delta_bound,
-        "关闭 shrink_delta_from_literals 时 delta 应保持 i64::MAX"
+        sched_noshrink.full_slots_j > sched_shrink.full_slots_j,
+        "关闭凸箱快路径时应回退健全整数锥界 J_cert（即使旧开关 shrink_delta_from_literals=true 亦不得误缩）"
     );
 
     let t0 = Instant::now();
@@ -1413,7 +1517,8 @@ async fn regression_m1_m2_performance_09a_and_k8_previous() {
             previous within 10s Demo::Action::"Approve"::request{}
         };
     "#;
-    let b_prev = CompiledDogwoodBundle::from_source(prev_src, &svc, &pol, &cfg_k8).expect("prev 编译");
+    let b_prev =
+        CompiledDogwoodBundle::from_source(prev_src, &svc, &pol, &cfg_k8).expect("prev 编译");
     // 用不同窗口或显式检查 Tier-3（令两侧分别在 Partitioned vs Global 对比，绕过 Tier-1 共享直接压测 Tier-3 k=8）。
     let cfg_part = AnalysisConfig {
         max_history_k: 8,
@@ -1423,11 +1528,19 @@ async fn regression_m1_m2_performance_09a_and_k8_previous() {
     let b_prev_part =
         CompiledDogwoodBundle::from_source(prev_src, &svc, &pol, &cfg_part).expect("prev part");
     let t1 = Instant::now();
-    let eq_rep = check_equivalent(&b_prev, &b_prev_part, DeploymentSchedule::ColdStart, &cfg_k8)
-        .await
-        .expect("k=8 previous check_equivalent");
+    let eq_rep = check_equivalent(
+        &b_prev,
+        &b_prev_part,
+        DeploymentSchedule::ColdStart,
+        &cfg_k8,
+    )
+    .await
+    .expect("k=8 previous check_equivalent");
     let elapsed_k8 = t1.elapsed();
-    assert!(eq_rep.passed, "Nondecreasing 下 Global 与 Partitioned previous 应等价: {eq_rep}");
+    assert!(
+        eq_rep.passed,
+        "Nondecreasing 下 Global 与 Partitioned previous 应等价: {eq_rep}"
+    );
     assert!(
         elapsed_k8.as_secs_f64() < 2.0,
         "三动作默认 Schema k=8 previous 等价查询须在 2s 内完成，实际: {elapsed_k8:?}"
@@ -1642,8 +1755,8 @@ async fn regression_minor1_mirror_current_and_tier3_bare_predicate() {
         };
     "#;
     let b_pin = CompiledDogwoodBundle::from_source(src_simple, &svc, &pol, &cfg_cur).expect("pin");
-    let b_unpin =
-        CompiledDogwoodBundle::from_source(src_simple, &svc_unpinned, &pol, &cfg_cur).expect("unpin");
+    let b_unpin = CompiledDogwoodBundle::from_source(src_simple, &svc_unpinned, &pol, &cfg_cur)
+        .expect("unpin");
     let rep = check_implies(&b_pin, &b_unpin, DeploymentSchedule::ColdStart, &cfg_cur)
         .await
         .expect("双侧不同 pin 检查");

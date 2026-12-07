@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use dogwood_symcc::{CheckOutcome, ProofScope, RequestEnvSummary, TraceWitness};
+use dogwood_symcc::{
+    CheckOutcome, ProofScope, ProviderModelTier, RequestEnvSummary, TraceWitness,
+    map_to_greenlight_verdict,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::sa::AccessSummaryResult;
@@ -83,6 +86,7 @@ impl fmt::Display for DefectFinding {
             write!(f, " leaf={lid}")?;
         }
         writeln!(f, ": {}", self.message)?;
+        write_scope_narrowing_note(f, self.proof_scope.as_ref())?;
         for w in &self.witnesses {
             write!(f, "{w}")?;
         }
@@ -140,7 +144,21 @@ impl fmt::Display for PerimeterReport {
             self.violations.len()
         )?;
         for v in &self.violations {
-            writeln!(f, "  - [{}] {}: {}", v.dimension, v.env, v.message)?;
+            let verdict = outcome_greenlight_verdict(&v.outcome, false, false);
+            writeln!(
+                f,
+                "  - [{}] {} [{}]: {}",
+                v.dimension, v.env, verdict, v.message
+            )?;
+        }
+        for (dim, scope) in &self.dimension_scopes {
+            if let Some(requested) = scope.requested_domain {
+                writeln!(
+                    f,
+                    "  note: [{dim}] domain narrowed from {requested} to {}",
+                    scope.domain
+                )?;
+            }
         }
         for w in &self.warnings {
             writeln!(f, "  ! {w}")?;
@@ -214,6 +232,7 @@ impl fmt::Display for AnalyzeReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for summary in &self.summaries {
             write!(f, "{summary}")?;
+            write_scope_narrowing_note(f, summary.proof_scope.as_ref())?;
         }
         if let Some(p) = &self.perimeter {
             write!(f, "{p}")?;
@@ -225,4 +244,154 @@ impl fmt::Display for AnalyzeReport {
     }
 }
 
-pub use dogwood_symcc::{ComparisonKind, ComparisonReport, EnvComparisonOutcome};
+pub use dogwood_symcc::{
+    ComparisonKind, ComparisonReport, EnvComparisonOutcome, GreenlightVerdict,
+};
+
+fn scope_has_assumptions(scope: &ProofScope) -> bool {
+    scope.requested_domain.is_some()
+        || matches!(
+            scope.provider_tier,
+            ProviderModelTier::UninterpretedCongruence
+                | ProviderModelTier::PointRefined
+                | ProviderModelTier::ContractOverApprox
+        )
+        || scope.platform_contract.is_any_enabled()
+}
+
+fn write_scope_narrowing_note(
+    f: &mut fmt::Formatter<'_>,
+    scope: Option<&ProofScope>,
+) -> fmt::Result {
+    if let Some(s) = scope
+        && let Some(requested) = s.requested_domain
+    {
+        writeln!(
+            f,
+            "  note: domain narrowed from {requested} to {}",
+            s.domain
+        )?;
+    }
+    Ok(())
+}
+
+/// 将单条 [`CheckOutcome`] 映射为 AWS Greenlight 6 态验证结论。
+///
+/// 当证明域发生窄化（`scope.requested_domain.is_some()`）、Provider 使用过近似抽象
+/// （`UninterpretedCongruence` / `PointRefined` / `ContractOverApprox`）或启用了平台事件契约公理
+/// （`scope.platform_contract.is_any_enabled()`）时，自动标记 `has_assumptions = true`。
+pub fn outcome_greenlight_verdict(
+    outcome: &CheckOutcome,
+    is_existential: bool,
+    spelling_sensitive: bool,
+) -> GreenlightVerdict {
+    let has_assumptions = match outcome {
+        CheckOutcome::Proved { scope } | CheckOutcome::SymbolicSat { scope, .. } => {
+            scope_has_assumptions(scope)
+        }
+        CheckOutcome::Counterexample { .. } | CheckOutcome::Unknown { .. } => false,
+    };
+    map_to_greenlight_verdict(outcome, is_existential, has_assumptions, spelling_sensitive)
+}
+
+/// 为双策略比较报告中的每个 `RequestEnv` 计算 `(env_display, GreenlightVerdict)` 列表。
+pub fn comparison_greenlight_verdicts(
+    report: &ComparisonReport,
+    spelling_sensitive: bool,
+) -> Vec<(String, GreenlightVerdict)> {
+    report
+        .env_outcomes
+        .iter()
+        .map(|entry| {
+            let verdict = outcome_greenlight_verdict(&entry.outcome, false, spelling_sensitive);
+            (entry.env.to_string(), verdict)
+        })
+        .collect()
+}
+
+/// 将 [`ComparisonReport`] 格式化为包含 AWS Greenlight 结论与域窄化提示的人类可读文本。
+pub fn format_comparison_text(report: &ComparisonReport, spelling_sensitive: bool) -> String {
+    struct DisplayWrapper<'a> {
+        report: &'a ComparisonReport,
+        spelling_sensitive: bool,
+    }
+    impl fmt::Display for DisplayWrapper<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            writeln!(
+                f,
+                "{}: {}",
+                self.report.kind,
+                if self.report.passed { "PASS" } else { "FAIL" }
+            )?;
+            let verdicts = comparison_greenlight_verdicts(self.report, self.spelling_sensitive);
+            for (entry, (env_label, verdict)) in self.report.env_outcomes.iter().zip(verdicts) {
+                writeln!(f, "- {env_label} [{verdict}]: {:?}", entry.outcome)?;
+                let scope = match &entry.outcome {
+                    CheckOutcome::Proved { scope } | CheckOutcome::SymbolicSat { scope, .. } => {
+                        Some(scope)
+                    }
+                    CheckOutcome::Counterexample { .. } | CheckOutcome::Unknown { .. } => None,
+                };
+                write_scope_narrowing_note(f, scope)?;
+            }
+            Ok(())
+        }
+    }
+    DisplayWrapper {
+        report,
+        spelling_sensitive,
+    }
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use dogwood_symcc::{AnalysisConfig, PlatformContractConfig, TierLevel};
+
+    use super::*;
+
+    #[test]
+    fn outcome_greenlight_verdict_marks_provider_tiers_and_platform_contract_as_assuming() {
+        let cfg = AnalysisConfig::default();
+
+        for exact_tier in [ProviderModelTier::None, ProviderModelTier::ExactKnown] {
+            let scope = ProofScope::from_config(&cfg, exact_tier, TierLevel::Tier2ExactDecidable);
+            assert_eq!(
+                outcome_greenlight_verdict(&CheckOutcome::Proved { scope }, false, false),
+                GreenlightVerdict::Verified
+            );
+        }
+
+        for approx_tier in [
+            ProviderModelTier::PointRefined,
+            ProviderModelTier::ContractOverApprox,
+            ProviderModelTier::UninterpretedCongruence,
+        ] {
+            let scope = ProofScope::from_config(&cfg, approx_tier, TierLevel::Tier2ExactDecidable);
+            assert_eq!(
+                outcome_greenlight_verdict(&CheckOutcome::Proved { scope }, false, false),
+                GreenlightVerdict::VerifiedAssuming
+            );
+        }
+
+        let mut contract_scope = ProofScope::from_config(
+            &cfg,
+            ProviderModelTier::None,
+            TierLevel::Tier2ExactDecidable,
+        );
+        contract_scope.platform_contract = PlatformContractConfig {
+            require_unique_request_key: true,
+            ..PlatformContractConfig::default()
+        };
+        assert_eq!(
+            outcome_greenlight_verdict(
+                &CheckOutcome::Proved {
+                    scope: contract_scope,
+                },
+                false,
+                false,
+            ),
+            GreenlightVerdict::VerifiedAssuming
+        );
+    }
+}

@@ -1016,8 +1016,16 @@ async fn daily_matrix_sa_zero_may_and_budget_cap() {
         when temporal { formerly within 10m Fuzz::Action::"Approve"::notice{} };
     "#;
     let cfg = AnalysisConfig::default();
-    let full = AccessSummaryBudget { max_dims: 4, max_queries: 64 };
-    let cap = AccessSummaryBudget { max_queries: 3, max_dims: 4 };
+    let full = AccessSummaryBudget {
+        max_dims: 4,
+        max_queries: 64,
+        ..AccessSummaryBudget::default()
+    };
+    let cap = AccessSummaryBudget {
+        max_queries: 3,
+        max_dims: 4,
+        ..AccessSummaryBudget::default()
+    };
     let bundle = compile_core(pol, true, false, &cfg);
     let (z, m, mc) = tokio::join!(
         summarize_access(&bundle, SigmaKind::Zero, &full, &cfg),
@@ -1747,7 +1755,11 @@ async fn run_f5_sa_five_dim_and_budget_cap(seed: u64) -> FamilyReport {
 
     let cfg = AnalysisConfig::default();
     let full = AccessSummaryBudget::default();
-    let capped = AccessSummaryBudget { max_queries: 3, max_dims: 8 };
+    let capped = AccessSummaryBudget {
+        max_queries: 3,
+        max_dims: 8,
+        ..AccessSummaryBudget::default()
+    };
     let mut rng = Rng(seed);
     let mut saw_budget_capped = false;
     let mut zero_allows = 0usize;

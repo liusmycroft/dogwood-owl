@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dogwood_language::temporal_ast::{
     AggExpr, AggExprKind, ArithOp, Condition, ConditionKind, Predicate, Term as TemporalTerm,
-    Type as TemporalType,
+    Type as TemporalType, TypedBinder,
 };
 
 use crate::bundle::CompiledDogwoodBundle;
@@ -13,8 +13,9 @@ use crate::encoder::{
     SymVal, clamp_i64_smt, declare_event_slot, parse_decimal_scaled, same_partition_key,
     side_event_ok, smt_and_many, smt_int, smt_or_many, smt_str, sym_dom_eq_checked,
 };
+use crate::sexpr::has_unsupported_smt_unicode;
 use crate::tier::{
-    BucketAgeRange, concrete_window_u64, match_let_bind, strip_formerly_tp,
+    BucketAgeRange, binder_slot_name, concrete_window_u64, match_let_bind, strip_formerly_tp,
     sum_var_bound_by_single_positive_pred,
 };
 
@@ -142,10 +143,9 @@ pub fn encode_tier2_flat_multiplicity_with_windows(
     }
 
     // 4. 施加物理总重数硬上界 ∑ m_l <= M_phys（根除 mod 2^64 幽灵反例）。
-    let cap = max_total_history_override
-        .map_or(config.tier2.max_phys_history, |o| {
-            o.min(config.tier2.max_phys_history)
-        });
+    let cap = max_total_history_override.map_or(config.tier2.max_phys_history, |o| {
+        o.min(config.tier2.max_phys_history)
+    });
     if !mult_vars.is_empty() {
         let sum_m = if mult_vars.len() == 1 {
             mult_vars[0].clone()
@@ -177,14 +177,7 @@ pub fn encode_tier2_flat_multiplicity_with_windows(
             .unwrap_or(false);
         let mut slot_vis = Vec::with_capacity(slots.len());
         for (l, sv) in slots.iter().enumerate() {
-            let o_l = side_event_ok(
-                &sv.event_slot,
-                side_idx,
-                universe,
-                config.mirror,
-                None,
-                em,
-            );
+            let o_l = side_event_ok(&sv.event_slot, side_idx, universe, config.mirror, None, em);
             let same_k = same_partition_key(&sv.event_slot, &current_slot, pks);
             let mult_pos = format!("(> {} 0)", sv.mult_var);
             let vis_raw = if unlogged_iso {
@@ -228,7 +221,10 @@ pub fn encode_tier2_flat_multiplicity_with_windows(
     }
 }
 
-pub(crate) fn build_age_buckets(windows: &BTreeSet<u64>, clock: ClockDiscipline) -> Vec<Tier2Bucket> {
+pub(crate) fn build_age_buckets(
+    windows: &BTreeSet<u64>,
+    clock: ClockDiscipline,
+) -> Vec<Tier2Bucket> {
     let mut out = Vec::new();
     let mut prev_hi: Option<u64> = None;
     for &w in windows {
@@ -261,6 +257,9 @@ pub(crate) fn emit_bucket_capacity_constraints(
     clock: ClockDiscipline,
     em: &mut SmtEmitter,
 ) {
+    if slots.is_empty() {
+        return;
+    }
     let max_valid_age = em.define_fun("t2_maxage", "Int", &format!("(- {sn} {I64_MIN_STR})"));
     let min_valid = if clock == ClockDiscipline::StrictTicks {
         1u64
@@ -283,9 +282,11 @@ pub(crate) fn emit_bucket_capacity_constraints(
                     &format!("(ite (> {eff_lo} {eff_hi}) 0 (+ (- {eff_hi} {eff_lo}) 1))"),
                 )
             }
-            Tier2Bucket::FutureArrival => {
-                em.define_fun(&format!("t2_bav{bi}"), "Int", &format!("(- {I64_MAX_STR} {sn})"))
-            }
+            Tier2Bucket::FutureArrival => em.define_fun(
+                &format!("t2_bav{bi}"),
+                "Int",
+                &format!("(- {I64_MAX_STR} {sn})"),
+            ),
         };
 
         if clock == ClockDiscipline::StrictTicks {
@@ -336,7 +337,11 @@ impl<'a> Tier2SideCx<'a> {
         smt_or_many(&refs)
     }
 
-    pub(crate) fn compile_cond(&mut self, cond: &Condition, let_env: &BTreeMap<String, SymVal>) -> String {
+    pub(crate) fn compile_cond(
+        &mut self,
+        cond: &Condition,
+        let_env: &BTreeMap<String, SymVal>,
+    ) -> String {
         match &cond.kind {
             ConditionKind::And { left, right } => {
                 let l = self.compile_cond(left, let_env);
@@ -389,11 +394,22 @@ impl<'a> Tier2SideCx<'a> {
                 self.em.define_fun("t2_cmp", "Bool", &expr)
             }
             ConditionKind::Exists { var, body } => {
-                if let Some((expr, rest)) = match_let_bind(var.name(), body) {
+                if let Some(vname) = binder_slot_name(&var.slot)
+                    && let Some((expr, rest)) = match_let_bind(vname, body)
+                {
                     let val = self.compile_term(expr, let_env);
+                    let pres = val.pres.clone();
                     let mut next = let_env.clone();
-                    next.insert(var.name().to_string(), val);
-                    self.compile_cond(rest, &next)
+                    next.insert(vname.to_string(), val);
+                    let mut parts: Vec<String> = Vec::with_capacity(rest.len() + 1);
+                    if pres != "true" {
+                        parts.push(pres);
+                    }
+                    for c in rest {
+                        parts.push(self.compile_cond(c, &next));
+                    }
+                    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+                    smt_and_many(&refs)
                 } else {
                     "false".to_string()
                 }
@@ -406,11 +422,29 @@ impl<'a> Tier2SideCx<'a> {
         match term {
             TemporalTerm::Integer(n) => SymVal::present_int(smt_int(*n)),
             TemporalTerm::Bool(b) => SymVal::present_bool(b.to_string()),
-            TemporalTerm::String(s) => SymVal::present_string(smt_str(s)),
+            TemporalTerm::String(s) => {
+                if has_unsupported_smt_unicode(s) {
+                    self.em.note_unsupported(
+                        "Tier-2 字符串字面量含超出 SMT-LIB 0x2FFFF 范围的 Unicode 码点",
+                    );
+                    SymVal::unsupported("unsupported SMT-LIB Unicode code point")
+                } else {
+                    SymVal::present_string(smt_str(s))
+                }
+            }
             TemporalTerm::Decimal(d) => parse_decimal_scaled(d)
                 .map(|v| SymVal::present_decimal(smt_int(v)))
                 .unwrap_or_else(SymVal::absent),
-            TemporalTerm::Entity { ty, id } => SymVal::present_entity(smt_str(ty), smt_str(id)),
+            TemporalTerm::Entity { ty, id } => {
+                if has_unsupported_smt_unicode(ty) || has_unsupported_smt_unicode(id) {
+                    self.em.note_unsupported(
+                        "Tier-2 实体字面量含超出 SMT-LIB 0x2FFFF 范围的 Unicode 码点",
+                    );
+                    SymVal::unsupported("unsupported SMT-LIB Unicode code point")
+                } else {
+                    SymVal::present_entity(smt_str(ty), smt_str(id))
+                }
+            }
             TemporalTerm::ContextField(p) => {
                 let v = self.bridge.resolve_context_path(p);
                 if let Some(reason) = v.unsupported_reason() {
@@ -432,8 +466,10 @@ impl<'a> Tier2SideCx<'a> {
                     .iter()
                     .map(|item| self.compile_term(item, let_env))
                     .collect();
+                let pres_refs: Vec<&str> = vals.iter().map(|v| v.pres.as_str()).collect();
+                let pres = smt_and_many(&pres_refs);
                 SymVal {
-                    pres: "true".to_string(),
+                    pres,
                     payload: SymPayload::FiniteSet(vals),
                 }
             }
@@ -469,6 +505,88 @@ impl<'a> Tier2SideCx<'a> {
         }
     }
 
+    /// 针对严格单事件可加的 `Count` / `Sum` 聚合，在 `self.slots.len() == 1` 下返回
+    /// `(canonical_key, cur_contrib_int, slot0_contrib_int, is_clamped)`，用于无界单槽支配归纳证明。
+    pub(crate) fn single_event_agg_contrib(
+        &mut self,
+        agg: &AggExpr,
+    ) -> Option<(String, String, String, bool)> {
+        if self.slots.len() != 1 {
+            return None;
+        }
+        let empty_env = BTreeMap::new();
+        let cache_key = canonical_agg_key(agg, &empty_env, &BTreeSet::new());
+        match &agg.kind {
+            AggExprKind::Count { for_vars, body } => {
+                if for_vars.len() != 1 || for_vars[0].ty != TemporalType::Timepoint {
+                    return None;
+                }
+                let tp_name = binder_slot_name(&for_vars[0].slot)?;
+                let (w, inner) = strip_formerly_tp(body, tp_name)?;
+                let m0 = self.eval_single_event_bool(self.current_slot, inner, &empty_env);
+                let p0 = smt_and_many(&[self.current_vis, &m0]);
+                let c_cur = self
+                    .em
+                    .define_fun("t2_dom_c0", "Int", &format!("(ite {p0} 1 0)"));
+                let in_w = self.bucket_in_window_expr(&self.slots[0].bucket_var, w);
+                let ml = self.eval_single_event_bool(&self.slots[0].event_slot, inner, &empty_env);
+                let pl = smt_and_many(&[&self.slot_vis[0], &in_w, &ml]);
+                let c_s0 = self
+                    .em
+                    .define_fun("t2_dom_cs", "Int", &format!("(ite {pl} 1 0)"));
+                Some((cache_key, c_cur, c_s0, false))
+            }
+            AggExprKind::Sum {
+                bound_var,
+                for_vars,
+                body,
+            } => {
+                if for_vars.len() != 2 {
+                    return None;
+                }
+                let tp_v = for_vars.iter().find(|v| v.ty == TemporalType::Timepoint)?;
+                let tp_name = binder_slot_name(&tp_v.slot)?;
+                let (w, inner) = strip_formerly_tp(body, tp_name)?;
+                let bname = binder_slot_name(bound_var)?;
+                if bname == tp_name
+                    || !for_vars
+                        .iter()
+                        .any(|v| binder_slot_name(&v.slot) == Some(bname))
+                {
+                    return None;
+                }
+                if !sum_var_bound_by_single_positive_pred(inner, bname) {
+                    return None;
+                }
+                let (m0, v0) =
+                    self.eval_single_event_with_var(self.current_slot, inner, bname, &empty_env);
+                let SymPayload::Int { smt: x0, .. } = &v0.payload else {
+                    return None;
+                };
+                let p0 = smt_and_many(&[self.current_vis, &m0, &v0.pres]);
+                let c_cur = self
+                    .em
+                    .define_fun("t2_dom_c0", "Int", &format!("(ite {p0} {x0} 0)"));
+                let in_w = self.bucket_in_window_expr(&self.slots[0].bucket_var, w);
+                let (ml, vl) = self.eval_single_event_with_var(
+                    &self.slots[0].event_slot,
+                    inner,
+                    bname,
+                    &empty_env,
+                );
+                let SymPayload::Int { smt: xl, .. } = &vl.payload else {
+                    return None;
+                };
+                let pl = smt_and_many(&[&self.slot_vis[0], &in_w, &ml, &vl.pres]);
+                let c_s0 = self
+                    .em
+                    .define_fun("t2_dom_cs", "Int", &format!("(ite {pl} {xl} 0)"));
+                Some((cache_key, c_cur, c_s0, true))
+            }
+            AggExprKind::Call(_) => None,
+        }
+    }
+
     fn compile_agg(&mut self, agg: &AggExpr, let_env: &BTreeMap<String, SymVal>) -> SymVal {
         let cache_key = canonical_agg_key(agg, let_env, &BTreeSet::new());
         if let Some(cached) = self.agg_cache.get(&cache_key) {
@@ -479,15 +597,20 @@ impl<'a> Tier2SideCx<'a> {
                 let Some(tp) = for_vars.first() else {
                     return SymVal::present_int("0".into());
                 };
-                let Some((w, inner)) = strip_formerly_tp(body, tp.name()) else {
+                let Some(tp_name) = binder_slot_name(&tp.slot) else {
                     return SymVal::present_int("0".into());
                 };
-                let m0 = self.eval_single_event_bool(self.current_slot, inner, let_env);
+                let Some((w, inner)) = strip_formerly_tp(body, tp_name) else {
+                    return SymVal::present_int("0".into());
+                };
+                let inner_env = shed_for_binders(let_env, for_vars);
+                let m0 = self.eval_single_event_bool(self.current_slot, inner, &inner_env);
                 let p0 = smt_and_many(&[self.current_vis, &m0]);
                 let mut sum_terms = vec![format!("(ite {p0} 1 0)")];
                 for l in 0..self.slots.len() {
                     let in_w = self.bucket_in_window_expr(&self.slots[l].bucket_var, w);
-                    let ml = self.eval_single_event_bool(&self.slots[l].event_slot, inner, let_env);
+                    let ml =
+                        self.eval_single_event_bool(&self.slots[l].event_slot, inner, &inner_env);
                     let pl = smt_and_many(&[&self.slot_vis[l], &in_w, &ml]);
                     sum_terms.push(format!("(ite {pl} {} 0)", self.slots[l].mult_var));
                 }
@@ -507,14 +630,22 @@ impl<'a> Tier2SideCx<'a> {
                 let Some(tp_v) = for_vars.iter().find(|v| v.ty == TemporalType::Timepoint) else {
                     return SymVal::present_int("0".into());
                 };
-                let Some((w, inner)) = strip_formerly_tp(body, tp_v.name()) else {
+                let Some(tp_name) = binder_slot_name(&tp_v.slot) else {
                     return SymVal::present_int("0".into());
                 };
-                let bname = bound_var.name();
+                let Some((w, inner)) = strip_formerly_tp(body, tp_name) else {
+                    return SymVal::present_int("0".into());
+                };
+                let Some(bname) = binder_slot_name(bound_var) else {
+                    return SymVal::present_int("0".into());
+                };
+                let mut inner_env = shed_for_binders(let_env, for_vars);
+                inner_env.remove(bname);
                 let mut sum_terms = Vec::with_capacity(self.slots.len() + 1);
 
                 // 当前决策步贡献。
-                let (m0, v0) = self.eval_single_event_with_var(self.current_slot, inner, bname, let_env);
+                let (m0, v0) =
+                    self.eval_single_event_with_var(self.current_slot, inner, bname, &inner_env);
                 if let SymPayload::Int { smt: x0, .. } = &v0.payload {
                     let p0 = smt_and_many(&[self.current_vis, &m0, &v0.pres]);
                     sum_terms.push(format!("(ite {p0} {x0} 0)"));
@@ -527,7 +658,7 @@ impl<'a> Tier2SideCx<'a> {
                         &self.slots[l].event_slot,
                         inner,
                         bname,
-                        let_env,
+                        &inner_env,
                     );
                     if let SymPayload::Int { smt: xl, .. } = &vl.payload {
                         let pl = smt_and_many(&[&self.slot_vis[l], &in_w, &ml, &vl.pres]);
@@ -577,11 +708,17 @@ impl<'a> Tier2SideCx<'a> {
         env: &BTreeMap<String, SymVal>,
     ) -> (String, SymVal) {
         let mut local_env = env.clone();
+        if !target_var.is_empty() {
+            local_env.remove(target_var);
+        }
         let guard = self.eval_single_event_mut(slot, cond, target_var, &mut local_env);
         let bound = if target_var.is_empty() {
             SymVal::absent()
         } else {
-            local_env.get(target_var).cloned().unwrap_or_else(SymVal::absent)
+            local_env
+                .get(target_var)
+                .cloned()
+                .unwrap_or_else(SymVal::absent)
         };
         (guard, bound)
     }
@@ -617,13 +754,8 @@ impl<'a> Tier2SideCx<'a> {
                 let mut e2 = env.clone();
                 let rg = self.eval_single_event_mut(slot, right, target_var, &mut e2);
                 if !target_var.is_empty()
-                    && let Some(merged) = ite_merge_sym_val(
-                        &lg,
-                        &rg,
-                        e1.get(target_var),
-                        e2.get(target_var),
-                        self.em,
-                    )
+                    && let Some(merged) =
+                        ite_merge_sym_val(&lg, &rg, e1.get(target_var), e2.get(target_var), self.em)
                 {
                     env.insert(target_var.to_string(), merged);
                 }
@@ -679,8 +811,9 @@ impl<'a> Tier2SideCx<'a> {
                         match sym_dom_eq_checked(existing, &fval) {
                             Some(eq) => conds.push(eq),
                             None => {
-                                self.em
-                                    .note_unsupported(format!("Tier-2 谓词变量 `{name}` 含不支持类型"));
+                                self.em.note_unsupported(format!(
+                                    "Tier-2 谓词变量 `{name}` 含不支持类型"
+                                ));
                                 return "false".to_string();
                             }
                         }
@@ -714,9 +847,47 @@ impl<'a> Tier2SideCx<'a> {
     }
 }
 
+/// Mirrors `dogwood-language` `shed_for_binders`: drops local aggregate `for` binder names from
+/// `env` so an outer `exists` binding of the same name never shadows the aggregate's own binder.
+fn shed_for_binders(
+    env: &BTreeMap<String, SymVal>,
+    for_vars: &[TypedBinder],
+) -> BTreeMap<String, SymVal> {
+    let mut inner = env.clone();
+    for v in for_vars {
+        if let Some(name) = binder_slot_name(&v.slot) {
+            inner.remove(name);
+        }
+    }
+    inner
+}
+
+fn parse_smt_i64_literal(s: &str) -> Option<i64> {
+    let trimmed = s.trim();
+    if let Some(rest) = trimmed.strip_prefix("(-").and_then(|r| r.strip_suffix(')'))
+        && rest.starts_with(char::is_whitespace)
+    {
+        let digits = rest.trim();
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mag = digits.parse::<u64>().ok()?;
+        i64::try_from(-i128::from(mag)).ok()
+    } else if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        trimmed.parse::<i64>().ok()
+    } else if let Some(digits) = trimmed.strip_prefix('-')
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        trimmed.parse::<i64>().ok()
+    } else {
+        None
+    }
+}
+
 /// 纯 LIA 64 位有符号整数乘法：$m \cdot x = \sum_{t=0}^{62} 2^t \operatorname{ite}(d_t, m, 0) - 2^{63} \operatorname{ite}(d_{63}, m, 0)$。
 pub(crate) fn emit_lia_mul_i64(mult_var: &str, x_smt: &str, em: &mut SmtEmitter) -> String {
-    if let Ok(c) = x_smt.parse::<i64>() {
+    if let Some(c) = parse_smt_i64_literal(x_smt) {
         return if c == 0 {
             "0".to_string()
         } else if c == 1 {
@@ -772,7 +943,11 @@ fn ite_merge_sym_val(
             if a == b {
                 return Some(a.clone());
             }
-            let pres = em.define_fun("t2_orp", "Bool", &format!("(ite {lg} {} {})", a.pres, b.pres));
+            let pres = em.define_fun(
+                "t2_orp",
+                "Bool",
+                &format!("(ite {lg} {} {})", a.pres, b.pres),
+            );
             let payload = match (&a.payload, &b.payload) {
                 (SymPayload::Int { smt: s1, .. }, SymPayload::Int { smt: s2, .. }) => {
                     let s = em.define_fun("t2_orv", "Int", &format!("(ite {lg} {s1} {s2})"));
@@ -808,5 +983,173 @@ fn ite_merge_sym_val(
             };
             Some(SymVal { pres, payload })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dogwood_language::temporal_ast::BinderSlot;
+
+    #[test]
+    fn empty_slots_strict_ticks_never_emits_empty_plus() {
+        let buckets = vec![Tier2Bucket::AgeRange(BucketAgeRange {
+            min_age: 0,
+            max_age: 60,
+        })];
+        let mut em = SmtEmitter::new(0);
+        emit_bucket_capacity_constraints(
+            "sn",
+            &buckets,
+            &[],
+            ClockDiscipline::StrictTicks,
+            &mut em,
+        );
+        assert!(em.lines.is_empty());
+    }
+
+    #[test]
+    fn shed_for_binders_drops_shadowed_local_vars_and_keeps_outer_correlated_vars() {
+        let mut outer = BTreeMap::new();
+        outer.insert("a".to_string(), SymVal::present_int("10".into()));
+        outer.insert("t".to_string(), SymVal::present_int("3".into()));
+        outer.insert("u".to_string(), SymVal::present_string("\"alice\"".into()));
+        let for_vars = vec![
+            TypedBinder {
+                slot: BinderSlot::Name("a".into()),
+                ty: TemporalType::Named(vec!["Long".into()]),
+            },
+            TypedBinder {
+                slot: BinderSlot::Name("t".into()),
+                ty: TemporalType::Timepoint,
+            },
+        ];
+        let inner = shed_for_binders(&outer, &for_vars);
+        assert!(!inner.contains_key("a"));
+        assert!(!inner.contains_key("t"));
+        assert_eq!(
+            inner.get("u"),
+            Some(&SymVal::present_string("\"alice\"".into()))
+        );
+    }
+
+    #[test]
+    fn p9_emit_lia_mul_i64_handles_negative_smt_constants_without_bit_blasting() {
+        let mut em = SmtEmitter::new(0);
+        assert_eq!(emit_lia_mul_i64("m", "(- 5)", &mut em), "(* (- 5) m)");
+        assert_eq!(
+            emit_lia_mul_i64("m", I64_MIN_STR, &mut em),
+            format!("(* {I64_MIN_STR} m)")
+        );
+        assert_eq!(emit_lia_mul_i64("m", "(- 0)", &mut em), "0");
+        assert_eq!(emit_lia_mul_i64("m", "0", &mut em), "0");
+        assert_eq!(emit_lia_mul_i64("m", "1", &mut em), "m");
+        assert_eq!(emit_lia_mul_i64("m", "-7", &mut em), "(* (- 7) m)");
+        assert!(
+            em.lines.is_empty(),
+            "constant scaling must not emit bit-blast vars: {:?}",
+            em.lines
+        );
+
+        let mut em_oob = SmtEmitter::new(0);
+        let _ = emit_lia_mul_i64("m", "(- 9223372036854775809)", &mut em_oob);
+        assert!(em_oob.lines.iter().any(|l| l.contains("bit0")));
+
+        let mut em_var = SmtEmitter::new(0);
+        let _ = emit_lia_mul_i64("m", "(- x)", &mut em_var);
+        assert!(em_var.lines.iter().any(|l| l.contains("bit0")));
+    }
+
+    #[test]
+    fn s8_tier2_array_term_propagates_presence_and_preserves_unsupported()
+    -> std::result::Result<(), String> {
+        use crate::config::MirrorMode;
+        use crate::encoder::CedarAnchorPlan;
+        use crate::sexpr::CedarScriptIndex;
+        use dogwood_language::{PolicySchema, ServiceSchema, UNPINNED_EVENT_SCHEMA};
+
+        let svc = ServiceSchema::builder()
+            .event_schema_str(UNPINNED_EVENT_SCHEMA)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let ps = PolicySchema::from_cedarschema_str(
+            r#"namespace Demo { entity A; entity R; action "Go" appliesTo { principal: [A], resource: [R], context: { input: {} } }; }"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"permit(principal, action, resource);"#,
+            &svc,
+            &ps,
+            &AnalysisConfig::default(),
+        )
+        .map_err(|e| e.to_string())?;
+        let univ = EventUniverse::build(&[&bundle], bundle.envs()[0].env());
+
+        let mut em = SmtEmitter::new(0);
+        let mut bridge = CedarBridge::build(
+            &CedarAnchorPlan::default(),
+            &CedarScriptIndex::default(),
+            &mut em,
+        );
+        bridge.ctx_vals.insert(
+            vec!["input".into(), "opt".into()],
+            SymVal {
+                pres: "p_opt".into(),
+                payload: SymPayload::Int {
+                    smt: "v_opt".into(),
+                    known_slot: None,
+                },
+            },
+        );
+        bridge.ctx_vals.insert(
+            vec!["input".into(), "bad".into()],
+            SymVal::unsupported("unsupported extension"),
+        );
+        let cur_slot = declare_event_slot(
+            &mut em,
+            &univ,
+            "cur",
+            None,
+            true,
+            &bridge,
+            MirrorMode::Strict,
+            "true",
+        );
+        let mut mul_cache = BTreeMap::new();
+        let mut cx = Tier2SideCx {
+            em: &mut em,
+            universe: &univ,
+            bridge: &bridge,
+            buckets: &[],
+            current_slot: &cur_slot,
+            current_vis: "true",
+            slots: &[],
+            slot_vis: &[],
+            mul_cache: &mut mul_cache,
+            agg_cache: BTreeMap::new(),
+        };
+        let empty = cx.compile_term(&TemporalTerm::Array(vec![]), &BTreeMap::new());
+        assert_eq!(empty.pres, "true");
+
+        let opt_arr = cx.compile_term(
+            &TemporalTerm::Array(vec![TemporalTerm::ContextField(vec![
+                "input".into(),
+                "opt".into(),
+            ])]),
+            &BTreeMap::new(),
+        );
+        assert_eq!(opt_arr.pres, "p_opt");
+
+        let mixed = cx.compile_term(
+            &TemporalTerm::Array(vec![
+                TemporalTerm::ContextField(vec!["input".into(), "missing".into()]),
+                TemporalTerm::ContextField(vec!["input".into(), "bad".into()]),
+            ]),
+            &BTreeMap::new(),
+        );
+        assert_eq!(mixed.pres, "false");
+        assert!(mixed.unsupported_reason().is_some());
+        assert!(!em.unsupported_reasons.is_empty());
+        Ok(())
     }
 }

@@ -198,7 +198,7 @@ impl fmt::Display for QueryDomain {
     }
 }
 
-/// Tier-2 扁平重数与槽位加宽配置（落实 M-2、m-3）。
+/// Tier-2 扁平重数、可判定时序路由与 Provider 求解配置（落实 P0–P5 统一裁决）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Tier2Config {
@@ -206,8 +206,22 @@ pub struct Tier2Config {
     pub lazy_slot_widening: bool,
     /// 物理历史长度防回绕上界 $M_{\rm phys}$（须满足 $M_{\rm phys} + 1 \le \mathrm{i64::MAX}$）。
     pub max_phys_history: u64,
-    /// 优先用策略字面阈值收缩贡献上界 $\Delta$ 并合并恒定贡献组。
+    /// 历史配置字段（仅为兼容旧 JSON 配置保留；不再执行不健全的 `max_abs_literal + 1` 幅值收缩）。
     pub shrink_delta_from_literals: bool,
+    /// 启用经完备化守卫核验的整数凸箱求和槽界快路径 $J_{\rm box} = \sum_C (s_C + 1)$。
+    pub enable_convex_box_bound: bool,
+    /// 无记忆左部片段 $\mathcal{F}_{\rm mem0}$ 自动升格 Tier-2 的完备历史长度上限（超出时安全回退 Tier-3）。
+    pub mem0_complete_k_cap: usize,
+    /// 启用扁平大阈值 `count_distinct_within` 的事件可具体化 BAPA 匿名值池后端。
+    pub enable_bapa_distinct: bool,
+    /// 启用单调时钟过去时序 `MTL[0, W]` 单锚时钟监视器与整数 DBM 区可达性后端（支持 24h 窗口与循环加速）。
+    pub enable_clock_monitor: bool,
+    /// 对无循环无递归纯 Rhai 子集执行静态 `(value, err)` SMT 编译（默认开启）。
+    pub compile_pure_rhai: bool,
+    /// 非纯 Rhai 确定性 Provider 的有界逐点 CEGAR 精化最大轮数（0 表示仅单次复核）。
+    pub provider_cegar_max_rounds: usize,
+    /// 可选平台事件录入契约公理（请求-响应同键配对、唯一请求键、单结果约束）。
+    pub platform_contract: crate::session::PlatformContractConfig,
 }
 
 impl Default for Tier2Config {
@@ -215,7 +229,14 @@ impl Default for Tier2Config {
         Self {
             lazy_slot_widening: true,
             max_phys_history: (1u64 << 62) - 1,
-            shrink_delta_from_literals: true,
+            shrink_delta_from_literals: false,
+            enable_convex_box_bound: true,
+            mem0_complete_k_cap: 64,
+            enable_bapa_distinct: true,
+            enable_clock_monitor: true,
+            compile_pure_rhai: true,
+            provider_cegar_max_rounds: 4,
+            platform_contract: crate::session::PlatformContractConfig::default(),
         }
     }
 }

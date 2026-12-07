@@ -1,9 +1,11 @@
 //! `dogwood-symcc`：Dogwood 策略的符号编译、四级可判定求解、SMT 代理桥接与原生重放门禁核心库。
 
 pub mod bundle;
+pub mod classifier;
 pub mod config;
 pub mod encoder;
 pub mod queries;
+pub mod session;
 pub mod sexpr;
 pub mod solver;
 pub mod tier;
@@ -18,9 +20,25 @@ pub use bundle::{
     LeafScopeConstraint, SourceCompileContext, compute_horizon_secs, normalize_unorder_timepoints,
     validate_temporal_windows,
 };
+pub use classifier::{
+    BoundCertificate, ConvexBoxAnalysis, DEFAULT_MEM0_COMPLETE_K_CAP, GreenlightVerdict,
+    I64_MIN_ABS_U64, LeafPolarity, Mem0Classification, Mem0RejectReason, QueryContributionSpec,
+    SoundFlatBound, compute_integer_cone_j, compute_sound_flat_bound,
+    detect_policy_spelling_sensitivity, domain_was_narrowed, effective_symbolic_domain,
+    map_to_greenlight_verdict,
+};
 pub use config::{
     AnalysisConfig, ClockDiscipline, DecisionMode, EngineMode, Error, MirrorMode, QueryDomain,
     ReplayBudget, RequestEnvSummary, Result, Tier2Config,
+};
+pub use queries::{
+    FlowQuerySpec, QuotaRaceQuerySpec, sig_matches_action_spec, solve_cross_partition_bleed,
+    solve_flow_perimeter_query, solve_quota_race_query,
+};
+pub use session::{
+    CompiledBaseScript, CoreScopeKey, CoreValidity, EnvIncrementalSession, IncrementalCheckResult,
+    LearnedCore, PlatformContractConfig, ScopedCoreCache, SessionMetrics, StepPlatformVars,
+    UnsatCoreStatus, emit_platform_contract_axioms, parse_unsat_assumptions_strict,
 };
 pub use solver::{
     CapturedCedarBlock, Cvc5ProcessConfig, DOGWOOD_ANCHOR_PREFIX, DOGWOOD_EXT_PREFIX,
@@ -30,13 +48,13 @@ pub use solver::{
 pub use tier::{
     BucketAgeRange, CheckOutcome, ComparisonKind, ComparisonReport, CustomEnvQuery,
     DecidableFragment, EnvComparisonOutcome, EnvQueryMode, MultiplicitySlotSchedule, ProofScope,
-    TierCertificate, TierLevel, classify_bundle, classify_bundles_pair,
+    TierCertificate, TierLevel, classify_bundle, classify_bundle_for_query, classify_bundles_pair,
+    classify_bundles_pair_for_query,
 };
-pub use queries::{
-    FlowQuerySpec, QuotaRaceQuerySpec, sig_matches_action_spec, solve_cross_partition_bleed,
-    solve_flow_perimeter_query, solve_quota_race_query,
+pub use verifier::{
+    CustomQuerySessionOutput, EnvCustomQuerySession, solve_env_custom_query,
+    solve_env_custom_query_with_core, solve_env_custom_query_with_session,
 };
-pub use verifier::solve_env_custom_query;
 pub use witness::{
     DecisionKind, DeploymentSchedule, ProviderArgPath, ProviderModelTier, ReplayRunOutcome,
     ReplaySideSpec, ReplayVerifier, SideReplayVerdict, TraceWitness, WitnessEntity, WitnessEvent,
