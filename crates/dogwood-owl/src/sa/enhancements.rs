@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use super::engine::{cube_refines, m1_keep_maximal_antichain};
 use super::types::{
-    AccessSummaryResult, AxisFamily, CubeStatus, SigmaKind, SummaryCube, TOP_LABEL, TemporalLattice,
+    AccessSummaryResult, AxisFamily, CubeStatus, SigmaKind, SummaryCube, TOP_LABEL,
+    TemporalLattice, TemporalLatticeKind,
 };
 
 const INVALID_SIGMA_KIND_PROJECTION_NOTE: &str =
@@ -234,7 +235,12 @@ pub struct ProjectionReport {
 /// For every surviving cube whose own conditional cube was [`CubeStatus::VerifiedIrreducible`] and
 /// mapped cleanly to `static_dims`, its residual witness `w in R_c /\ T` also satisfies the static
 /// residual `R_{pi(c)}` (since `R_c = R_{pi(c)} /\ R_{c_T}`), certifying both irreducibility and
-/// antichain exclusivity without additional solver calls.
+/// antichain exclusivity without additional solver calls (callers passing custom `static_dims`
+/// must maintain pairwise-disjoint siblings, matching all internal lattice builders).
+///
+/// The output [`MinimalityCertificate`] inherits `cond.minimality_cert` without ever upgrading
+/// `MinimalityMode::TargetAllow`, weaker `deletion_guarantee` variants, `Unverified` irredundancy,
+/// or `None` into `DomainUnionPreserved`.
 pub fn project_cond_to_may(
     cond: &AccessSummaryResult,
     static_dims: &[TemporalLattice],
@@ -262,6 +268,7 @@ pub fn project_cond_to_may(
     }
 
     let mut all_cond_verified = is_cond_sigma;
+    let mut all_cond_minimal = is_cond_sigma;
     let mut all_mapped_cleanly =
         is_cond_sigma && all_static_dims_valid && missing_static_dim_indices.is_empty();
     let mut projected_entries: Vec<(Vec<usize>, SummaryCube)> =
@@ -270,6 +277,9 @@ pub fn project_cond_to_may(
     for cube in &cond.cubes {
         if cube.status != CubeStatus::VerifiedIrreducible {
             all_cond_verified = false;
+        }
+        if !cube.semantically_minimal {
+            all_cond_minimal = false;
         }
 
         let mut resolved = resolve_cube_static_coords(
@@ -349,11 +359,8 @@ pub fn project_cond_to_may(
     let mut cubes = Vec::with_capacity(antichain.len());
     let mut uncertified_indices = Vec::new();
 
-    for (idx, (_, mut cube)) in antichain.into_iter().enumerate() {
-        if cube.status == CubeStatus::VerifiedIrreducible {
-            cube.semantically_minimal = true;
-        } else {
-            cube.semantically_minimal = false;
+    for (idx, (_, cube)) in antichain.into_iter().enumerate() {
+        if cube.status != CubeStatus::VerifiedIrreducible {
             uncertified_indices.push(idx);
         }
         cubes.push(cube);
@@ -365,12 +372,22 @@ pub fn project_cond_to_may(
         && all_mapped_cleanly
         && uncertified_indices.is_empty();
 
-    let minimality_cert = exact_zero_query.then_some(MinimalityCertificate {
-        mode: MinimalityMode::Domain,
-        deletion_guarantee: MinimalityDeletionGuarantee::DomainUnionPreserved,
-        irredundancy: MinimalityIrredundancyCert::DomainUnionIrredundant,
-        also_domain_irredundant: true,
-    });
+    let all_sources_certified_minimal = cond.global_minimality_certified && all_cond_minimal;
+    let minimality_cert = inherit_projected_minimality_cert(
+        cond.minimality_cert.as_ref(),
+        exact_zero_query,
+        all_sources_certified_minimal,
+    );
+    let irredundancy_verified = minimality_cert
+        .as_ref()
+        .is_some_and(|cert| cert.irredundancy != MinimalityIrredundancyCert::Unverified);
+    let global_minimality_certified =
+        exact_zero_query && all_sources_certified_minimal && irredundancy_verified;
+
+    for cube in &mut cubes {
+        cube.semantically_minimal =
+            cube.status == CubeStatus::VerifiedIrreducible && global_minimality_certified;
+    }
 
     let result = AccessSummaryResult {
         env: cond.env.clone(),
@@ -379,7 +396,7 @@ pub fn project_cond_to_may(
         cubes,
         queries_used: 0,
         truncated: cond.truncated,
-        global_minimality_certified: exact_zero_query,
+        global_minimality_certified,
         proof_scope: cond.proof_scope.clone(),
         single_parent_axioms: cond.single_parent_axioms.clone(),
         minimality_cert,
@@ -392,17 +409,100 @@ pub fn project_cond_to_may(
     }
 }
 
+fn inherit_projected_minimality_cert(
+    source_cert: Option<&MinimalityCertificate>,
+    exact_zero_query: bool,
+    all_sources_certified_minimal: bool,
+) -> Option<MinimalityCertificate> {
+    if !exact_zero_query {
+        return None;
+    }
+    let cert = source_cert?;
+    match cert.mode {
+        MinimalityMode::Domain => {
+            let (irredundancy, also_domain_irredundant) = if !all_sources_certified_minimal {
+                (MinimalityIrredundancyCert::Unverified, false)
+            } else {
+                match cert.irredundancy {
+                    MinimalityIrredundancyCert::DomainUnionIrredundant => {
+                        (MinimalityIrredundancyCert::DomainUnionIrredundant, true)
+                    }
+                    MinimalityIrredundancyCert::TargetCoverIrredundant => (
+                        MinimalityIrredundancyCert::TargetCoverIrredundant,
+                        cert.also_domain_irredundant,
+                    ),
+                    MinimalityIrredundancyCert::Unverified => {
+                        (MinimalityIrredundancyCert::Unverified, false)
+                    }
+                }
+            };
+            Some(MinimalityCertificate {
+                mode: MinimalityMode::Domain,
+                deletion_guarantee: cert.deletion_guarantee,
+                irredundancy,
+                also_domain_irredundant,
+            })
+        }
+        MinimalityMode::TargetAllow => {
+            let deletion_guarantee = match cert.deletion_guarantee {
+                MinimalityDeletionGuarantee::TargetCoveragePreserved
+                | MinimalityDeletionGuarantee::DomainUnionPreserved => {
+                    MinimalityDeletionGuarantee::TargetCoveragePreserved
+                }
+                MinimalityDeletionGuarantee::None => MinimalityDeletionGuarantee::None,
+            };
+            let (irredundancy, also_domain_irredundant) = if !all_sources_certified_minimal {
+                (MinimalityIrredundancyCert::Unverified, false)
+            } else {
+                match cert.irredundancy {
+                    MinimalityIrredundancyCert::TargetCoverIrredundant => (
+                        MinimalityIrredundancyCert::TargetCoverIrredundant,
+                        cert.also_domain_irredundant,
+                    ),
+                    MinimalityIrredundancyCert::DomainUnionIrredundant
+                    | MinimalityIrredundancyCert::Unverified => {
+                        (MinimalityIrredundancyCert::Unverified, false)
+                    }
+                }
+            };
+            Some(MinimalityCertificate {
+                mode: MinimalityMode::TargetAllow,
+                deletion_guarantee,
+                irredundancy,
+                also_domain_irredundant,
+            })
+        }
+    }
+}
+
 fn is_valid_static_lattice(dim: &TemporalLattice) -> bool {
-    if dim.family == AxisFamily::Temporal || dim.nodes.is_empty() {
+    if dim.family == AxisFamily::Temporal
+        || matches!(
+            dim.kind,
+            TemporalLatticeKind::WindowChain | TemporalLatticeKind::ShannonBranch
+        )
+        || dim.nodes.is_empty()
+    {
         return false;
     }
-    if dim.nodes[0].id != 0 || dim.nodes[0].parent.is_some() {
+    if dim.nodes[0].id != 0
+        || dim.nodes[0].parent.is_some()
+        || dim
+            .compiled_terms
+            .first()
+            .and_then(Option::as_ref)
+            .is_some()
+        || (dim.nodes.len() > 1 && dim.compiled_terms.len() != dim.nodes.len())
+    {
         return false;
     }
 
     let mut seen_exprs = BTreeSet::new();
     for (idx, node) in dim.nodes.iter().enumerate() {
         if node.id != idx {
+            return false;
+        }
+        if dim.kind == TemporalLatticeKind::BooleanAtom && node.children.len() > 1 {
             return false;
         }
         let mut seen_children = BTreeSet::new();
@@ -415,7 +515,31 @@ fn is_valid_static_lattice(dim: &TemporalLattice) -> bool {
                 return false;
             }
         }
+        if node.children.len() > 1 {
+            let mut sibling_terms: BTreeSet<&Term> = BTreeSet::new();
+            for &child in &node.children {
+                let Some(compiled) = dim.compiled_terms.get(child).and_then(Option::as_ref) else {
+                    return false;
+                };
+                if compiled.node_id != child {
+                    return false;
+                }
+                let term = &compiled.cedar_or_temporal_term;
+                if *term == Term::from(false) {
+                    continue;
+                }
+                if *term == Term::from(true) || !sibling_terms.insert(term) {
+                    return false;
+                }
+            }
+        }
         if idx > 0 {
+            let Some(compiled) = dim.compiled_terms.get(idx).and_then(Option::as_ref) else {
+                return false;
+            };
+            if compiled.node_id != idx {
+                return false;
+            }
             let Some(parent) = node.parent else {
                 return false;
             };
@@ -800,9 +924,7 @@ mod tests {
         }
     }
 
-    use super::super::types::{
-        CompiledPredicateTerm, DimPriority, LatticeNode, TemporalLatticeKind,
-    };
+    use super::super::types::{CompiledPredicateTerm, DimPriority, LatticeNode};
     use super::*;
 
     fn bool_var(name: &str) -> Term {
@@ -1016,7 +1138,11 @@ mod tests {
             global_minimality_certified: true,
             proof_scope: None,
             single_parent_axioms: Vec::new(),
-            minimality_cert: None,
+            minimality_cert: Some(MinimalityCertificate::from_outcome(
+                MinimalityMode::Domain,
+                true,
+                true,
+            )),
         };
         let report = project_cond_to_may(&cond_exact, &static_dims);
         assert!(report.exact_zero_query);
@@ -1230,5 +1356,273 @@ mod tests {
         };
         assert_eq!(deepest_node_in_dim(&branching, &|id| id == 1 || id == 2), 0);
         assert_eq!(deepest_node_in_dim(&branching, &|id| id == 2), 2);
+    }
+
+    #[test]
+    fn m6_project_cond_to_may_inherits_cert_without_upgrading_target_allow() {
+        let static_dims = [make_chain_dim("principal", AxisFamily::Principal)];
+        let env = sample_env();
+        let mut static_predicates = BTreeMap::new();
+        static_predicates.insert("action".to_string(), env.action.clone());
+        static_predicates.insert("principal".to_string(), "outer".to_string());
+        let mut static_cedar_exprs = BTreeMap::new();
+        static_cedar_exprs.insert(
+            "principal".to_string(),
+            "principal == \"outer\"".to_string(),
+        );
+        let cube = SummaryCube {
+            static_predicates,
+            static_cedar_exprs,
+            temporal_predicates: BTreeMap::from([("t0".to_string(), "within 1h".to_string())]),
+            status: CubeStatus::VerifiedIrreducible,
+            semantically_minimal: true,
+            witnesses: vec![verified_allow_witness()],
+            note: None,
+        };
+        let base_cond = AccessSummaryResult {
+            env,
+            sigma_kind: SigmaKind::Cond,
+            dimensions: vec!["principal".to_string(), "t0".to_string()],
+            cubes: vec![cube],
+            queries_used: 3,
+            truncated: false,
+            global_minimality_certified: true,
+            proof_scope: None,
+            single_parent_axioms: Vec::new(),
+            minimality_cert: None,
+        };
+
+        // 1. TargetAllow certificate must never be upgraded to Domain / DomainUnionPreserved.
+        let target_cert =
+            MinimalityCertificate::from_outcome(MinimalityMode::TargetAllow, true, true);
+        let target_proj = project_cond_to_may(
+            &AccessSummaryResult {
+                minimality_cert: Some(target_cert.clone()),
+                ..base_cond.clone()
+            },
+            &static_dims,
+        );
+        assert!(target_proj.exact_zero_query);
+        assert!(target_proj.result.global_minimality_certified);
+        assert_eq!(target_proj.result.minimality_cert, Some(target_cert));
+
+        // 2. Valid Domain certificate is preserved intact.
+        let domain_cert = MinimalityCertificate::from_outcome(MinimalityMode::Domain, true, true);
+        let domain_proj = project_cond_to_may(
+            &AccessSummaryResult {
+                minimality_cert: Some(domain_cert.clone()),
+                ..base_cond.clone()
+            },
+            &static_dims,
+        );
+        assert!(domain_proj.exact_zero_query);
+        assert!(domain_proj.result.global_minimality_certified);
+        assert_eq!(domain_proj.result.minimality_cert, Some(domain_cert));
+
+        // 3. Domain cert without deletion guarantee stays `None` (never upgraded).
+        let no_del_cert = MinimalityCertificate::from_outcome(MinimalityMode::Domain, false, true);
+        let no_del_proj = project_cond_to_may(
+            &AccessSummaryResult {
+                minimality_cert: Some(no_del_cert.clone()),
+                ..base_cond.clone()
+            },
+            &static_dims,
+        );
+        assert_eq!(no_del_proj.result.minimality_cert, Some(no_del_cert));
+
+        // 4. Unverified irredundancy stays unverified and keeps global_minimality_certified false.
+        let unverified_cert =
+            MinimalityCertificate::from_outcome(MinimalityMode::TargetAllow, true, false);
+        let unverified_proj = project_cond_to_may(
+            &AccessSummaryResult {
+                minimality_cert: Some(unverified_cert.clone()),
+                ..base_cond.clone()
+            },
+            &static_dims,
+        );
+        assert!(!unverified_proj.result.global_minimality_certified);
+        assert_eq!(
+            unverified_proj.result.minimality_cert,
+            Some(unverified_cert)
+        );
+
+        // 5. Absent certificate stays `None` (never fabricated as DomainUnionPreserved).
+        let none_proj = project_cond_to_may(&base_cond, &static_dims);
+        assert!(none_proj.exact_zero_query);
+        assert_eq!(none_proj.result.minimality_cert, None);
+
+        // 6. Custom static lattice with duplicate compiled terms across direct siblings is rejected.
+        let dup_siblings = TemporalLattice {
+            key: "principal".to_string(),
+            family: AxisFamily::Principal,
+            kind: TemporalLatticeKind::StaticTree,
+            priority: DimPriority::High,
+            nodes: vec![
+                LatticeNode {
+                    id: 0,
+                    label: TOP_LABEL.to_string(),
+                    cedar_expr: None,
+                    parent: None,
+                    children: vec![1, 2],
+                },
+                LatticeNode {
+                    id: 1,
+                    label: "outer".to_string(),
+                    cedar_expr: Some("principal == \"outer\"".to_string()),
+                    parent: Some(0),
+                    children: Vec::new(),
+                },
+                LatticeNode {
+                    id: 2,
+                    label: "alias".to_string(),
+                    cedar_expr: Some("(principal == \"outer\")".to_string()),
+                    parent: Some(0),
+                    children: Vec::new(),
+                },
+            ],
+            compiled_terms: vec![
+                None,
+                Some(CompiledPredicateTerm::new(1, bool_var("same_atom"))),
+                Some(CompiledPredicateTerm::new(2, bool_var("same_atom"))),
+            ],
+        };
+        let dup_proj = project_cond_to_may(&base_cond, &[dup_siblings]);
+        assert!(!dup_proj.exact_zero_query);
+        assert_eq!(dup_proj.result.minimality_cert, None);
+    }
+
+    #[test]
+    fn r2_m6_project_cond_to_may_does_not_overstamp_unverified_or_missing_cert() {
+        let static_dims = [make_chain_dim("principal", AxisFamily::Principal)];
+        let env = sample_env();
+        let make_verified_cube = |minimal: bool, t_label: &str| SummaryCube {
+            static_predicates: BTreeMap::from([
+                ("action".to_string(), env.action.clone()),
+                ("principal".to_string(), "outer".to_string()),
+            ]),
+            static_cedar_exprs: BTreeMap::from([(
+                "principal".to_string(),
+                "principal == \"outer\"".to_string(),
+            )]),
+            temporal_predicates: BTreeMap::from([("t0".to_string(), t_label.to_string())]),
+            status: CubeStatus::VerifiedIrreducible,
+            semantically_minimal: minimal,
+            witnesses: vec![verified_allow_witness()],
+            note: None,
+        };
+
+        // 1. Unverified irredundancy keeps both `global_minimality_certified` and `semantically_minimal` false.
+        let unverified_cert =
+            MinimalityCertificate::from_outcome(MinimalityMode::Domain, true, false);
+        let unverified_cond = AccessSummaryResult {
+            env: env.clone(),
+            sigma_kind: SigmaKind::Cond,
+            dimensions: vec!["principal".to_string(), "t0".to_string()],
+            cubes: vec![make_verified_cube(false, "within 1h")],
+            queries_used: 2,
+            truncated: false,
+            global_minimality_certified: false,
+            proof_scope: None,
+            single_parent_axioms: Vec::new(),
+            minimality_cert: Some(unverified_cert.clone()),
+        };
+        let unverified_proj = project_cond_to_may(&unverified_cond, &static_dims);
+        assert!(unverified_proj.exact_zero_query);
+        assert!(!unverified_proj.result.global_minimality_certified);
+        assert!(!unverified_proj.result.cubes[0].semantically_minimal);
+        assert_eq!(
+            unverified_proj.result.minimality_cert,
+            Some(unverified_cert)
+        );
+
+        // 2. Absent certificate with `global_minimality_certified = false` is never upgraded to true.
+        let none_false_cond = AccessSummaryResult {
+            cubes: vec![make_verified_cube(true, "within 1h")],
+            global_minimality_certified: false,
+            minimality_cert: None,
+            ..unverified_cond.clone()
+        };
+        let none_false_proj = project_cond_to_may(&none_false_cond, &static_dims);
+        assert!(none_false_proj.exact_zero_query);
+        assert_eq!(none_false_proj.result.minimality_cert, None);
+        assert!(!none_false_proj.result.global_minimality_certified);
+        assert!(!none_false_proj.result.cubes[0].semantically_minimal);
+
+        // 3. Absent certificate even with `global_minimality_certified = true` stays uncertified.
+        let none_true_cond = AccessSummaryResult {
+            global_minimality_certified: true,
+            ..none_false_cond
+        };
+        let none_true_proj = project_cond_to_may(&none_true_cond, &static_dims);
+        assert!(none_true_proj.exact_zero_query);
+        assert_eq!(none_true_proj.result.minimality_cert, None);
+        assert!(!none_true_proj.result.global_minimality_certified);
+        assert!(!none_true_proj.result.cubes[0].semantically_minimal);
+
+        // 4. Merged same-coordinate source cubes where one is non-minimal must keep projected cube non-minimal.
+        let verified_cert = MinimalityCertificate::from_outcome(MinimalityMode::Domain, true, true);
+        let mixed_min_cond = AccessSummaryResult {
+            cubes: vec![
+                make_verified_cube(true, "within 1h"),
+                make_verified_cube(false, "within 5m"),
+            ],
+            global_minimality_certified: true,
+            minimality_cert: Some(verified_cert.clone()),
+            ..unverified_cond.clone()
+        };
+        let mixed_min_proj = project_cond_to_may(&mixed_min_cond, &static_dims);
+        assert!(!mixed_min_proj.result.global_minimality_certified);
+        assert!(!mixed_min_proj.result.cubes[0].semantically_minimal);
+        assert_eq!(
+            mixed_min_proj
+                .result
+                .minimality_cert
+                .as_ref()
+                .map(|c| c.irredundancy),
+            Some(MinimalityIrredundancyCert::Unverified)
+        );
+
+        // 5. Custom static lattice with missing `compiled_terms` on siblings is rejected.
+        let missing_terms_siblings = TemporalLattice {
+            key: "principal".to_string(),
+            family: AxisFamily::Principal,
+            kind: TemporalLatticeKind::StaticTree,
+            priority: DimPriority::High,
+            nodes: vec![
+                LatticeNode {
+                    id: 0,
+                    label: TOP_LABEL.to_string(),
+                    cedar_expr: None,
+                    parent: None,
+                    children: vec![1, 2],
+                },
+                LatticeNode {
+                    id: 1,
+                    label: "outer".to_string(),
+                    cedar_expr: Some("principal == \"outer\"".to_string()),
+                    parent: Some(0),
+                    children: Vec::new(),
+                },
+                LatticeNode {
+                    id: 2,
+                    label: "overlap".to_string(),
+                    cedar_expr: Some("principal in Demo::Group::\"all\"".to_string()),
+                    parent: Some(0),
+                    children: Vec::new(),
+                },
+            ],
+            compiled_terms: Vec::new(),
+        };
+        let valid_cond = AccessSummaryResult {
+            cubes: vec![make_verified_cube(true, "within 1h")],
+            global_minimality_certified: true,
+            minimality_cert: Some(verified_cert),
+            ..unverified_cond
+        };
+        let missing_proj = project_cond_to_may(&valid_cond, &[missing_terms_siblings]);
+        assert!(!missing_proj.exact_zero_query);
+        assert!(!missing_proj.result.global_minimality_certified);
+        assert!(!missing_proj.result.cubes[0].semantically_minimal);
+        assert_eq!(missing_proj.result.minimality_cert, None);
     }
 }

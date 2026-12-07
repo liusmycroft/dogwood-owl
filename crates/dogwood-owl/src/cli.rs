@@ -20,7 +20,7 @@ use crate::report::{
 };
 use crate::sa::{
     AccessSummaryBudget, AccessSummaryResult, CubeStatus, MinimalityMode, SaTraceReport, SigmaKind,
-    export_ceiling, export_static_projection_ceiling, summarize_access,
+    export_ceiling_with_schema, export_static_projection_ceiling_with_schema, summarize_access,
     summarize_access_with_trace, summarize_all_tiers, summarize_all_tiers_with_trace,
 };
 
@@ -469,6 +469,13 @@ fn comparison_exit_code(report: &ComparisonReport) -> i32 {
     if report.passed {
         EXIT_OK
     } else if report.env_outcomes.iter().any(|e| {
+        matches!(
+            e.outcome,
+            CheckOutcome::Counterexample { .. } | CheckOutcome::SymbolicSat { .. }
+        )
+    }) {
+        EXIT_FINDING
+    } else if report.env_outcomes.iter().any(|e| {
         matches!(e.outcome, CheckOutcome::Unknown { .. }) && !e.outcome.is_conservative_unknown()
     }) {
         EXIT_ERROR
@@ -483,12 +490,16 @@ fn perimeter_exit_code(perimeter: Option<&PerimeterReport>) -> i32 {
     };
     if report.clean {
         EXIT_OK
-    } else if !report.violations.is_empty()
-        && report
-            .violations
-            .iter()
-            .all(|v| matches!(v.outcome, CheckOutcome::Unknown { .. }))
-    {
+    } else if report.violations.iter().any(|v| {
+        matches!(
+            v.outcome,
+            CheckOutcome::Counterexample { .. } | CheckOutcome::SymbolicSat { .. }
+        )
+    }) {
+        EXIT_FINDING
+    } else if report.violations.iter().any(|v| {
+        matches!(v.outcome, CheckOutcome::Unknown { .. }) && !v.outcome.is_conservative_unknown()
+    }) {
         EXIT_ERROR
     } else {
         EXIT_FINDING
@@ -712,7 +723,7 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
                 } else {
                     summaries.clone()
                 };
-                let ceiling_text = export_ceiling(&target)?;
+                let ceiling_text = export_ceiling_with_schema(&target, bundle.augmented_schema())?;
                 fs::write(path, ceiling_text).map_err(|source| Error::Io {
                     path: path.to_path_buf(),
                     source,
@@ -728,7 +739,10 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
                 } else {
                     summaries.clone()
                 };
-                let ceiling_text = export_static_projection_ceiling(&target)?;
+                let ceiling_text = export_static_projection_ceiling_with_schema(
+                    &target,
+                    bundle.augmented_schema(),
+                )?;
                 fs::write(path, ceiling_text).map_err(|source| Error::Io {
                     path: path.to_path_buf(),
                     source,
@@ -1504,5 +1518,194 @@ mod tests {
             warnings: Vec::new(),
         };
         assert_eq!(perimeter_exit_code(Some(&mixed_symbolic)), EXIT_FINDING);
+    }
+
+    #[test]
+    fn m9_exit_codes_handle_conservative_unknown_and_mixed_cex_timeout() {
+        use std::collections::BTreeMap;
+
+        use dogwood_symcc::{
+            ComparisonKind, EnvComparisonOutcome, ProofScope, ProviderModelTier, RequestEnvSummary,
+            TierLevel, TraceWitness, WitnessStatus,
+        };
+
+        use crate::report::{PerimeterDimension, PerimeterViolation};
+
+        let env = RequestEnvSummary {
+            principal: "Demo::Agent".into(),
+            action: r#"Demo::Action::"Transfer""#.into(),
+            resource: "Demo::Account".into(),
+        };
+        let conservative_unknown = CheckOutcome::Unknown {
+            reason: "ProviderModelTier::UninterpretedCongruence 单次原生 Rhai 复核未复现候选模型"
+                .into(),
+        };
+        let timeout_unknown = CheckOutcome::Unknown {
+            reason: "cvc5 返回 unknown（可能触发 --tlimit-per 超时）".into(),
+        };
+        let cex = CheckOutcome::Counterexample {
+            witness: TraceWitness {
+                status: WitnessStatus::VerifiedReplay,
+                schedule: DeploymentSchedule::ColdStart,
+                events: Vec::new(),
+                entities: Vec::new(),
+                provider_observations: BTreeMap::new(),
+                verdicts: Vec::new(),
+            },
+        };
+        let scope = ProofScope::from_config(
+            &AnalysisConfig::default(),
+            ProviderModelTier::None,
+            TierLevel::Tier2ExactDecidable,
+        );
+        let sym_sat = CheckOutcome::SymbolicSat {
+            scope: scope.clone(),
+            required_len: 500,
+            reason: "exceeds replay budget".into(),
+            witness: None,
+        };
+        let proved = CheckOutcome::Proved { scope };
+
+        let conservative_only_perim = PerimeterReport {
+            clean: false,
+            violations: vec![PerimeterViolation {
+                dimension: PerimeterDimension::Flow,
+                env: env.clone(),
+                message: "conservative unknown".into(),
+                outcome: conservative_unknown.clone(),
+            }],
+            dimension_scopes: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        assert_eq!(
+            perimeter_exit_code(Some(&conservative_only_perim)),
+            EXIT_FINDING
+        );
+
+        let mixed_unknown_perim = PerimeterReport {
+            clean: false,
+            violations: vec![
+                PerimeterViolation {
+                    dimension: PerimeterDimension::Flow,
+                    env: env.clone(),
+                    message: "timeout".into(),
+                    outcome: timeout_unknown.clone(),
+                },
+                PerimeterViolation {
+                    dimension: PerimeterDimension::Network,
+                    env: env.clone(),
+                    message: "conservative".into(),
+                    outcome: conservative_unknown.clone(),
+                },
+            ],
+            dimension_scopes: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        assert_eq!(perimeter_exit_code(Some(&mixed_unknown_perim)), EXIT_ERROR);
+
+        let mixed_cex_and_unknown_perim = PerimeterReport {
+            clean: false,
+            violations: vec![
+                PerimeterViolation {
+                    dimension: PerimeterDimension::Flow,
+                    env: env.clone(),
+                    message: "timeout".into(),
+                    outcome: timeout_unknown.clone(),
+                },
+                PerimeterViolation {
+                    dimension: PerimeterDimension::Network,
+                    env: env.clone(),
+                    message: "conservative".into(),
+                    outcome: conservative_unknown.clone(),
+                },
+                PerimeterViolation {
+                    dimension: PerimeterDimension::Identity,
+                    env: env.clone(),
+                    message: "confirmed cex".into(),
+                    outcome: cex.clone(),
+                },
+            ],
+            dimension_scopes: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        assert_eq!(
+            perimeter_exit_code(Some(&mixed_cex_and_unknown_perim)),
+            EXIT_FINDING
+        );
+
+        let cex_and_timeout = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Implies,
+            vec![
+                EnvComparisonOutcome {
+                    env: env.clone(),
+                    outcome: timeout_unknown.clone(),
+                },
+                EnvComparisonOutcome {
+                    env: env.clone(),
+                    outcome: cex,
+                },
+            ],
+        );
+        assert_eq!(comparison_exit_code(&cex_and_timeout), EXIT_FINDING);
+
+        let sym_and_timeout = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Implies,
+            vec![
+                EnvComparisonOutcome {
+                    env: env.clone(),
+                    outcome: timeout_unknown.clone(),
+                },
+                EnvComparisonOutcome {
+                    env: env.clone(),
+                    outcome: sym_sat,
+                },
+            ],
+        );
+        assert_eq!(comparison_exit_code(&sym_and_timeout), EXIT_FINDING);
+
+        let proved_and_timeout = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Implies,
+            vec![
+                EnvComparisonOutcome {
+                    env: env.clone(),
+                    outcome: proved.clone(),
+                },
+                EnvComparisonOutcome {
+                    env: env.clone(),
+                    outcome: timeout_unknown.clone(),
+                },
+            ],
+        );
+        assert_eq!(comparison_exit_code(&proved_and_timeout), EXIT_ERROR);
+
+        let conservative_and_timeout = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Implies,
+            vec![
+                EnvComparisonOutcome {
+                    env: env.clone(),
+                    outcome: conservative_unknown.clone(),
+                },
+                EnvComparisonOutcome {
+                    env: env.clone(),
+                    outcome: timeout_unknown,
+                },
+            ],
+        );
+        assert_eq!(comparison_exit_code(&conservative_and_timeout), EXIT_ERROR);
+
+        let proved_and_conservative = ComparisonReport::from_env_outcomes(
+            ComparisonKind::Implies,
+            vec![
+                EnvComparisonOutcome {
+                    env: env.clone(),
+                    outcome: proved,
+                },
+                EnvComparisonOutcome {
+                    env,
+                    outcome: conservative_unknown,
+                },
+            ],
+        );
+        assert_eq!(comparison_exit_code(&proved_and_conservative), EXIT_FINDING);
     }
 }

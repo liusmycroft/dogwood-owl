@@ -950,11 +950,27 @@ fn check_key_comparisons(
     }
 }
 
+fn format_canonical_decimal(scaled: i64) -> String {
+    let neg = scaled < 0;
+    let abs = scaled.unsigned_abs();
+    let whole = abs / 10_000;
+    let frac = abs % 10_000;
+    if neg {
+        format!("-{whole}.{frac:04}")
+    } else {
+        format!("{whole}.{frac:04}")
+    }
+}
+
 fn term_to_const(term: &TemporalTerm) -> Option<BapaConstTerm> {
     match term {
         TemporalTerm::Bool(b) => Some(BapaConstTerm::Bool(*b)),
         TemporalTerm::Integer(n) => Some(BapaConstTerm::Int(*n)),
-        TemporalTerm::Decimal(d) => Some(BapaConstTerm::Decimal(d.clone())),
+        TemporalTerm::Decimal(d) => Some(BapaConstTerm::Decimal(
+            parse_decimal_scaled(d)
+                .map(format_canonical_decimal)
+                .unwrap_or_else(|| d.clone()),
+        )),
         TemporalTerm::String(s) => Some(BapaConstTerm::String(s.clone())),
         TemporalTerm::Entity { ty, id } => Some(BapaConstTerm::Entity {
             ty: ty.clone(),
@@ -1224,6 +1240,21 @@ fn concrete_literals_contradict(v1: &BapaConstTerm, v2: &BapaConstTerm) -> bool 
     }
 }
 
+fn concrete_literals_equivalent(v1: &BapaConstTerm, v2: &BapaConstTerm) -> bool {
+    if !is_concrete_literal(v1) || !is_concrete_literal(v2) {
+        return false;
+    }
+    match (v1, v2) {
+        (BapaConstTerm::Decimal(d1), BapaConstTerm::Decimal(d2)) => {
+            matches!(
+                (parse_decimal_scaled(d1), parse_decimal_scaled(d2)),
+                (Some(s1), Some(s2)) if s1 == s2
+            )
+        }
+        _ => v1 == v2,
+    }
+}
+
 fn assignment_consistent_with_prefix(
     atoms: &[BapaNonKeyAtom],
     idx: usize,
@@ -1253,8 +1284,13 @@ fn assignment_consistent_with_prefix(
                     path: p2,
                     value: v2,
                 },
-            ) if p1 == p2 && prev_val && val && concrete_literals_contradict(v1, v2) => {
-                return false;
+            ) if p1 == p2 => {
+                if prev_val && val && concrete_literals_contradict(v1, v2) {
+                    return false;
+                }
+                if prev_val != val && concrete_literals_equivalent(v1, v2) {
+                    return false;
+                }
             }
             _ => {}
         }
@@ -2328,6 +2364,9 @@ fn resolve_ctx_across_sides(
             if let Some(reason) = v.unsupported_reason() {
                 em.note_unsupported(reason.to_string());
             }
+            if let SymPayload::Int { smt, .. } | SymPayload::Decimal(smt) = &v.payload {
+                em.prefer_int2bv_bridge(smt);
+            }
             return v;
         }
     }
@@ -2344,6 +2383,9 @@ fn resolve_scope_across_sides(
         if !v.is_statically_absent() {
             if let Some(reason) = v.unsupported_reason() {
                 em.note_unsupported(reason.to_string());
+            }
+            if let SymPayload::Int { smt, .. } | SymPayload::Decimal(smt) = &v.payload {
+                em.prefer_int2bv_bridge(smt);
             }
             return v;
         }
@@ -2600,12 +2642,18 @@ impl<'a> BapaSideCx<'a> {
                 if let Some(reason) = v.unsupported_reason() {
                     self.em.note_unsupported(reason.to_string());
                 }
+                if let SymPayload::Int { smt, .. } | SymPayload::Decimal(smt) = &v.payload {
+                    self.em.prefer_int2bv_bridge(smt);
+                }
                 v
             }
             TemporalTerm::ScopeField(p) => {
                 let v = self.bridge.resolve_scope_path(p);
                 if let Some(reason) = v.unsupported_reason() {
                     self.em.note_unsupported(reason.to_string());
+                }
+                if let SymPayload::Int { smt, .. } | SymPayload::Decimal(smt) = &v.payload {
+                    self.em.prefer_int2bv_bridge(smt);
                 }
                 v
             }
@@ -4263,5 +4311,32 @@ mod tests {
 
         assert!(em_dis.lines.len() < em_sh.lines.len());
         assert!(em_dis.value_queries.len() < em_sh.value_queries.len());
+    }
+
+    #[test]
+    fn ap_b_minor4_decimal_literals_normalize_and_prune_asymmetric_assignments() {
+        assert_eq!(
+            term_to_const(&TemporalTerm::Decimal("1.5".into())),
+            term_to_const(&TemporalTerm::Decimal("1.50".into()))
+        );
+        assert_eq!(
+            term_to_const(&TemporalTerm::Decimal("-0.5".into())),
+            term_to_const(&TemporalTerm::Decimal("-0.5000".into()))
+        );
+        let p = vec!["input".to_string(), "price".to_string()];
+        let atoms = vec![
+            BapaNonKeyAtom::FieldEq {
+                path: p.clone(),
+                value: BapaConstTerm::Decimal("1.5".into()),
+            },
+            BapaNonKeyAtom::FieldEq {
+                path: p,
+                value: BapaConstTerm::Decimal("1.50".into()),
+            },
+        ];
+        assert!(assignment_consistent_with_prefix(&atoms, 1, false, 0b0));
+        assert!(assignment_consistent_with_prefix(&atoms, 1, true, 0b1));
+        assert!(!assignment_consistent_with_prefix(&atoms, 1, true, 0b0));
+        assert!(!assignment_consistent_with_prefix(&atoms, 1, false, 0b1));
     }
 }

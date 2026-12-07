@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use cedar_policy_core::validator::types::Type as ValType;
+use cedar_policy_core::validator::types::{Attributes, EntityKind, OpenTag, Type as ValType};
 use cedar_policy_core::validator::{ValidatorEntityTypeKind, ValidatorSchema};
 use cedar_policy_symcc::op::{ExtOp, Op, Uuf};
 use cedar_policy_symcc::term::{Term, TermPrim, TermVar};
@@ -35,7 +35,7 @@ use crate::encoder::tier2::{Tier2Bucket, Tier2EncodedMeta};
 use crate::encoder::tier3::Tier3EncodedMeta;
 use crate::encoder::{
     CedarAnchorPlan, EventSigInfo, EventUniverse, SymEventSlot, TemporalSort,
-    lookup_action_context_valtype,
+    find_action_context_attrs, lookup_action_context_valtype,
 };
 use crate::sexpr::{
     CedarScriptIndex, SExpr, apply_validator_schema, entity_literal_smt, parse_single_sexpr,
@@ -370,6 +370,7 @@ pub struct ReplaySideSpec<'a> {
 }
 
 /// 单侧重放观测明细（含最后一步的时序叶求值快照、逐步裁决记录与实际 Cedar 请求/实体环境）。
+#[derive(Debug)]
 pub struct ReplayRunOutcome {
     pub witness: TraceWitness,
     pub last_leaf_bindings: Vec<TemporalBindings>,
@@ -377,11 +378,19 @@ pub struct ReplayRunOutcome {
     pub step_decisions: Vec<Vec<Option<DecisionKind>>>,
 }
 
+/// Returns `true` when a native `dogwood-language` diagnostic string comes from
+/// provider evaluation or provider output conformance rather than request scope,
+/// request conformance, entity-store building, or temporal evaluation.
+pub(crate) fn is_provider_eval_error(msg: &str) -> bool {
+    msg.starts_with("provider `") || msg.starts_with("nonconforming provider output:")
+}
+
 /// 单次原生重放尝试的完整观测（即使触发 `ReplayMismatch` 也保留已采集的 Provider 输出）。
 pub(crate) struct CapturedReplayAttempt {
     pub result: Result<ReplayRunOutcome>,
     pub provider_observations: BTreeMap<String, serde_json::Value>,
     pub entered_cedar: Vec<bool>,
+    pub last_response_errors: Vec<Vec<String>>,
 }
 
 /// 原生重放门禁核验器：使用同配置 `dogwood_language::Authorizer::submit` 逐步核验候选轨迹。
@@ -440,6 +449,7 @@ impl ReplayVerifier {
     ) -> CapturedReplayAttempt {
         let mut provider_observations: BTreeMap<String, serde_json::Value> = BTreeMap::new();
         let mut entered_cedar = Vec::with_capacity(sides.len());
+        let mut last_response_errors: Vec<Vec<String>> = Vec::with_capacity(sides.len());
 
         let result = (|| -> Result<ReplayRunOutcome> {
             if events.is_empty() {
@@ -472,7 +482,19 @@ impl ReplayVerifier {
                     .mirror_rule(mirror_rule)
                     .policy_engine(RecordingPolicyEngine::new(Arc::clone(&captured_env)))
                     .temporal_engine(RecordingTemporalEngine::new(Arc::clone(&recorded)));
-                if spec.engine_mode == EngineMode::Partitioned {
+                let initial_engine_mode = if is_live_new {
+                    if self.config.engine_mode == EngineMode::Partitioned
+                        || sides[0].engine_mode == EngineMode::Partitioned
+                        || sides[1].engine_mode == EngineMode::Partitioned
+                    {
+                        EngineMode::Partitioned
+                    } else {
+                        EngineMode::Global
+                    }
+                } else {
+                    spec.engine_mode
+                };
+                if initial_engine_mode == EngineMode::Partitioned {
                     builder = builder.partition_temporal();
                 }
                 let mut authorizer = builder.build()?;
@@ -524,9 +546,14 @@ impl ReplayVerifier {
                     }
                 }
 
-                // 在检查裁决/错误/叶值失配之前先提取实际进入 Cedar 的 Provider 观测。
+                // 在检查裁决/错误/叶值失配之前先提取实际进入 Cedar 的 Provider 观测与末步诊断。
                 let final_env = captured_env.lock().ok().and_then(|mut g| g.take());
                 entered_cedar.push(final_env.is_some());
+                let side_errors: Vec<String> = final_response
+                    .as_ref()
+                    .map(|r| r.diagnostics().errors().map(ToString::to_string).collect())
+                    .unwrap_or_default();
+                last_response_errors.push(side_errors);
                 if let Some((ref req, _)) = final_env
                     && let Some(ctx) = req.context()
                     && let Ok(serde_json::Value::Object(ctx_map)) = ctx.to_json_value()
@@ -628,33 +655,25 @@ impl ReplayVerifier {
             result,
             provider_observations,
             entered_cedar,
+            last_response_errors,
         }
     }
 }
 
 type ConcreteUufMap = BTreeMap<Arc<Uuf>, Box<dyn Fn(Term) -> Term>>;
 
-/// 基于原生重放产出的真实 `(Request, Entities)`，将 `target_terms` 具体求值并核验全部为 `true`（落实 C-5 与决策 1A）。
-pub(crate) fn verify_target_terms_on_concrete_env(
+fn build_concrete_term_env(
     env_bundle: &CompiledEnvBundle,
     schema: &cedar_policy::Schema,
     request: &cedar_policy::Request,
     entities: &cedar_policy::Entities,
-    target_terms: &[Term],
-    step: usize,
-) -> Result<()> {
-    if target_terms.is_empty() {
-        return Ok(());
-    }
+) -> std::result::Result<(SymEnv, BTreeMap<TermVar, Term>, ConcreteUufMap), String> {
     let concrete_env = SymccEnv {
         request: request.clone(),
         entities: entities.clone(),
     };
     let concrete_symenv = SymEnv::from_concrete_env(env_bundle.env(), schema, &concrete_env)
-        .map_err(|e| Error::ReplayMismatch {
-            step,
-            detail: format!("构造具体符号环境以复核 target_terms 失败: {e}"),
-        })?;
+        .map_err(|e| e.to_string())?;
 
     let symenv = env_bundle.symenv();
     let mut var_map: BTreeMap<TermVar, Term> = BTreeMap::new();
@@ -719,6 +738,97 @@ pub(crate) fn verify_target_terms_on_concrete_env(
             }
         }
     }
+
+    Ok((concrete_symenv, var_map, uuf_map))
+}
+
+fn term_uses_unmapped_symbol(
+    term: &Term,
+    var_map: &BTreeMap<TermVar, Term>,
+    uuf_map: &ConcreteUufMap,
+) -> bool {
+    match term {
+        Term::Prim(..) | Term::None(..) => false,
+        Term::Var(v) => !var_map.contains_key(v),
+        Term::Some(inner) => term_uses_unmapped_symbol(inner, var_map, uuf_map),
+        Term::Set { elts, .. } => elts
+            .iter()
+            .any(|e| term_uses_unmapped_symbol(e, var_map, uuf_map)),
+        Term::Record(rec) => rec
+            .values()
+            .any(|v| term_uses_unmapped_symbol(v, var_map, uuf_map)),
+        Term::App { op, args, .. } => {
+            if let Op::Uuf(uuf) = op
+                && !uuf_map.contains_key(uuf)
+            {
+                return true;
+            }
+            args.iter()
+                .any(|a| term_uses_unmapped_symbol(a, var_map, uuf_map))
+        }
+    }
+}
+
+/// Evaluates registered boolean `Term` probes against the concrete replayed Cedar `(Request, Entities)`
+/// (including real temporal leaves and native Rhai provider outputs), returning `None` for any probe
+/// that references unmapped symbols or fails to reduce to a boolean literal.
+pub(crate) fn evaluate_bool_terms_on_concrete_env(
+    env_bundle: &CompiledEnvBundle,
+    schema: &cedar_policy::Schema,
+    request: &cedar_policy::Request,
+    entities: &cedar_policy::Entities,
+    terms: &[Term],
+) -> Vec<Option<bool>> {
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let Ok((concrete_symenv, var_map, uuf_map)) =
+        build_concrete_term_env(env_bundle, schema, request, entities)
+    else {
+        return vec![None; terms.len()];
+    };
+    let mut out = Vec::with_capacity(terms.len());
+    for term in terms {
+        if *term == Term::from(true) {
+            out.push(Some(true));
+            continue;
+        }
+        if *term == Term::from(false) {
+            out.push(Some(false));
+            continue;
+        }
+        if term_uses_unmapped_symbol(term, &var_map, &uuf_map) {
+            out.push(None);
+            continue;
+        }
+        let mut cache: HashMap<*const Term, Term> = HashMap::new();
+        match eval_term_concrete(term, &var_map, &uuf_map, &concrete_symenv, &mut cache) {
+            Term::Prim(TermPrim::Bool(b)) => out.push(Some(b)),
+            _ => out.push(None),
+        }
+    }
+    out
+}
+
+/// 基于原生重放产出的真实 `(Request, Entities)`，将 `target_terms` 具体求值并核验全部为 `true`（落实 C-5 与决策 1A）。
+pub(crate) fn verify_target_terms_on_concrete_env(
+    env_bundle: &CompiledEnvBundle,
+    schema: &cedar_policy::Schema,
+    request: &cedar_policy::Request,
+    entities: &cedar_policy::Entities,
+    target_terms: &[Term],
+    step: usize,
+) -> Result<()> {
+    if target_terms.is_empty() {
+        return Ok(());
+    }
+    let (concrete_symenv, var_map, uuf_map) =
+        build_concrete_term_env(env_bundle, schema, request, entities).map_err(|e| {
+            Error::ReplayMismatch {
+                step,
+                detail: format!("构造具体符号环境以复核 target_terms 失败: {e}"),
+            }
+        })?;
 
     for (idx, term) in target_terms.iter().enumerate() {
         let mut cache: HashMap<*const Term, Term> = HashMap::new();
@@ -2034,6 +2144,24 @@ pub(crate) fn materialize_pure_cedar_event(
     vs: &ValidatorSchema,
     mirror: MirrorMode,
 ) -> Result<Vec<Event>> {
+    materialize_pure_cedar_event_with_slot(None, cedar, universe, vs, mirror)
+}
+
+/// Like [`materialize_pure_cedar_event`], materializing from an evaluated terminal [`SymEventSlot`]
+/// when the SMT query explicitly declared one (for example, dual queries with diverging decision-event
+/// conformance or `QueryDomain::SubmitDomain`).
+pub(crate) fn materialize_pure_cedar_event_with_slot(
+    terminal_slot: Option<(&SymEventSlot, &BTreeMap<String, String>)>,
+    cedar: &DecodedCedarState,
+    universe: &EventUniverse,
+    vs: &ValidatorSchema,
+    mirror: MirrorMode,
+) -> Result<Vec<Event>> {
+    if let Some((slot, extracted)) = terminal_slot {
+        let ev =
+            build_event_from_slot(0, slot, extracted, Some(cedar), universe, vs, mirror, true)?;
+        return Ok(vec![ev]);
+    }
     let sig_id = *universe
         .current_decision_sigs
         .first()
@@ -2042,45 +2170,20 @@ pub(crate) fn materialize_pure_cedar_event(
         .signatures
         .get(sig_id)
         .ok_or_else(|| Error::Serialization("缺少当前决策事件签名".into()))?;
-    let mut logged = BTreeMap::new();
-    // 拷贝基础 input 与全部对称 pin 字段（scope 与 context）到 logged，满足 Strict/Current 镜像一致性。
-    if let Some(inp) = cedar.request_context.get("input") {
-        logged.insert("input".to_string(), inp.clone());
-    }
-    for pins in &sig.side_pins {
-        for pin in pins {
-            if lookup_nested_path(&logged, pin.field_path()).is_some() {
-                continue;
-            }
-            let mirrored = match pin.root() {
-                EventPinRoot::Scope => match pin.target_path() {
-                    [r] if r == "principal" => Some(Value::Entity {
-                        ty: cedar.principal.0.clone(),
-                        id: cedar.principal.1.clone(),
-                    }),
-                    [r] if r == "resource" => Some(Value::Entity {
-                        ty: cedar.resource.0.clone(),
-                        id: cedar.resource.1.clone(),
-                    }),
-                    [r, tail @ ..] if r == "principal" && !tail.is_empty() => {
-                        lookup_entity_attr_path(cedar, &cedar.principal, tail)
-                    }
-                    [r, tail @ ..] if r == "resource" && !tail.is_empty() => {
-                        lookup_entity_attr_path(cedar, &cedar.resource, tail)
-                    }
-                    _ => None,
-                },
-                EventPinRoot::Context => {
-                    lookup_nested_path(&cedar.request_context, pin.target_path()).cloned()
-                }
-            };
-            if let Some(val) = mirrored {
-                insert_nested_path(&mut logged, pin.field_path(), val);
-            }
-        }
-    }
+    let mut logged = build_current_logged_base(sig, cedar, mirror);
     fill_missing_required_logged(&mut logged, sig, vs);
-    let ev = assemble_event(0, sig, logged, Some(cedar), mirror, true, &BTreeSet::new());
+    let ev = assemble_event_with_options(
+        0,
+        sig,
+        logged,
+        Some(cedar),
+        None,
+        Some(vs),
+        mirror,
+        true,
+        &BTreeSet::new(),
+        (false, false),
+    );
     Ok(vec![ev])
 }
 
@@ -2535,14 +2638,49 @@ pub(crate) fn materialize_bapa_to_events(
                 }
 
                 fill_missing_required_logged(&mut logged, sig, vs);
-                events.push(assemble_event(
+                let cp_path = vec!["callerPrincipal".to_string()];
+                let cr_path = vec!["callerResource".to_string()];
+                let field_explicitly_absent = |path: &Vec<String>| -> bool {
+                    (!bc.has_key_field && key_path.is_some_and(|kp| kp == path))
+                        || tpl_opt.is_some_and(|tpl| {
+                            tpl.fields.get(path).is_some_and(|fv| {
+                                fv.pres_var == "false"
+                                    || extracted
+                                        .get(&fv.pres_var)
+                                        .is_some_and(|s| s.trim() == "false")
+                            })
+                        })
+                };
+                let cp_absent = field_explicitly_absent(&cp_path);
+                let cr_absent = field_explicitly_absent(&cr_path);
+                if config.mirror != MirrorMode::Unchecked && !tracked_pin_absent {
+                    for (field_name, fpath, scope_root, is_absent) in [
+                        ("callerPrincipal", &cp_path, "principal", cp_absent),
+                        ("callerResource", &cr_path, "resource", cr_absent),
+                    ] {
+                        if !is_absent
+                            && !logged.contains_key(field_name)
+                            && tpl_opt.is_none_or(|tpl| !tpl.fields.contains_key(fpath))
+                            && sig.fields.contains_key(fpath)
+                            && sig_field_uses_default_scope_mirror(sig, field_name)
+                            && let Some(val) =
+                                find_logged_scope_pin_entity(sig, &logged, scope_root, None)
+                        {
+                            logged.insert(field_name.to_string(), val);
+                        }
+                    }
+                }
+                events.push(assemble_event_with_options(
                     abs.timestamp,
                     sig,
                     logged,
                     Some(cedar),
+                    None,
+                    Some(vs),
                     config.mirror,
                     false,
                     &BTreeSet::new(),
+                    (cp_absent, cr_absent),
                 ));
             }
 
@@ -3104,6 +3242,7 @@ fn pick_joint_failing_weight(inactive: &[&[(ThresholdOp, i64)]]) -> Option<i64> 
 }
 
 /// 检查时钟监视器的末端字母是否与已解码的当前 `DecodedCedarState` 镜像字段一致（用于优先择取直接可重放的末端见证）。
+#[cfg(test)]
 pub(crate) fn terminal_letter_matches_cedar(
     letter: &MonitorLetter,
     compiled: &CompiledClockMonitor,
@@ -3111,6 +3250,26 @@ pub(crate) fn terminal_letter_matches_cedar(
     cedar: &DecodedCedarState,
     universe: &EventUniverse,
     vs: &ValidatorSchema,
+) -> bool {
+    terminal_letter_matches_cedar_with_mirror(
+        letter,
+        compiled,
+        hints,
+        cedar,
+        universe,
+        vs,
+        MirrorMode::Strict,
+    )
+}
+
+pub(crate) fn terminal_letter_matches_cedar_with_mirror(
+    letter: &MonitorLetter,
+    compiled: &CompiledClockMonitor,
+    hints: &MonitorLeafHints,
+    cedar: &DecodedCedarState,
+    universe: &EventUniverse,
+    vs: &ValidatorSchema,
+    mirror: MirrorMode,
 ) -> bool {
     let Some(sig_id) = letter.sig_id else {
         return false;
@@ -3121,7 +3280,7 @@ pub(crate) fn terminal_letter_matches_cedar(
     let Some(sig) = universe.signatures.get(sig_id) else {
         return false;
     };
-    let mut logged = build_current_logged_base(sig, cedar);
+    let mut logged = build_current_logged_base(sig, cedar, mirror);
     fill_missing_required_logged(&mut logged, sig, vs);
 
     for (atom_id, desc) in compiled.atoms.iter().enumerate() {
@@ -3216,7 +3375,7 @@ pub(crate) fn materialize_clock_monitor_to_events(
         .get(term_sig_id)
         .ok_or_else(|| Error::Serialization(format!("无效当前决策签名编号 {term_sig_id}")))?;
     let mut lru_assigned: LruAssignedMap = BTreeMap::new();
-    let mut term_logged = build_current_logged_base(term_sig, cedar);
+    let mut term_logged = build_current_logged_base(term_sig, cedar, config.mirror);
     let term_forbidden = collect_forbidden_by_path(term_letter, compiled, term_sig, cedar);
     apply_positive_letter_fields(
         term_letter,
@@ -3238,14 +3397,17 @@ pub(crate) fn materialize_clock_monitor_to_events(
     for (idx, step) in steps.iter().enumerate() {
         let is_current = idx + 1 == steps.len();
         if is_current {
-            events.push(assemble_event(
+            events.push(assemble_event_with_options(
                 step.timestamp,
                 term_sig,
                 term_logged.clone(),
                 Some(cedar),
+                None,
+                Some(vs),
                 config.mirror,
                 true,
                 &BTreeSet::new(),
+                (false, false),
             ));
             continue;
         }
@@ -3535,14 +3697,71 @@ pub(crate) fn materialize_clock_monitor_to_events(
             }
         }
 
-        events.push(assemble_event(
+        let cp_path = vec!["callerPrincipal".to_string()];
+        let cr_path = vec!["callerResource".to_string()];
+        let cp_absent = broken_absent_paths.contains(&cp_path);
+        let cr_absent = broken_absent_paths.contains(&cr_path);
+        if config.mirror != MirrorMode::Unchecked {
+            for (field_name, fpath, scope_root, is_absent) in [
+                ("callerPrincipal", &cp_path, "principal", cp_absent),
+                ("callerResource", &cr_path, "resource", cr_absent),
+            ] {
+                if is_absent
+                    || logged.contains_key(field_name)
+                    || broken_mirror_paths.contains(fpath)
+                {
+                    continue;
+                }
+                let visible_needs_default = (0..num_streams).any(|s| {
+                    (step.vis_mask & (1u8 << s)) != 0
+                        && side_uses_default_scope_mirror(sig, s, field_name)
+                });
+                if !visible_needs_default {
+                    continue;
+                }
+                let Some(val) = find_logged_scope_pin_entity(
+                    sig,
+                    &logged,
+                    scope_root,
+                    Some(&broken_mirror_paths),
+                ) else {
+                    continue;
+                };
+                if forbidden_by_path
+                    .get(fpath)
+                    .is_some_and(|forb| forb.iter().any(|a| a.dom_eq(&val)))
+                {
+                    continue;
+                }
+                logged.insert(field_name.to_string(), val);
+                let breaks_false_atom = compiled.atoms.iter().enumerate().any(|(atom_id, desc)| {
+                    !letter.atom_val(atom_id)
+                        && matches!(
+                            desc,
+                            CompiledAtomDesc::Predicate {
+                                sig_id: atom_sig,
+                                field_matchers,
+                            } if *atom_sig == sig.id
+                                && predicate_matches_logged(field_matchers, &logged, cedar)
+                        )
+                });
+                if breaks_false_atom {
+                    logged.remove(field_name);
+                }
+            }
+        }
+
+        events.push(assemble_event_with_options(
             step.timestamp,
             sig,
             logged,
             Some(cedar),
+            None,
+            Some(vs),
             config.mirror,
             false,
             &broken_mirror_paths,
+            (cp_absent, cr_absent),
         ));
     }
 
@@ -3552,42 +3771,59 @@ pub(crate) fn materialize_clock_monitor_to_events(
 fn build_current_logged_base(
     sig: &EventSigInfo,
     cedar: &DecodedCedarState,
+    mirror: MirrorMode,
 ) -> BTreeMap<String, Value> {
     let mut logged = BTreeMap::new();
     if let Some(inp) = cedar.request_context.get("input") {
         logged.insert("input".to_string(), inp.clone());
     }
-    for pins in &sig.side_pins {
-        for pin in pins {
-            if lookup_nested_path(&logged, pin.field_path()).is_some() {
+    if mirror != MirrorMode::Unchecked {
+        let mut applied_pins: BTreeSet<Vec<String>> = BTreeSet::new();
+        let mut explicit_pin_paths: BTreeSet<Vec<String>> = BTreeSet::new();
+        for (s_idx, pins) in sig.side_pins.iter().enumerate() {
+            if !sig.side_valid.get(s_idx).copied().unwrap_or(true) {
                 continue;
             }
-            if let Some(val) = resolve_mirrored_pin_value(pin, cedar) {
-                insert_nested_path(&mut logged, pin.field_path(), val);
+            for pin in pins {
+                let fpath = pin.field_path();
+                explicit_pin_paths.insert(fpath.to_vec());
+                if applied_pins.contains(fpath) {
+                    continue;
+                }
+                if let Some(val) = resolve_mirrored_pin_value(pin, cedar) {
+                    insert_nested_path(&mut logged, fpath, val);
+                    applied_pins.insert(fpath.to_vec());
+                }
             }
         }
-    }
-    let cp = vec!["callerPrincipal".to_string()];
-    if sig.fields.contains_key(&cp) && lookup_nested_path(&logged, &cp).is_none() {
-        insert_nested_path(
-            &mut logged,
-            &cp,
-            Value::Entity {
-                ty: cedar.principal.0.clone(),
-                id: cedar.principal.1.clone(),
-            },
-        );
-    }
-    let cr = vec!["callerResource".to_string()];
-    if sig.fields.contains_key(&cr) && lookup_nested_path(&logged, &cr).is_none() {
-        insert_nested_path(
-            &mut logged,
-            &cr,
-            Value::Entity {
-                ty: cedar.resource.0.clone(),
-                id: cedar.resource.1.clone(),
-            },
-        );
+        let cp = vec!["callerPrincipal".to_string()];
+        if sig.fields.contains_key(&cp)
+            && !explicit_pin_paths.contains(&cp)
+            && lookup_nested_path(&logged, &cp).is_none()
+        {
+            insert_nested_path(
+                &mut logged,
+                &cp,
+                Value::Entity {
+                    ty: cedar.principal.0.clone(),
+                    id: cedar.principal.1.clone(),
+                },
+            );
+        }
+        let cr = vec!["callerResource".to_string()];
+        if sig.fields.contains_key(&cr)
+            && !explicit_pin_paths.contains(&cr)
+            && lookup_nested_path(&logged, &cr).is_none()
+        {
+            insert_nested_path(
+                &mut logged,
+                &cr,
+                Value::Entity {
+                    ty: cedar.resource.0.clone(),
+                    id: cedar.resource.1.clone(),
+                },
+            );
+        }
     }
     logged
 }
@@ -4259,6 +4495,29 @@ pub(crate) fn materialize_tier3_trace(
     vs: &ValidatorSchema,
     mirror: MirrorMode,
 ) -> Result<Vec<Event>> {
+    materialize_tier3_trace_with_hist_cedar(
+        meta,
+        extracted,
+        cedar,
+        &BTreeMap::new(),
+        universe,
+        vs,
+        mirror,
+    )
+}
+
+/// Like [`materialize_tier3_trace`], supplying optional decoded per-slot historical request states
+/// (e.g., from platform-contract or approval Cedar blocks) so historical decision events carry their
+/// exact SMT-decoded scope, context, and entity store.
+pub(crate) fn materialize_tier3_trace_with_hist_cedar(
+    meta: &Tier3EncodedMeta,
+    extracted: &BTreeMap<String, String>,
+    cedar: &DecodedCedarState,
+    hist_cedars: &BTreeMap<usize, DecodedCedarState>,
+    universe: &EventUniverse,
+    vs: &ValidatorSchema,
+    mirror: MirrorMode,
+) -> Result<Vec<Event>> {
     let last_idx = meta.slots.len().saturating_sub(1);
     let mut events = Vec::with_capacity(meta.slots.len());
     for (idx, sv) in meta.slots.iter().enumerate() {
@@ -4277,11 +4536,13 @@ pub(crate) fn materialize_tier3_trace(
             .and_then(|s| decode_smt_int(s))
             .and_then(|v| i64::try_from(v).ok())
             .unwrap_or(0);
-        let ev = build_event_from_slot(
+        let hist_cedar = (!is_cur).then(|| hist_cedars.get(&idx)).flatten();
+        let ev = build_event_from_slot_with_hist_cedar(
             ts,
             &sv.event_slot,
             extracted,
             Some(cedar),
+            hist_cedar,
             universe,
             vs,
             mirror,
@@ -4292,12 +4553,53 @@ pub(crate) fn materialize_tier3_trace(
     Ok(events)
 }
 
+/// Materializes a Tier-3 trace while keeping each active historical decision slot's decoded
+/// entity store strictly isolated from the terminal `cedar.entities` store (matching native
+/// per-event `decide_at` `build_entities` semantics and avoiding cross-slot ancestor cycles).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn materialize_tier3_trace_with_isolated_hist_entities(
+    meta: &Tier3EncodedMeta,
+    extracted: &BTreeMap<String, String>,
+    cedar: &DecodedCedarState,
+    hist_cedars: &BTreeMap<usize, DecodedCedarState>,
+    universe: &EventUniverse,
+    vs: &ValidatorSchema,
+    mirror: MirrorMode,
+) -> Result<Vec<Event>> {
+    materialize_tier3_trace_with_hist_cedar(
+        meta,
+        extracted,
+        cedar,
+        hist_cedars,
+        universe,
+        vs,
+        mirror,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_event_from_slot(
     ts: i64,
     slot: &SymEventSlot,
     extracted: &BTreeMap<String, String>,
     cedar: Option<&DecodedCedarState>,
+    universe: &EventUniverse,
+    vs: &ValidatorSchema,
+    mirror: MirrorMode,
+    is_current: bool,
+) -> Result<Event> {
+    build_event_from_slot_with_hist_cedar(
+        ts, slot, extracted, cedar, None, universe, vs, mirror, is_current,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_event_from_slot_with_hist_cedar(
+    ts: i64,
+    slot: &SymEventSlot,
+    extracted: &BTreeMap<String, String>,
+    cedar: Option<&DecodedCedarState>,
+    hist_cedar: Option<&DecodedCedarState>,
     universe: &EventUniverse,
     vs: &ValidatorSchema,
     mirror: MirrorMode,
@@ -4329,6 +4631,20 @@ pub(crate) fn build_event_from_slot(
             decode_tracked_field_value(&fv.sort, &fv.val_var, fv.ty_var.as_deref(), extracted);
         insert_nested_path(&mut logged, path, val);
     }
+    let cp_path = vec!["callerPrincipal".to_string()];
+    let cr_path = vec!["callerResource".to_string()];
+    let cp_explicitly_absent = slot.fields.get(&cp_path).is_some_and(|fv| {
+        fv.pres_var == "false"
+            || extracted
+                .get(&fv.pres_var)
+                .is_some_and(|s| s.trim() == "false")
+    });
+    let cr_explicitly_absent = slot.fields.get(&cr_path).is_some_and(|fv| {
+        fv.pres_var == "false"
+            || extracted
+                .get(&fv.pres_var)
+                .is_some_and(|s| s.trim() == "false")
+    });
     // 当前决策步先从未被 tracked_fields 覆盖的 request_context 复制缺失的 required 输入字段，保持与上下文一致。
     if is_current && let Some(c) = cedar {
         for (path, (_, required)) in &sig.fields {
@@ -4341,14 +4657,38 @@ pub(crate) fn build_event_from_slot(
         }
     }
     fill_missing_required_logged(&mut logged, sig, vs);
-    Ok(assemble_event(
+    let scope_cedar = if is_current { cedar } else { hist_cedar };
+    backfill_untracked_caller_field(
+        &mut logged,
+        slot,
+        sig,
+        "callerPrincipal",
+        "principal",
+        scope_cedar,
+        vs,
+        mirror,
+    );
+    backfill_untracked_caller_field(
+        &mut logged,
+        slot,
+        sig,
+        "callerResource",
+        "resource",
+        scope_cedar,
+        vs,
+        mirror,
+    );
+    Ok(assemble_event_with_options(
         ts,
         sig,
         logged,
         cedar,
+        hist_cedar,
+        Some(vs),
         mirror,
         is_current,
         &BTreeSet::new(),
+        (cp_explicitly_absent, cr_explicitly_absent),
     ))
 }
 
@@ -4435,6 +4775,381 @@ fn fill_missing_required_logged(
     }
 }
 
+pub(crate) fn is_hoisted_context_attr(name: &str) -> bool {
+    name == "providers"
+        || name.rsplit_once("__temporal_").is_some_and(|(_, suffix)| {
+            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+fn is_valid_enum_entity(ety: &str, id: &str, vs: &ValidatorSchema) -> bool {
+    if let Some(ve) = vs.entity_types().find(|e| e.name().to_string() == ety)
+        && let ValidatorEntityTypeKind::Enum(choices) = &ve.kind
+    {
+        return choices.iter().any(|c| AsRef::<str>::as_ref(c) == id);
+    }
+    true
+}
+
+fn value_matches_valtype(val: &Value, ty: &ValType, vs: &ValidatorSchema) -> bool {
+    match ty {
+        ValType::Bool(_) => matches!(val, Value::Bool(_)),
+        ValType::Long => matches!(val, Value::Int(_)),
+        ValType::String => matches!(val, Value::String(_)),
+        ValType::Set {
+            element_type: Some(elem),
+        } => matches!(
+            val,
+            Value::Array(items) if items.iter().all(|it| !it.is_null() && value_matches_valtype(it, elem.as_ref(), vs))
+        ),
+        ValType::Set { element_type: None } => matches!(val, Value::Array(_)),
+        ValType::Entity(EntityKind::Entity(lub)) => matches!(
+            val,
+            Value::Entity { ty: ety, id }
+                if lub.get_single_entity().is_none_or(|e| e.to_string() == *ety)
+                    && is_valid_enum_entity(ety, id, vs)
+        ),
+        ValType::Entity(EntityKind::AnyEntity) => matches!(val, Value::Entity { .. }),
+        ValType::Record {
+            attrs,
+            open_attributes,
+        } => {
+            let Value::Object(map) = val else {
+                return false;
+            };
+            let is_open = *open_attributes == OpenTag::OpenAttributes;
+            let entries_ok = map.iter().all(|(k, v)| {
+                !v.is_null()
+                    && match attrs.get_attr(k) {
+                        Some(a) => value_matches_valtype(v, a.attr_type.as_ref(), vs),
+                        None => is_open,
+                    }
+            });
+            let required_ok = attrs.iter().all(|(k, a)| {
+                !a.is_required() || map.get(k.as_str()).is_some_and(|v| !v.is_null())
+            });
+            entries_ok && required_ok
+        }
+        ValType::ExtensionType { name } => match name.basename().as_ref() {
+            "decimal" => match val {
+                Value::Decimal(text) => cedar_policy::Context::from_pairs([(
+                    "value".to_string(),
+                    cedar_policy::RestrictedExpression::new_decimal(text.as_str()),
+                )])
+                .is_ok(),
+                _ => false,
+            },
+            ext @ ("ipaddr" | "datetime" | "duration") => {
+                let expected_fn = match ext {
+                    "ipaddr" => "ip",
+                    "datetime" => "datetime",
+                    "duration" => "duration",
+                    _ => return false,
+                };
+                let Value::Object(outer) = val else {
+                    return false;
+                };
+                if outer.len() != 1 {
+                    return false;
+                }
+                let Some(Value::Object(inner)) = outer.get("__extn") else {
+                    return false;
+                };
+                if inner.len() != 2 {
+                    return false;
+                }
+                match (inner.get("fn"), inner.get("arg")) {
+                    (Some(Value::String(func)), Some(Value::String(arg)))
+                        if func == expected_fn =>
+                    {
+                        let expr = match expected_fn {
+                            "ip" => cedar_policy::RestrictedExpression::new_ip(arg.as_str()),
+                            "datetime" => {
+                                cedar_policy::RestrictedExpression::new_datetime(arg.as_str())
+                            }
+                            "duration" => {
+                                cedar_policy::RestrictedExpression::new_duration(arg.as_str())
+                            }
+                            _ => return false,
+                        };
+                        cedar_policy::Context::from_pairs([("value".to_string(), expr)]).is_ok()
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn merge_context_defaults_untyped(
+    target: &mut BTreeMap<String, Value>,
+    source: &BTreeMap<String, Value>,
+    prefix: &mut Vec<String>,
+    skip_paths: &BTreeSet<Vec<String>>,
+) {
+    for (k, v) in source {
+        if v.is_null() {
+            continue;
+        }
+        prefix.push(k.clone());
+        if !skip_paths.contains(prefix) {
+            match (target.get_mut(k), v) {
+                (Some(Value::Object(dst_sub)), Value::Object(src_sub)) => {
+                    merge_context_defaults_untyped(dst_sub, src_sub, prefix, skip_paths);
+                }
+                (Some(_), _) => {}
+                (None, Value::Object(src_sub)) => {
+                    let mut dst_sub = BTreeMap::new();
+                    merge_context_defaults_untyped(&mut dst_sub, src_sub, prefix, skip_paths);
+                    target.insert(k.clone(), Value::Object(dst_sub));
+                }
+                (None, leaf) => {
+                    target.insert(k.clone(), leaf.clone());
+                }
+            }
+        }
+        prefix.pop();
+    }
+}
+
+fn merge_logged_record_into_ctx(
+    target: &mut BTreeMap<String, Value>,
+    source: &BTreeMap<String, Value>,
+    attrs: &Attributes,
+    vs: &ValidatorSchema,
+    prefix: &mut Vec<String>,
+    skip_paths: &BTreeSet<Vec<String>>,
+) {
+    for (k, v) in source {
+        if v.is_null() {
+            continue;
+        }
+        let Some(attr) = attrs.get_attr(k) else {
+            continue;
+        };
+        prefix.push(k.clone());
+        if !skip_paths.contains(prefix) {
+            match (target.get_mut(k), v, attr.attr_type.as_ref()) {
+                (
+                    Some(Value::Object(dst_sub)),
+                    Value::Object(src_sub),
+                    ValType::Record {
+                        attrs: sub_attrs, ..
+                    },
+                ) => {
+                    merge_logged_record_into_ctx(
+                        dst_sub, src_sub, sub_attrs, vs, prefix, skip_paths,
+                    );
+                }
+                (Some(_), _, _) => {}
+                (
+                    None,
+                    Value::Object(src_sub),
+                    ValType::Record {
+                        attrs: sub_attrs, ..
+                    },
+                ) => {
+                    let mut dst_sub = BTreeMap::new();
+                    merge_logged_record_into_ctx(
+                        &mut dst_sub,
+                        src_sub,
+                        sub_attrs,
+                        vs,
+                        prefix,
+                        skip_paths,
+                    );
+                    target.insert(k.clone(), Value::Object(dst_sub));
+                }
+                (None, leaf, ty) if value_matches_valtype(leaf, ty, vs) => {
+                    target.insert(k.clone(), leaf.clone());
+                }
+                (None, _, _) => {}
+            }
+        }
+        prefix.pop();
+    }
+}
+
+fn backfill_required_record_attrs(
+    target: &mut BTreeMap<String, Value>,
+    attrs: &Attributes,
+    vs: &ValidatorSchema,
+    prefix: &mut Vec<String>,
+    skip_paths: &BTreeSet<Vec<String>>,
+    skip_hoisted_top: bool,
+) {
+    for (k, attr) in attrs.iter() {
+        let key_str = k.as_str();
+        if skip_hoisted_top && is_hoisted_context_attr(key_str) {
+            continue;
+        }
+        prefix.push(key_str.to_string());
+        if !skip_paths.contains(prefix) {
+            if let Some(existing) = target.get_mut(key_str) {
+                if let (
+                    Value::Object(sub_map),
+                    ValType::Record {
+                        attrs: sub_attrs, ..
+                    },
+                ) = (existing, attr.attr_type.as_ref())
+                {
+                    backfill_required_record_attrs(
+                        sub_map, sub_attrs, vs, prefix, skip_paths, false,
+                    );
+                }
+            } else if attr.is_required() {
+                if let ValType::Record {
+                    attrs: sub_attrs, ..
+                } = attr.attr_type.as_ref()
+                {
+                    let mut sub_map = BTreeMap::new();
+                    backfill_required_record_attrs(
+                        &mut sub_map,
+                        sub_attrs,
+                        vs,
+                        prefix,
+                        skip_paths,
+                        false,
+                    );
+                    target.insert(key_str.to_string(), Value::Object(sub_map));
+                } else {
+                    target.insert(
+                        key_str.to_string(),
+                        default_value_for_valtype(&attr.attr_type, vs),
+                    );
+                }
+            }
+        }
+        prefix.pop();
+    }
+}
+
+fn sig_field_uses_default_scope_mirror(sig: &EventSigInfo, field_name: &str) -> bool {
+    (0..sig.side_valid.len()).any(|s| {
+        sig.side_valid[s]
+            && !sig.side_pins.get(s).is_some_and(|pins| {
+                pins.iter()
+                    .any(|p| p.field_path().len() == 1 && p.field_path()[0] == field_name)
+            })
+    })
+}
+
+fn side_uses_default_scope_mirror(sig: &EventSigInfo, side_idx: usize, field_name: &str) -> bool {
+    if !sig.side_valid.get(side_idx).copied().unwrap_or(false) {
+        return false;
+    }
+    let path = vec![field_name.to_string()];
+    let declared = match sig.side_field_sorts.get(&side_idx) {
+        Some(m) => m.contains_key(&path),
+        None => sig.fields.contains_key(&path),
+    };
+    declared
+        && !sig.side_pins.get(side_idx).is_some_and(|pins| {
+            pins.iter()
+                .any(|p| p.field_path().len() == 1 && p.field_path()[0] == field_name)
+        })
+}
+
+fn find_logged_scope_pin_entity(
+    sig: &EventSigInfo,
+    logged: &BTreeMap<String, Value>,
+    scope_root_name: &str,
+    broken_mirror_paths: Option<&BTreeSet<Vec<String>>>,
+) -> Option<Value> {
+    for pins in &sig.side_pins {
+        for pin in pins {
+            if broken_mirror_paths.is_some_and(|b| b.contains(pin.field_path())) {
+                continue;
+            }
+            if pin.root() == EventPinRoot::Scope
+                && matches!(pin.target_path(), [r] if r == scope_root_name)
+                && let Some(val @ Value::Entity { .. }) =
+                    lookup_nested_path(logged, pin.field_path())
+            {
+                return Some(val.clone());
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backfill_untracked_caller_field(
+    logged: &mut BTreeMap<String, Value>,
+    slot: &SymEventSlot,
+    sig: &EventSigInfo,
+    field_name: &str,
+    scope_root_name: &str,
+    scope_cedar: Option<&DecodedCedarState>,
+    vs: &ValidatorSchema,
+    mirror: MirrorMode,
+) {
+    if mirror == MirrorMode::Unchecked || logged.contains_key(field_name) {
+        return;
+    }
+    let path = vec![field_name.to_string()];
+    if slot.fields.contains_key(&path) || !sig.fields.contains_key(&path) {
+        return;
+    }
+    let has_explicit_pin = (0..sig.side_valid.len()).any(|s| {
+        sig.side_valid[s]
+            && sig
+                .side_pins
+                .get(s)
+                .is_some_and(|pins| pins.iter().any(|p| p.field_path() == path.as_slice()))
+    });
+    if has_explicit_pin {
+        if let Some(c) = scope_cedar {
+            for (s, pins) in sig.side_pins.iter().enumerate() {
+                if !sig.side_valid.get(s).copied().unwrap_or(true) {
+                    continue;
+                }
+                for pin in pins {
+                    if pin.field_path() == path.as_slice()
+                        && let Some(v) = resolve_mirrored_pin_value(pin, c)
+                    {
+                        logged.insert(field_name.to_string(), v);
+                        return;
+                    }
+                }
+            }
+        }
+        let pinned_on_all_valid = (0..sig.side_valid.len()).all(|s| {
+            !sig.side_valid[s]
+                || sig
+                    .side_pins
+                    .get(s)
+                    .is_some_and(|pins| pins.iter().any(|p| p.field_path() == path.as_slice()))
+        });
+        if pinned_on_all_valid
+            && scope_cedar.is_some()
+            && let Some((sort, _)) = sig.fields.get(&path)
+        {
+            logged.insert(field_name.to_string(), default_value_for_sort(sort, vs));
+        }
+        return;
+    }
+    if let Some(c) = scope_cedar {
+        let (ty, id) = if scope_root_name == "principal" {
+            (&c.principal.0, &c.principal.1)
+        } else {
+            (&c.resource.0, &c.resource.1)
+        };
+        logged.insert(
+            field_name.to_string(),
+            Value::Entity {
+                ty: ty.clone(),
+                id: id.clone(),
+            },
+        );
+    } else if let Some(val) = find_logged_scope_pin_entity(sig, logged, scope_root_name, None) {
+        logged.insert(field_name.to_string(), val);
+    }
+}
+
+#[cfg(test)]
 fn assemble_event(
     ts: i64,
     sig: &EventSigInfo,
@@ -4444,13 +5159,44 @@ fn assemble_event(
     is_current: bool,
     broken_mirror_paths: &BTreeSet<Vec<String>>,
 ) -> Event {
+    assemble_event_with_options(
+        ts,
+        sig,
+        logged,
+        cedar,
+        None,
+        None,
+        mirror,
+        is_current,
+        broken_mirror_paths,
+        (false, false),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_event_with_options(
+    ts: i64,
+    sig: &EventSigInfo,
+    logged: BTreeMap<String, Value>,
+    cedar: Option<&DecodedCedarState>,
+    hist_cedar: Option<&DecodedCedarState>,
+    vs: Option<&ValidatorSchema>,
+    mirror: MirrorMode,
+    is_current: bool,
+    broken_mirror_paths: &BTreeSet<Vec<String>>,
+    absent_scope: (bool, bool),
+) -> Event {
     let ns_refs: Vec<&str> = sig.namespace.iter().map(String::as_str).collect();
     let mut b = Event::builder_for(&ns_refs, &sig.action, &sig.kind).timestamp(ts);
+    let called_principal_for;
+    let called_resource_for;
 
     if is_current && let Some(c) = cedar {
         b = b
             .principal_for(&c.principal.0, &c.principal.1)
             .resource_for(&c.resource.0, &c.resource.1);
+        called_principal_for = true;
+        called_resource_for = true;
         for (k, v) in &c.request_context {
             b = b.request_context_field(k, v.clone());
         }
@@ -4464,145 +5210,279 @@ fn assemble_event(
                 );
             }
         }
-    } else if mirror != MirrorMode::Unchecked {
-        // 历史事件在 Strict/Current 镜像模式下同步设置对应的 scope 与对称 context pin，
-        // 跳过 `broken_mirror_paths` 中刻意破坏镜像的字段，防止将外键值回显到请求侧重新通过校验。
-        let cp_broken = broken_mirror_paths
-            .iter()
-            .any(|p| p.len() == 1 && p[0] == "callerPrincipal");
-        let cr_broken = broken_mirror_paths
-            .iter()
-            .any(|p| p.len() == 1 && p[0] == "callerResource");
+    } else {
         let mut set_principal = false;
         let mut set_resource = false;
-        if !cp_broken && let Some(Value::Entity { ty, id }) = logged.get("callerPrincipal") {
-            b = b.principal_for(ty, id);
-            set_principal = true;
-        }
-        if !cr_broken && let Some(Value::Entity { ty, id }) = logged.get("callerResource") {
-            b = b.resource_for(ty, id);
-            set_resource = true;
-        }
         let mut hist_ctx: BTreeMap<String, Value> = BTreeMap::new();
+        let mut broken_ctx_targets: BTreeSet<Vec<String>> = BTreeSet::new();
         for pins in &sig.side_pins {
             for pin in pins {
-                if broken_mirror_paths.contains(pin.field_path()) {
-                    continue;
-                }
-                if let Some(val) = lookup_nested_path(&logged, pin.field_path()) {
-                    match pin.root() {
-                        EventPinRoot::Scope => match pin.target_path() {
-                            [r] if r == "principal" => {
-                                if let Value::Entity { ty, id } = val {
-                                    b = b.principal_for(ty, id);
-                                    set_principal = true;
-                                }
-                            }
-                            [r] if r == "resource" => {
-                                if let Value::Entity { ty, id } = val {
-                                    b = b.resource_for(ty, id);
-                                    set_resource = true;
-                                }
-                            }
-                            _ => {}
-                        },
-                        EventPinRoot::Context => {
-                            insert_nested_path(&mut hist_ctx, pin.target_path(), val.clone());
-                        }
-                    }
+                if pin.root() == EventPinRoot::Context
+                    && broken_mirror_paths.contains(pin.field_path())
+                {
+                    broken_ctx_targets.insert(pin.target_path().to_vec());
                 }
             }
         }
-        if mirror == MirrorMode::Current
-            && let Some(c) = cedar
-        {
-            if cp_broken
-                && !set_principal
-                && logged.get("callerPrincipal").is_some_and(|v| {
-                    !v.dom_eq(&Value::Entity {
-                        ty: c.principal.0.clone(),
-                        id: c.principal.1.clone(),
-                    })
-                })
+
+        if let Some(hc) = hist_cedar {
+            b = b
+                .principal_for(&hc.principal.0, &hc.principal.1)
+                .resource_for(&hc.resource.0, &hc.resource.1);
+            set_principal = true;
+            set_resource = true;
+        }
+
+        if mirror != MirrorMode::Unchecked {
+            // 历史事件在 Strict/Current 镜像模式下同步设置对应的 scope 与对称 context pin，
+            // 跳过 `broken_mirror_paths` 中刻意破坏镜像的字段，防止将外键值回显到请求侧重新通过校验。
+            let cp_broken = broken_mirror_paths
+                .iter()
+                .any(|p| p.len() == 1 && p[0] == "callerPrincipal");
+            let cr_broken = broken_mirror_paths
+                .iter()
+                .any(|p| p.len() == 1 && p[0] == "callerResource");
+            if !set_principal
+                && !cp_broken
+                && sig_field_uses_default_scope_mirror(sig, "callerPrincipal")
+                && let Some(Value::Entity { ty, id }) = logged.get("callerPrincipal")
             {
-                b = b.principal_for(&c.principal.0, &c.principal.1);
+                b = b.principal_for(ty, id);
                 set_principal = true;
             }
-            if cr_broken
-                && !set_resource
-                && logged.get("callerResource").is_some_and(|v| {
-                    !v.dom_eq(&Value::Entity {
-                        ty: c.resource.0.clone(),
-                        id: c.resource.1.clone(),
-                    })
-                })
+            if !set_resource
+                && !cr_broken
+                && sig_field_uses_default_scope_mirror(sig, "callerResource")
+                && let Some(Value::Entity { ty, id }) = logged.get("callerResource")
             {
-                b = b.resource_for(&c.resource.0, &c.resource.1);
+                b = b.resource_for(ty, id);
                 set_resource = true;
             }
             for pins in &sig.side_pins {
                 for pin in pins {
-                    if !broken_mirror_paths.contains(pin.field_path()) {
+                    if broken_mirror_paths.contains(pin.field_path()) {
                         continue;
                     }
-                    let Some(logged_val) = lookup_nested_path(&logged, pin.field_path()) else {
-                        continue;
-                    };
-                    let Some(cedar_val) = resolve_mirrored_pin_value(pin, c) else {
-                        continue;
-                    };
-                    if logged_val.dom_eq(&cedar_val) {
-                        continue;
+                    if let Some(val) = lookup_nested_path(&logged, pin.field_path()) {
+                        match pin.root() {
+                            EventPinRoot::Scope => match pin.target_path() {
+                                [r] if r == "principal" => {
+                                    if !set_principal && let Value::Entity { ty, id } = val {
+                                        b = b.principal_for(ty, id);
+                                        set_principal = true;
+                                    }
+                                }
+                                [r] if r == "resource" => {
+                                    if !set_resource && let Value::Entity { ty, id } = val {
+                                        b = b.resource_for(ty, id);
+                                        set_resource = true;
+                                    }
+                                }
+                                _ => {}
+                            },
+                            EventPinRoot::Context => {
+                                insert_nested_path(&mut hist_ctx, pin.target_path(), val.clone());
+                            }
+                        }
                     }
-                    match pin.root() {
-                        EventPinRoot::Scope => match pin.target_path() {
-                            [r] if r == "principal" && !set_principal => {
-                                if let Value::Entity { ty, id } = cedar_val {
-                                    b = b.principal_for(&ty, &id);
-                                    set_principal = true;
+                }
+            }
+            if mirror == MirrorMode::Current
+                && let Some(c) = cedar
+            {
+                if cp_broken
+                    && !set_principal
+                    && logged.get("callerPrincipal").is_some_and(|v| {
+                        !v.dom_eq(&Value::Entity {
+                            ty: c.principal.0.clone(),
+                            id: c.principal.1.clone(),
+                        })
+                    })
+                {
+                    b = b.principal_for(&c.principal.0, &c.principal.1);
+                    set_principal = true;
+                }
+                if cr_broken
+                    && !set_resource
+                    && logged.get("callerResource").is_some_and(|v| {
+                        !v.dom_eq(&Value::Entity {
+                            ty: c.resource.0.clone(),
+                            id: c.resource.1.clone(),
+                        })
+                    })
+                {
+                    b = b.resource_for(&c.resource.0, &c.resource.1);
+                    set_resource = true;
+                }
+                for pins in &sig.side_pins {
+                    for pin in pins {
+                        if !broken_mirror_paths.contains(pin.field_path()) {
+                            continue;
+                        }
+                        let Some(logged_val) = lookup_nested_path(&logged, pin.field_path()) else {
+                            continue;
+                        };
+                        let Some(cedar_val) = resolve_mirrored_pin_value(pin, c) else {
+                            continue;
+                        };
+                        if logged_val.dom_eq(&cedar_val) {
+                            continue;
+                        }
+                        match pin.root() {
+                            EventPinRoot::Scope => match pin.target_path() {
+                                [r] if r == "principal" && !set_principal => {
+                                    if let Value::Entity { ty, id } = cedar_val {
+                                        b = b.principal_for(&ty, &id);
+                                        set_principal = true;
+                                    }
                                 }
-                            }
-                            [r] if r == "resource" && !set_resource => {
-                                if let Value::Entity { ty, id } = cedar_val {
-                                    b = b.resource_for(&ty, &id);
-                                    set_resource = true;
+                                [r] if r == "resource" && !set_resource => {
+                                    if let Value::Entity { ty, id } = cedar_val {
+                                        b = b.resource_for(&ty, &id);
+                                        set_resource = true;
+                                    }
                                 }
-                            }
-                            _ => {}
-                        },
-                        EventPinRoot::Context => {
-                            if lookup_nested_path(&hist_ctx, pin.target_path()).is_none() {
-                                insert_nested_path(&mut hist_ctx, pin.target_path(), cedar_val);
+                                _ => {}
+                            },
+                            EventPinRoot::Context => {
+                                if lookup_nested_path(&hist_ctx, pin.target_path()).is_none() {
+                                    insert_nested_path(&mut hist_ctx, pin.target_path(), cedar_val);
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        for (k, v) in hist_ctx {
-            b = b.request_context_field(&k, v);
-        }
-        if sig.is_decision
-            && let Some(c) = cedar
+
+        // Priority for historical `request_context`:
+        // 1. Explicit non-broken `EventPinRoot::Context` pins from `logged` (already populated above)
+        // 2. Explicit decoded historical `DecodedCedarState` (`hist_cedar`) if captured
+        // 3. `logged["input"]` backfill for decision events (when `hist_cedar` is absent)
+        // 4. Schema defaults for any remaining required non-hoisted Cedar context attributes
+        if let Some(hc) = hist_cedar {
+            merge_context_defaults_untyped(
+                &mut hist_ctx,
+                &hc.request_context,
+                &mut Vec::new(),
+                &broken_ctx_targets,
+            );
+        } else if sig.is_decision
+            && let Some(logged_input) = logged.get("input")
         {
-            for ((ety, eid), (attrs, parents)) in &c.entities {
-                b = b.entity_for(ety, eid, attrs.iter().map(|(k, v)| (k.as_str(), v.clone())));
-                if !parents.is_empty() {
-                    b = b.parents_for(
-                        ety,
-                        eid,
-                        parents.iter().map(|(pt, pi)| (pt.as_str(), pi.as_str())),
-                    );
+            let input_key = "input".to_string();
+            let input_path = vec![input_key.clone()];
+            if !broken_ctx_targets.contains(&input_path) {
+                let schema_input_ty = vs
+                    .and_then(|s| find_action_context_attrs(s, &sig.namespace, &sig.action))
+                    .and_then(|attrs| attrs.get_attr("input"))
+                    .map(|a| a.attr_type.as_ref());
+                match (logged_input, schema_input_ty, vs) {
+                    (
+                        Value::Object(inp_map),
+                        Some(ValType::Record {
+                            attrs: inp_attrs, ..
+                        }),
+                        Some(schema),
+                    ) => {
+                        let entry = hist_ctx
+                            .entry(input_key)
+                            .or_insert_with(|| Value::Object(BTreeMap::new()));
+                        if let Value::Object(dst_map) = entry {
+                            let mut prefix = input_path;
+                            merge_logged_record_into_ctx(
+                                dst_map,
+                                inp_map,
+                                inp_attrs,
+                                schema,
+                                &mut prefix,
+                                &broken_ctx_targets,
+                            );
+                        }
+                    }
+                    (Value::Object(inp_map), None, None) => {
+                        let entry = hist_ctx
+                            .entry(input_key)
+                            .or_insert_with(|| Value::Object(BTreeMap::new()));
+                        if let Value::Object(dst_map) = entry {
+                            let mut prefix = input_path;
+                            merge_context_defaults_untyped(
+                                dst_map,
+                                inp_map,
+                                &mut prefix,
+                                &broken_ctx_targets,
+                            );
+                        }
+                    }
+                    (val, Some(ty), Some(schema))
+                        if !hist_ctx.contains_key("input")
+                            && !val.is_null()
+                            && value_matches_valtype(val, ty, schema) =>
+                    {
+                        hist_ctx.insert(input_key, val.clone());
+                    }
+                    _ => {}
                 }
             }
         }
+        if sig.is_decision
+            && let Some(schema) = vs
+            && let Some(action_attrs) =
+                find_action_context_attrs(schema, &sig.namespace, &sig.action)
+        {
+            backfill_required_record_attrs(
+                &mut hist_ctx,
+                action_attrs,
+                schema,
+                &mut Vec::new(),
+                &broken_ctx_targets,
+                true,
+            );
+        }
+
+        for (k, v) in hist_ctx {
+            b = b.request_context_field(&k, v);
+        }
+        if sig.is_decision {
+            let entity_store = hist_cedar.or(cedar);
+            if let Some(store) = entity_store {
+                for ((ety, eid), (attrs, parents)) in &store.entities {
+                    b = b.entity_for(ety, eid, attrs.iter().map(|(k, v)| (k.as_str(), v.clone())));
+                    if !parents.is_empty() {
+                        b = b.parents_for(
+                            ety,
+                            eid,
+                            parents.iter().map(|(pt, pi)| (pt.as_str(), pi.as_str())),
+                        );
+                    }
+                }
+            }
+        }
+        called_principal_for = set_principal;
+        called_resource_for = set_resource;
     }
+
+    let strip_cp =
+        (called_principal_for || absent_scope.0) && !logged.contains_key("callerPrincipal");
+    let strip_cr =
+        (called_resource_for || absent_scope.1) && !logged.contains_key("callerResource");
 
     // 写入精确的 logged 字段（在 principal_for/resource_for 之后执行以兼容 Unchecked 覆盖）。
     for (k, v) in logged {
         b = b.logged_field(&k, v);
     }
-    b.build()
+    if strip_cp {
+        b = b.logged_field("callerPrincipal", Value::Null);
+    }
+    if strip_cr {
+        b = b.logged_field("callerResource", Value::Null);
+    }
+    let ev = b.build();
+    if strip_cp || strip_cr {
+        ev.canonical()
+    } else {
+        ev
+    }
 }
 
 fn insert_nested_path(map: &mut BTreeMap<String, Value>, path: &[String], val: Value) {
@@ -5577,5 +6457,823 @@ mod tests {
             eval_unary_model_fn(&huge_def, "Demo::User", "alice", &idx),
             None
         );
+    }
+
+    #[test]
+    fn c3_m8_assemble_event_backfills_historical_context_and_respects_unchecked_absent_scope() {
+        let schema_src = r#"
+            namespace C3M8 {
+                entity Agent;
+                entity Account;
+                action "Approve" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: {
+                        pin_tag: String,
+                        extra_req: Long,
+                        input: {
+                            amount: Long,
+                            reason: String,
+                        },
+                    },
+                };
+            }
+        "#;
+        let events_src = r#"
+            decision event <A>::request {
+                ...inputs(A),
+                pin callerPrincipal: principalType(A) = principal,
+                callerResource: resourceType(A),
+                pin tag: String = context.pin_tag,
+                requestId: String,
+            }
+        "#;
+        let ps = dogwood_language::PolicySchema::from_cedarschema_str(schema_src).unwrap();
+        let ss = dogwood_language::ServiceSchema::builder()
+            .event_schema_str(events_src)
+            .build()
+            .unwrap();
+        let cfg = AnalysisConfig::default();
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"permit(principal is C3M8::Agent, action == C3M8::Action::"Approve", resource is C3M8::Account);"#,
+            &ss,
+            &ps,
+            &cfg,
+        )
+        .unwrap();
+        let vs = bundle.augmented_schema().as_ref();
+        let universe = EventUniverse::build(&[&bundle], bundle.envs()[0].env());
+        let sig = &universe.signatures[universe.current_decision_sigs[0]];
+
+        // C3: historical decision event gets pinned `pin_tag`, `logged["input"]["amount"]`,
+        // and required schema defaults (`input.reason`, `extra_req`) without hoisted attrs.
+        let mut logged = BTreeMap::new();
+        logged.insert(
+            "callerPrincipal".to_string(),
+            Value::Entity {
+                ty: "C3M8::Agent".to_string(),
+                id: "alice".to_string(),
+            },
+        );
+        logged.insert(
+            "callerResource".to_string(),
+            Value::Entity {
+                ty: "C3M8::Account".to_string(),
+                id: "acct1".to_string(),
+            },
+        );
+        logged.insert("tag".to_string(), Value::String("pinned".to_string()));
+        logged.insert(
+            "input".to_string(),
+            Value::Object(BTreeMap::from([("amount".to_string(), Value::Int(42))])),
+        );
+        let mut logged_full = logged.clone();
+        let hist_ev = assemble_event_with_options(
+            1,
+            sig,
+            logged,
+            None,
+            None,
+            Some(vs),
+            MirrorMode::Strict,
+            false,
+            &BTreeSet::new(),
+            (false, false),
+        );
+        assert_eq!(
+            hist_ev.request_context_path(&segs(&["pin_tag"])),
+            Some(&Value::String("pinned".to_string()))
+        );
+        assert_eq!(
+            hist_ev.request_context_path(&segs(&["input", "amount"])),
+            Some(&Value::Int(42))
+        );
+        assert_eq!(
+            hist_ev.request_context_path(&segs(&["input", "reason"])),
+            Some(&Value::String(String::new()))
+        );
+        assert_eq!(
+            hist_ev.request_context_path(&segs(&["extra_req"])),
+            Some(&Value::Int(0))
+        );
+        assert_eq!(hist_ev.request_context_path(&segs(&["providers"])), None);
+        fill_missing_required_logged(&mut logged_full, sig, vs);
+        let hist_ev_full = assemble_event_with_options(
+            1,
+            sig,
+            logged_full,
+            None,
+            None,
+            Some(vs),
+            MirrorMode::Strict,
+            false,
+            &BTreeSet::new(),
+            (false, false),
+        );
+        let mut auth = Authorizer::builder(bundle.lowered().clone())
+            .build()
+            .unwrap();
+        let resp = auth.submit(&hist_ev_full).unwrap().unwrap();
+        assert_eq!(resp.decision(), Decision::Allow);
+
+        // C3: explicit `hist_cedar` overrides unpinned `logged["input"]`, while explicit pin stays highest priority.
+        let hist_cedar = DecodedCedarState {
+            principal: ("C3M8::Agent".to_string(), "alice".to_string()),
+            resource: ("C3M8::Account".to_string(), "acct1".to_string()),
+            request_context: BTreeMap::from([
+                ("pin_tag".to_string(), Value::String("stale".to_string())),
+                ("extra_req".to_string(), Value::Int(7)),
+                (
+                    "input".to_string(),
+                    Value::Object(BTreeMap::from([
+                        ("amount".to_string(), Value::Int(5)),
+                        ("reason".to_string(), Value::String("ok".to_string())),
+                    ])),
+                ),
+            ]),
+            entities: BTreeMap::new(),
+        };
+        let hist_ev_override = assemble_event_with_options(
+            2,
+            sig,
+            BTreeMap::from([
+                (
+                    "callerPrincipal".to_string(),
+                    Value::Entity {
+                        ty: "C3M8::Agent".to_string(),
+                        id: "alice".to_string(),
+                    },
+                ),
+                (
+                    "callerResource".to_string(),
+                    Value::Entity {
+                        ty: "C3M8::Account".to_string(),
+                        id: "acct1".to_string(),
+                    },
+                ),
+                ("tag".to_string(), Value::String("pinned".to_string())),
+                (
+                    "input".to_string(),
+                    Value::Object(BTreeMap::from([("amount".to_string(), Value::Int(99))])),
+                ),
+            ]),
+            None,
+            Some(&hist_cedar),
+            Some(vs),
+            MirrorMode::Strict,
+            false,
+            &BTreeSet::new(),
+            (false, false),
+        );
+        assert_eq!(
+            hist_ev_override.request_context_path(&segs(&["pin_tag"])),
+            Some(&Value::String("pinned".to_string()))
+        );
+        assert_eq!(
+            hist_ev_override.request_context_path(&segs(&["input", "amount"])),
+            Some(&Value::Int(5))
+        );
+        assert_eq!(
+            hist_ev_override.request_context_path(&segs(&["extra_req"])),
+            Some(&Value::Int(7))
+        );
+
+        // M8: under `MirrorMode::Unchecked`, `principal_for` / `resource_for` must not inject
+        // `callerPrincipal` / `callerResource` into `logged` when absent in SMT.
+        let cur_cedar = DecodedCedarState {
+            principal: ("C3M8::Agent".to_string(), "alice".to_string()),
+            resource: ("C3M8::Account".to_string(), "acct1".to_string()),
+            request_context: BTreeMap::new(),
+            entities: BTreeMap::new(),
+        };
+        let unchecked_ev = assemble_event_with_options(
+            3,
+            sig,
+            BTreeMap::new(),
+            Some(&cur_cedar),
+            None,
+            Some(vs),
+            MirrorMode::Unchecked,
+            true,
+            &BTreeSet::new(),
+            (false, false),
+        );
+        assert_eq!(
+            unchecked_ev.principal().as_deref(),
+            Some(r#"C3M8::Agent::"alice""#)
+        );
+        assert_eq!(
+            unchecked_ev.resource().as_deref(),
+            Some(r#"C3M8::Account::"acct1""#)
+        );
+        assert_eq!(unchecked_ev.field_path(&segs(&["callerPrincipal"])), None);
+        assert_eq!(unchecked_ev.field_path(&segs(&["callerResource"])), None);
+
+        let base_unchecked = build_current_logged_base(sig, &cur_cedar, MirrorMode::Unchecked);
+        assert!(!base_unchecked.contains_key("callerPrincipal"));
+        assert!(!base_unchecked.contains_key("callerResource"));
+    }
+
+    #[test]
+    fn c9_live_update_replay_uses_pre_update_engine_mode() {
+        let schema_src = r#"
+            namespace C9W {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                };
+            }
+        "#;
+        let old_events = r#"
+            decision event <A>::request {
+                pin actor: principalType(A) = principal,
+                callerResource: resourceType(A),
+            }
+        "#;
+        let new_events = r#"
+            decision event <A>::request {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+        "#;
+        let ps = dogwood_language::PolicySchema::from_cedarschema_str(schema_src).unwrap();
+        let old_ss = dogwood_language::ServiceSchema::builder()
+            .event_schema_str(old_events)
+            .build()
+            .unwrap();
+        let new_ss = dogwood_language::ServiceSchema::builder()
+            .event_schema_str(new_events)
+            .build()
+            .unwrap();
+        let cfg = AnalysisConfig {
+            engine_mode: EngineMode::Partitioned,
+            ..AnalysisConfig::default()
+        };
+        let pol = r#"permit(principal is C9W::Agent, action == C9W::Action::"Transfer", resource is C9W::Account);"#;
+        let old_b = CompiledDogwoodBundle::from_source(pol, &old_ss, &ps, &cfg).unwrap();
+        let new_b = CompiledDogwoodBundle::from_source(pol, &new_ss, &ps, &cfg).unwrap();
+        assert_eq!(old_b.engine_mode(), EngineMode::Partitioned);
+        assert_eq!(new_b.engine_mode(), EngineMode::Global);
+        let ev = Event::builder_for(&["C9W", "Action"], "Transfer", "request")
+            .timestamp(0)
+            .principal_for("C9W::Agent", "a")
+            .resource_for("C9W::Account", "r")
+            .logged_field(
+                "actor",
+                Value::Entity {
+                    ty: "C9W::Agent".to_string(),
+                    id: "a".to_string(),
+                },
+            )
+            .build();
+        let empty = BTreeMap::new();
+        let specs = [
+            ReplaySideSpec {
+                label: "lhs",
+                lowered: new_b.lowered(),
+                engine_mode: new_b.engine_mode(),
+                expected_decision: None,
+                expect_error: false,
+                expected_leaves: &empty,
+            },
+            ReplaySideSpec {
+                label: "rhs",
+                lowered: old_b.lowered(),
+                engine_mode: old_b.engine_mode(),
+                expected_decision: None,
+                expect_error: false,
+                expected_leaves: &empty,
+            },
+        ];
+        let verifier = ReplayVerifier::new(AnalysisConfig::default());
+        let err = verifier
+            .verify_sides(
+                &specs,
+                DeploymentSchedule::LiveUpdate { switch_at: 0 },
+                &[ev],
+            )
+            .expect_err(
+                "switching Partitioned rhs to unpinned lhs must fail with PartitionKeysChanged",
+            );
+        assert!(
+            err.to_string().contains("partition"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn r2_item6_isolated_hist_entities_avoid_ancestor_cycle() {
+        let schema_src = r#"
+            namespace R2C6 {
+                entity Group in [Group];
+                entity Agent in [Group];
+                entity Account;
+                action "Call" appliesTo { principal: [Agent], resource: [Account] };
+                action "Transfer" appliesTo { principal: [Agent], resource: [Account] };
+            }
+        "#;
+        let ps = dogwood_language::PolicySchema::from_cedarschema_str(schema_src).unwrap();
+        let ss = dogwood_language::ServiceSchema::defaults();
+        let cfg = AnalysisConfig::default();
+        let pol = r#"
+            permit(principal is R2C6::Agent, action == R2C6::Action::"Call", resource is R2C6::Account)
+            when { principal in R2C6::Group::"g2" };
+            permit(principal is R2C6::Agent, action == R2C6::Action::"Transfer", resource is R2C6::Account)
+            when { principal in R2C6::Group::"g1" };
+        "#;
+        let bundle = CompiledDogwoodBundle::from_source(pol, &ss, &ps, &cfg).unwrap();
+        let vs = bundle.augmented_schema().as_ref();
+        let transfer_env = bundle
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .unwrap();
+        let universe = EventUniverse::build(&[&bundle], transfer_env.env());
+        let call_sig = universe
+            .signatures
+            .iter()
+            .find(|s| s.action == "Call" && s.kind == "request")
+            .unwrap();
+        let transfer_sig = universe
+            .signatures
+            .iter()
+            .find(|s| s.action == "Transfer" && s.kind == "request")
+            .unwrap();
+
+        // Slot 0 has g1 in g2 (and alice in g1); terminal has g2 in g1 (and alice in g2).
+        // Merging them would create a cycle g1 <-> g2 and fail `build_entities`.
+        let hist_cedar = DecodedCedarState {
+            principal: ("R2C6::Agent".to_string(), "alice".to_string()),
+            resource: ("R2C6::Account".to_string(), "acct".to_string()),
+            request_context: BTreeMap::new(),
+            entities: BTreeMap::from([
+                (
+                    ("R2C6::Agent".to_string(), "alice".to_string()),
+                    (
+                        BTreeMap::new(),
+                        vec![("R2C6::Group".to_string(), "g1".to_string())],
+                    ),
+                ),
+                (
+                    ("R2C6::Group".to_string(), "g1".to_string()),
+                    (
+                        BTreeMap::new(),
+                        vec![("R2C6::Group".to_string(), "g2".to_string())],
+                    ),
+                ),
+                (
+                    ("R2C6::Group".to_string(), "g2".to_string()),
+                    (BTreeMap::new(), Vec::new()),
+                ),
+            ]),
+        };
+        let term_cedar = DecodedCedarState {
+            principal: ("R2C6::Agent".to_string(), "alice".to_string()),
+            resource: ("R2C6::Account".to_string(), "acct".to_string()),
+            request_context: BTreeMap::new(),
+            entities: BTreeMap::from([
+                (
+                    ("R2C6::Agent".to_string(), "alice".to_string()),
+                    (
+                        BTreeMap::new(),
+                        vec![("R2C6::Group".to_string(), "g2".to_string())],
+                    ),
+                ),
+                (
+                    ("R2C6::Group".to_string(), "g2".to_string()),
+                    (
+                        BTreeMap::new(),
+                        vec![("R2C6::Group".to_string(), "g1".to_string())],
+                    ),
+                ),
+                (
+                    ("R2C6::Group".to_string(), "g1".to_string()),
+                    (BTreeMap::new(), Vec::new()),
+                ),
+            ]),
+        };
+
+        let meta = Tier3EncodedMeta {
+            slots: vec![
+                crate::encoder::tier3::Tier3SlotVars {
+                    active_var: "h0".to_string(),
+                    ts_var: "s0".to_string(),
+                    event_slot: SymEventSlot {
+                        sig_var: call_sig.id.to_string(),
+                        fixed_sig: Some(call_sig.id),
+                        fields: BTreeMap::new(),
+                    },
+                },
+                crate::encoder::tier3::Tier3SlotVars {
+                    active_var: "true".to_string(),
+                    ts_var: "s1".to_string(),
+                    event_slot: SymEventSlot {
+                        sig_var: transfer_sig.id.to_string(),
+                        fixed_sig: Some(transfer_sig.id),
+                        fields: BTreeMap::new(),
+                    },
+                },
+            ],
+        };
+        let extracted = BTreeMap::from([
+            ("h0".to_string(), "true".to_string()),
+            ("s0".to_string(), "0".to_string()),
+            ("s1".to_string(), "1".to_string()),
+        ]);
+        let hist_map = BTreeMap::from([(0usize, hist_cedar)]);
+        let events = materialize_tier3_trace_with_isolated_hist_entities(
+            &meta,
+            &extracted,
+            &term_cedar,
+            &hist_map,
+            &universe,
+            vs,
+            MirrorMode::Strict,
+        )
+        .unwrap();
+        assert_eq!(events.len(), 2);
+
+        let e0_ents = extract_witness_entities(&events[0]);
+        let e0_g2 = e0_ents
+            .iter()
+            .find(|e| e.uid == r#"R2C6::Group::"g2""#)
+            .unwrap();
+        assert!(e0_g2.parents.is_empty());
+
+        let e1_ents = extract_witness_entities(&events[1]);
+        let e1_g1 = e1_ents
+            .iter()
+            .find(|e| e.uid == r#"R2C6::Group::"g1""#)
+            .unwrap();
+        assert!(e1_g1.parents.is_empty());
+
+        let mut auth = Authorizer::builder(bundle.lowered().clone())
+            .build()
+            .unwrap();
+        let r0 = auth.submit(&events[0]).unwrap().unwrap();
+        assert_eq!(r0.decision(), Decision::Allow);
+        let r1 = auth.submit(&events[1]).unwrap().unwrap();
+        assert_eq!(r1.decision(), Decision::Allow);
+    }
+
+    #[test]
+    fn r2_item8_live_update_replay_uses_partitioned_when_lhs_is_partitioned() {
+        let schema_src = r#"
+            namespace R2C8W {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                };
+            }
+        "#;
+        let old_events = r#"
+            decision event <A>::request {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+        "#;
+        let new_events = r#"
+            decision event <A>::request {
+                pin actor: principalType(A) = principal,
+                callerResource: resourceType(A),
+            }
+        "#;
+        let ps = dogwood_language::PolicySchema::from_cedarschema_str(schema_src).unwrap();
+        let old_ss = dogwood_language::ServiceSchema::builder()
+            .event_schema_str(old_events)
+            .build()
+            .unwrap();
+        let new_ss = dogwood_language::ServiceSchema::builder()
+            .event_schema_str(new_events)
+            .build()
+            .unwrap();
+        let part_cfg = AnalysisConfig {
+            engine_mode: EngineMode::Partitioned,
+            ..AnalysisConfig::default()
+        };
+        let pol = r#"permit(principal is R2C8W::Agent, action == R2C8W::Action::"Transfer", resource is R2C8W::Account);"#;
+        let rhs_old = CompiledDogwoodBundle::from_source(pol, &old_ss, &ps, &part_cfg).unwrap();
+        let lhs_new = CompiledDogwoodBundle::from_source(pol, &new_ss, &ps, &part_cfg).unwrap();
+        assert_eq!(rhs_old.engine_mode(), EngineMode::Global);
+        assert_eq!(lhs_new.engine_mode(), EngineMode::Partitioned);
+
+        let ev = Event::builder_for(&["R2C8W", "Action"], "Transfer", "request")
+            .timestamp(0)
+            .principal_for("R2C8W::Agent", "a")
+            .resource_for("R2C8W::Account", "r")
+            .logged_field(
+                "actor",
+                Value::Entity {
+                    ty: "R2C8W::Agent".to_string(),
+                    id: "a".to_string(),
+                },
+            )
+            .build();
+        let empty = BTreeMap::new();
+        let specs = [
+            ReplaySideSpec {
+                label: "lhs",
+                lowered: lhs_new.lowered(),
+                engine_mode: lhs_new.engine_mode(),
+                expected_decision: None,
+                expect_error: false,
+                expected_leaves: &empty,
+            },
+            ReplaySideSpec {
+                label: "rhs",
+                lowered: rhs_old.lowered(),
+                engine_mode: rhs_old.engine_mode(),
+                expected_decision: None,
+                expect_error: false,
+                expected_leaves: &empty,
+            },
+        ];
+        // Caller passes Global config, yet lhs was compiled Partitioned.
+        let verifier = ReplayVerifier::new(AnalysisConfig::default());
+        let err = verifier
+            .verify_sides(
+                &specs,
+                DeploymentSchedule::LiveUpdate { switch_at: 0 },
+                &[ev],
+            )
+            .expect_err("switching Global rhs to Partitioned lhs must raise PartitionKeysChanged");
+        assert!(
+            err.to_string().contains("partition"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn r2_item9_logged_base_pin_precedence_strip_cp_and_valtype_checks() {
+        let schema_src = r#"
+            namespace R2C9 {
+                entity User = {
+                    delegate?: User,
+                };
+                entity Doc;
+                action "Edit" appliesTo {
+                    principal: [User],
+                    resource: [Doc],
+                    context: {
+                        input: {
+                            x: Long,
+                            y: Long,
+                            rec: {
+                                req: Long,
+                                opt?: String,
+                            },
+                            dec: decimal,
+                            ip: ipaddr,
+                            dt: datetime,
+                            dur: duration,
+                        },
+                        real_x: Long,
+                    },
+                };
+            }
+        "#;
+        let events_src = r#"
+            decision event <A>::request {
+                input: {
+                    pin x: Long = context.real_x,
+                    y: Long,
+                },
+                pin callerPrincipal: principalType(A) = principal.delegate,
+                callerResource: resourceType(A),
+            }
+        "#;
+        let ps = dogwood_language::PolicySchema::from_cedarschema_str(schema_src).unwrap();
+        let ss = dogwood_language::ServiceSchema::builder()
+            .event_schema_str(events_src)
+            .build()
+            .unwrap();
+        let cfg = AnalysisConfig::default();
+        let pol = r#"permit(principal is R2C9::User, action == R2C9::Action::"Edit", resource is R2C9::Doc);"#;
+        let bundle = CompiledDogwoodBundle::from_source(pol, &ss, &ps, &cfg).unwrap();
+        let vs = bundle.augmented_schema().as_ref();
+        let env_b = &bundle.envs()[0];
+        let universe = EventUniverse::build(&[&bundle], env_b.env());
+        let sig = universe
+            .signatures
+            .iter()
+            .find(|s| s.action == "Edit" && s.kind == "request")
+            .unwrap();
+
+        // 1. Explicit pin nested under `input` overrides `request_context["input"]["x"]`,
+        //    and asymmetric `callerPrincipal = principal.delegate` is NOT overwritten from scope when absent.
+        let cedar_no_delegate = DecodedCedarState {
+            principal: ("R2C9::User".to_string(), "alice".to_string()),
+            resource: ("R2C9::Doc".to_string(), "d1".to_string()),
+            request_context: BTreeMap::from([
+                (
+                    "input".to_string(),
+                    Value::Object(BTreeMap::from([
+                        ("x".to_string(), Value::Int(1)),
+                        ("y".to_string(), Value::Int(2)),
+                    ])),
+                ),
+                ("real_x".to_string(), Value::Int(99)),
+            ]),
+            entities: BTreeMap::new(),
+        };
+        let base_no_del = build_current_logged_base(sig, &cedar_no_delegate, MirrorMode::Strict);
+        assert_eq!(
+            lookup_nested_path(&base_no_del, &segs(&["input", "x"])),
+            Some(&Value::Int(99))
+        );
+        assert_eq!(
+            lookup_nested_path(&base_no_del, &segs(&["input", "y"])),
+            Some(&Value::Int(2))
+        );
+        assert!(
+            !base_no_del.contains_key("callerPrincipal"),
+            "absent asymmetric callerPrincipal pin must not fall back to scope principal"
+        );
+        assert_eq!(
+            base_no_del.get("callerResource"),
+            Some(&Value::Entity {
+                ty: "R2C9::Doc".to_string(),
+                id: "d1".to_string(),
+            })
+        );
+
+        let mut cedar_with_delegate = cedar_no_delegate.clone();
+        cedar_with_delegate.entities.insert(
+            ("R2C9::User".to_string(), "alice".to_string()),
+            (
+                BTreeMap::from([(
+                    "delegate".to_string(),
+                    Value::Entity {
+                        ty: "R2C9::User".to_string(),
+                        id: "boss".to_string(),
+                    },
+                )]),
+                Vec::new(),
+            ),
+        );
+        let base_with_del =
+            build_current_logged_base(sig, &cedar_with_delegate, MirrorMode::Strict);
+        assert_eq!(
+            base_with_del.get("callerPrincipal"),
+            Some(&Value::Entity {
+                ty: "R2C9::User".to_string(),
+                id: "boss".to_string(),
+            })
+        );
+
+        // 2. `strip_cp` strips auto-inserted `logged["callerPrincipal"]` under Strict/Current
+        //    when the caller intentionally omits `callerPrincipal` while `pin actor = principal` sets scope.
+        let strip_events_src = r#"
+            decision event <A>::request {
+                pin actor: principalType(A) = principal,
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+        "#;
+        let strip_ss = dogwood_language::ServiceSchema::builder()
+            .event_schema_str(strip_events_src)
+            .build()
+            .unwrap();
+        let strip_bundle = CompiledDogwoodBundle::from_source(pol, &strip_ss, &ps, &cfg).unwrap();
+        let strip_u = EventUniverse::build(&[&strip_bundle], strip_bundle.envs()[0].env());
+        let strip_sig = &strip_u.signatures[0];
+        let logged_no_cp = BTreeMap::from([(
+            "actor".to_string(),
+            Value::Entity {
+                ty: "R2C9::User".to_string(),
+                id: "alice".to_string(),
+            },
+        )]);
+        for mode in [MirrorMode::Strict, MirrorMode::Current] {
+            let ev = assemble_event_with_options(
+                1,
+                strip_sig,
+                logged_no_cp.clone(),
+                None,
+                None,
+                Some(strip_bundle.augmented_schema().as_ref()),
+                mode,
+                false,
+                &BTreeSet::new(),
+                (false, false),
+            );
+            assert_eq!(ev.principal().as_deref(), Some(r#"R2C9::User::"alice""#));
+            assert_eq!(
+                ev.field_path(&segs(&["callerPrincipal"])),
+                None,
+                "omitted callerPrincipal must stay stripped under {mode:?}"
+            );
+        }
+
+        // 3. `value_matches_valtype`: required record attrs, closed vs open extra attrs, and `__extn.fn`.
+        let ns = segs(&["R2C9", "Action"]);
+        let rec_ty = lookup_action_context_valtype(vs, &ns, "Edit", &segs(&["input", "rec"]))
+            .expect("rec valtype");
+        assert!(value_matches_valtype(
+            &Value::Object(BTreeMap::from([("req".to_string(), Value::Int(1))])),
+            rec_ty,
+            vs
+        ));
+        assert!(!value_matches_valtype(
+            &Value::Object(BTreeMap::from([(
+                "opt".to_string(),
+                Value::String("only-opt".to_string())
+            )])),
+            rec_ty,
+            vs
+        ));
+        assert!(!value_matches_valtype(
+            &Value::Object(BTreeMap::from([
+                ("req".to_string(), Value::Int(1)),
+                ("extra".to_string(), Value::Int(2)),
+            ])),
+            rec_ty,
+            vs
+        ));
+        if let ValType::Record { attrs, .. } = rec_ty {
+            let open_rec = ValType::Record {
+                attrs: attrs.clone(),
+                open_attributes: OpenTag::OpenAttributes,
+            };
+            assert!(value_matches_valtype(
+                &Value::Object(BTreeMap::from([
+                    ("req".to_string(), Value::Int(1)),
+                    ("extra".to_string(), Value::Int(2)),
+                ])),
+                &open_rec,
+                vs
+            ));
+            assert!(!value_matches_valtype(
+                &Value::Object(BTreeMap::from([("extra".to_string(), Value::Int(2))])),
+                &open_rec,
+                vs
+            ));
+        } else {
+            panic!("expected Record ValType");
+        }
+
+        let dec_ty =
+            lookup_action_context_valtype(vs, &ns, "Edit", &segs(&["input", "dec"])).unwrap();
+        let ip_ty =
+            lookup_action_context_valtype(vs, &ns, "Edit", &segs(&["input", "ip"])).unwrap();
+        let dt_ty =
+            lookup_action_context_valtype(vs, &ns, "Edit", &segs(&["input", "dt"])).unwrap();
+        let dur_ty =
+            lookup_action_context_valtype(vs, &ns, "Edit", &segs(&["input", "dur"])).unwrap();
+
+        assert!(value_matches_valtype(
+            &Value::Decimal("1.25".to_string()),
+            dec_ty,
+            vs
+        ));
+        assert!(!value_matches_valtype(
+            &Value::Decimal("not-a-decimal".to_string()),
+            dec_ty,
+            vs
+        ));
+        assert!(!value_matches_valtype(
+            &Value::extension("ip", "127.0.0.1"),
+            dec_ty,
+            vs
+        ));
+        assert!(value_matches_valtype(
+            &Value::extension("ip", "127.0.0.1"),
+            ip_ty,
+            vs
+        ));
+        assert!(!value_matches_valtype(
+            &Value::extension("datetime", "1970-01-01T00:00:00Z"),
+            ip_ty,
+            vs
+        ));
+        assert!(!value_matches_valtype(
+            &Value::extension("ip", "999.999.999.999"),
+            ip_ty,
+            vs
+        ));
+        assert!(value_matches_valtype(
+            &Value::extension("datetime", "1970-01-01T00:00:00Z"),
+            dt_ty,
+            vs
+        ));
+        assert!(!value_matches_valtype(
+            &Value::extension("duration", "5s"),
+            dt_ty,
+            vs
+        ));
+        assert!(value_matches_valtype(
+            &Value::extension("duration", "5s"),
+            dur_ty,
+            vs
+        ));
+        assert!(!value_matches_valtype(
+            &Value::extension("ip", "127.0.0.1"),
+            dur_ty,
+            vs
+        ));
     }
 }

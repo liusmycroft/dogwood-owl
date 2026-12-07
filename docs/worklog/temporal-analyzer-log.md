@@ -556,3 +556,85 @@ Agent：`99ddfdbb-661e-489b-8522-de62892c598e`。
    - `docs/worklog/professor-post-review.md`: `428`
 
 4. 仓库安全状态：`Cargo.toml`、`Cargo.lock`、`crates/*/Cargo.toml`、`../cedar-owl`、`../dogwood` 均无改动；未执行 `git push`；所有改动保留在本地 `/home/lius/Desktop/code/agent-safety/dogwood-owl`。
+
+## 10. Associate Professor 算法与性能审计及四轮闭环修复记录（2026-12-07）
+
+### 10.1 前置基线与 Codex 额度状态
+
+- 基线提交：`3df5754`（`origin/master`，`3df57541f4b224d01cdad8a950e5d38f3664f107`），既有测试 `239 passed, 0 failed, 2 ignored`。
+- `2026-12-07 12:12+08:00` 恢复 Codex `Professor`（`0ea03c25-49cf-4158-8a85-504d8dbc0df3`）复核；`12:17:36+08:00` 触及 5 小时使用额度上限（提示 `5:13 PM` 恢复）。
+
+### 10.2 四轮独立只读审计归档
+
+1. Round 1：`Associate Professor`（`fb41543b-bc86-4bd6-a94a-a5c287960d21`，`antigravity/gemini-4-carbon-high`，`13:20:00+08:00` 完成），结论 `NEEDS FIXES`（9 项 Critical `C1`–`C9`、10 项 Major `M1`–`M10`、6 项 Minor、5 项 Performance），原文归档于 `docs/worklog/assoc-prof-post-review.md`。
+2. Round 2：`Associate Professor R2`（`bd4314c2-1a04-4643-90fb-3dac8c06641f`，`antigravity/gemini-4-carbon-high`，`15:11:37+08:00` 完成），结论 `NEEDS FIXES`（`C7`/`C8`/`M1`/`M7`/`M10` 等项通过，余 13 项 `PARTIAL`/回归与 Minor 1/3/6、Perf #2/#4/#5 尾项），原文归档于 `docs/worklog/assoc-prof-r2-review.md`。
+3. Round 3：`Associate Professor R3`（`0175b26d-2e8d-4450-8294-9d6b0b9b15fd`，`antigravity/gemini-4-carbon-high`，`16:45:47+08:00` 完成），结论 `NEEDS FIXES`（18 项中 13 项 `FIXED`，余 5 项边界缺陷：Item #1、#3、#4、#5、#7），原文归档于 `docs/worklog/assoc-prof-r3-review.md`。
+4. Round 4：`Associate Professor R4`（`75340965-f314-4fe8-9a76-06e356e55c96`）遇服务端 `NOT_FOUND (404)`；改由只读签收代理 `0f0176e0-a346-4c92-a91d-a1250df6b4dc`（`antigravity/gemini-4-neon-xhigh`）执行：Pass 4a（`17:20:10+08:00`）确认 Findings 1/3/4/5 为 `FIXED`、Finding 2 余非决策审批 `sig.is_decision` 门控遗漏；补齐后 Pass 4b（`17:22:47+08:00`）签收结论 **`PASS WITH MINOR`**（0 Critical、0 Major、非测试生产代码 0 个 `.unwrap()`/`.expect()`/`panic!()`/`todo!()`/`unimplemented!()`），原文归档于 `docs/worklog/assoc-prof-r4-signoff.md`。
+
+### 10.3 并行 Worker 分派登记表（文件互不交叠）
+
+第一轮与第二轮 Worker 均使用 `antigravity/gemini-4-neon-xhigh`。
+
+| 轮次 | Worker | agentId | 独占文件 | 负责条目 |
+| --- | --- | --- | --- | --- |
+| 第一轮 | `AP-A` | `b717e806-4623-4d88-b4a2-c856c2bf17b3` | `encoder/mod.rs`、`encoder/rhai_compiler.rs`、`sexpr.rs` | `C1`、`M1`、`M5`、`M8` |
+| 第一轮 | `AP-B` | `e4e9bd0f-7882-43d5-82e2-60e0a06bac54` | `encoder/{clock_monitor,tier01,tier2,tier3,bapa_distinct}.rs`、`tier.rs`、`classifier.rs` | `C1`、`C7`、`C9`、`M2`、`M10`、`Minor 3/4/6`、`Perf #5` |
+| 第一轮 | `AP-C` | `74761ce4-33a6-46c7-a969-f26d2f43ce84` | `verifier.rs`、`solver.rs`、`witness.rs`、`session.rs` | `C1`、`C3`、`C5`、`C6`、`C9`、`M4`、`M5`、`M8`、`M9` |
+| 第一轮 | `AP-D` | `8c29686f-9769-40b2-b025-368494ad5d93` | `queries.rs` | `C2`、`C3`、`C4`、`C6`、`M3`、`M5`、`Perf #4` |
+| 第一轮 | `AP-E` | `23e2c940-94b0-45fa-88be-b8616d728819` | `sa/{engine,enhancements,ceiling}.rs`、`perimeter.rs`、`cli.rs`、`lib.rs` | `C7`、`C8`、`M3`、`M4`、`M6`、`M7`、`M9`、`Minor 1/2` |
+| 第二轮 | `R2-A` | `5154eaf1-6d1c-4435-9879-80f92bddafaa` | `encoder/mod.rs` | Items #1/#2：枚举收缩 `note_unsupported`、上下文与实体属性必填性/封闭记录检查、home-namespace 优先 `resolve_entity_name`、显式 `input.*`/`output.*` 覆盖 |
+| 第二轮 | `R2-B` | `4857641b-9a6b-4894-b862-b74153f77cc3` | `encoder/{clock_monitor,tier01,tier2,tier3,bapa_distinct}.rs`、`tier.rs` | Items #3/#8/#11/#13、Minor 3/6、Perf #2/#5 |
+| 第二轮 | `R2-C` | `cd12da51-168a-4e89-b440-c52ff4f8d2c3` | `verifier.rs`、`witness.rs` | Items #1/#2/#6/#8/#9/#13、Perf #4（移除跨时间点 `emit_shared_entity_store_bridge`、隔离历史槽实体存储、精确归因 Provider 预检报错） |
+| 第二轮 | `R2-D` | `824a0106-bb8f-4fb2-8921-22bf8c8fd16b` | `queries.rs` | Items #4/#5/#6/#7/#9.4（`ap_scope_missing`、`ap_pre_cedar_deny`、零 `permit` 决策审批默认拒绝、实体型 `org` 属性、DAG 记忆化） |
+| 第二轮 | `R2-E` | `447a2c65-1709-4e4e-9572-f27b6ee01fe9` | `perimeter.rs`、`sa/{enhancements,engine,ceiling,mod}.rs`、`cli.rs`、`lib.rs` | Items #10/#12/#13、Minor 1 |
+
+### 10.4 协调器集成修复事实
+
+1. 第一轮：
+   - `Box::pin(solve_env_custom_query_with_session(...))`（`sa/engine.rs:400`）解决 2 MiB 调试栈下 Cedar 递归深度限制。
+   - `prepare_quota_hybrid_blocks` 仅收集对称 `pin` 的 `input.*` 路径，`dogwood-symcc --lib` 耗时从 `128.48s` 降至 `34.75s`。
+   - Clippy/测试夹具修复后首次通过 `277 passed, 0 failed, 2 ignored`。
+2. 第二轮：
+   - `solve_dual_tier3_or_pure` 在 `schemas_differ` 下允许经原生重放确认的 `VerifiedReplay` 反例，并将 `Unsat`/错误降级为 `Unknown`。
+   - `perimeter_fixture06_cross_partition_bleed_buggy_vs_fixed` 同时覆盖原始夹具缺失 `Approve` `permit` 时的真实 `VerifiedReplay` 反例，与补齐 `permit` + `callerResource: _` 后的洁净通过。
+   - 全量通过 `303 passed, 0 failed, 2 ignored`。
+3. 第三/四轮精确补丁：
+   - `encoder/mod.rs`：`collect_entity_ancestors_eqs` 双向缺失 `ancs` 记 `note_unsupported`。
+   - `verifier.rs`：4 处双侧求解入口对 `dual_request_schemas_differ` 记 `note_unsupported`；`bundle_monitor_has_pks`。
+   - `queries.rs`：`slot_is_bound_approval` 对未追踪 `callerResource` 统一记 `note_unsupported`，覆盖决策与非决策审批签名；`entity_in_trusted_orgs_smt` 基于 `ValidatorSchema` 检查缺失 `ancs`/`attrs`/实体字面量。
+   - `encoder/clock_monitor.rs`：`combo_respects_same_mirror_source` 覆盖未追踪同源字段；`ComboFieldFacts.eq_params` 与 `combo_fixes_partition_key_on_side` 抑制已由 `EqParam` 覆盖的 `pk` 子集单侧掩码。
+   - `tier.rs`：单侧与双侧 `has_pks` 统一按 `can_localize_global` 门控。
+   - `perimeter.rs`：`resolve_quota_weight_field` 优先按 `.dwschema` 日志字段与 `EventPinRoot::Context` 别名 pin 解析 `weight_field`。
+
+### 10.5 最终验证结果与测试分组
+
+最终验证时间 `2026-12-07T17:22:36+08:00`。
+
+1. `rustfmt --edition 2024 --check`：所有本次修改文件通过（0 差异）。
+2. `CVC5=/home/lius/.local/bin/cvc5 cargo clippy --workspace --all-targets --locked -- -D warnings`：0 warnings（`2.39s`）。
+3. `CVC5=/home/lius/.local/bin/cvc5 cargo test --workspace --locked --no-fail-fast`：单次完整退出码 `0`（总耗时 `1m13s`），合计 **`307 passed, 0 failed, 2 ignored`**（较 `3df5754` 新增 `+68` 项测试）。
+
+| 测试目标 | 通过数 / 失败数 / 忽略数 | 耗时 |
+| --- | --- | ---: |
+| `dogwood-owl` lib | `63 / 0 / 0` | `9.05s` |
+| `dogwood-owl` main | `0 / 0 / 0` | `0.00s` |
+| `phase4_e2e_and_properties` | `13 / 0 / 0` | `0.64s` |
+| `phase5_benchmarks` | `1 / 0 / 1` | `0.07s` |
+| `phase5_differential_fuzz` | `5 / 0 / 1` | `7.28s` |
+| `sa_stratified_abstraction` | `13 / 0 / 0` | `0.75s` |
+| `temporal_analyzer_acceptance` | `10 / 0 / 0` | `2.95s` |
+| `dogwood-symcc` lib | `187 / 0 / 0` | `35.20s` |
+| `integration_and_diff` | `15 / 0 / 0` | `7.40s` |
+| Doc-tests（`dogwood_owl` / `dogwood_symcc`） | `0 / 0 / 0` | — |
+
+### 10.6 改动统计、延后范围与剩余 Minor
+
+1. 代码改动统计（相对 `3df5754`，不含工作日志文档）：`22 files changed, 23565 insertions(+), 7027 deletions(-)`。
+2. `Cargo.toml`、`Cargo.lock`、`crates/*/Cargo.toml`、`../cedar-owl`、`../dogwood` 均无改动。
+3. 既有明确延后范围（保持不变）：
+   - `crates/dogwood-symcc/src/encoder/parikh.rs` 自动 AST 路由（保留为已验证公开库模块）。
+   - `DecodedCedarState` 中的 Cedar v4 实体 `tags` 解码（`dogwood-language` v1.2.0 `EntityRecord` 无 `tags` 字段）。
+4. 剩余非阻塞 Minor 备注（来自 Pass 4b）：
+   - `verifier.rs:7664-7670` 与 `7989-8064` 提前返回 `Unknown` 后的不可达 `if schemas_differ` 分支。
+   - `verifier.rs:8154` 重复调用 `dual_request_schemas_differ(ctx)`。
+   - `clock_monitor.rs:2800-2824` `(FieldChoice::OtherPresent, untracked)` 联合实体枚举耗尽检查。

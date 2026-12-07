@@ -53,6 +53,19 @@ pub fn export_static_projection_ceiling(results: &[AccessSummaryResult]) -> Resu
     export_ceiling_impl(results, true, None)
 }
 
+/// 使用给定 Cedar [`Schema`] 将访问摘要导出为安全的静态过近似 `permit` 红线策略文档。
+///
+/// 对于携带 `temporal_predicates` 的立方体，丢弃时序合取项仅放宽 `permit` 覆盖面
+/// （恒保持 `Allow(P) => Allow(ceiling)`），并在对应 `permit` 上方附带
+/// `// temporal guard over-approximated: ...` 注释；同时依据 `schema` 的精确 `is_required`
+/// 元数据省略可证明必选属性的冗余 `has` 守卫。返回前通过 [`PolicySet::from_str`] 自校验。
+pub fn export_static_projection_ceiling_with_schema(
+    results: &[AccessSummaryResult],
+    schema: &Schema,
+) -> Result<String> {
+    export_ceiling_impl(results, true, Some(schema.as_ref()))
+}
+
 #[derive(Debug, Clone, Default)]
 struct GuardState {
     has_attrs: BTreeSet<(String, String)>,
@@ -1465,5 +1478,47 @@ mod tests {
         );
         assert_eq!(errors, Vec::<String>::new());
         assert_eq!(decision, Decision::Allow);
+    }
+
+    #[test]
+    fn export_static_projection_ceiling_with_schema_omits_required_guards() {
+        let schema_src = r#"
+            namespace Demo {
+                entity User;
+                entity Doc;
+                action "read" appliesTo {
+                    principal: [User],
+                    resource: [Doc],
+                    context: {
+                        req: Long,
+                        opt?: Long
+                    }
+                };
+            }
+        "#;
+        let (schema, _) = Schema::from_cedarschema_str(schema_src).expect("valid schema");
+        let mut cube = cube_from(
+            &[("a_req", ">= 10"), ("b_opt", ">= 20")],
+            &[
+                ("a_req", "context.req >= 10"),
+                ("b_opt", "context.opt >= 20"),
+            ],
+        );
+        cube.temporal_predicates
+            .insert("t0".to_string(), "formerly within 5m Approve".to_string());
+        let summary = sample_summary(Some(DecisionMode::HostStrict), vec![cube]);
+
+        let out = crate::export_static_projection_ceiling_with_schema(&[summary], &schema)
+            .expect("schema static projection export");
+        assert!(out.contains("temporal guard over-approximated:"));
+        assert!(!out.contains("context has req"));
+        assert!(out.contains("(context has opt) && (context.opt >= 20)"));
+        let pset = PolicySet::from_str(&out).expect("parse projected ceiling");
+        assert!(
+            Validator::new(schema)
+                .validate(&pset, ValidationMode::Strict)
+                .validation_passed(),
+            "schema-aware static projection ceiling must pass strict validation:\n{out}"
+        );
     }
 }

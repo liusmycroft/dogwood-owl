@@ -9,7 +9,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::config::{AnalysisConfig, Error, Result};
-use crate::session::{CompiledBaseScript, UnsatCoreStatus, parse_unsat_assumptions_strict};
+use crate::session::{
+    CompiledBaseScript, STRIPPED_BASE_HEADS, UnsatCoreStatus, parse_unsat_assumptions_strict,
+    resolve_anchor_placeholders,
+};
 use crate::sexpr::{
     CedarScriptIndex, TopLevelItem, filter_model_for_symcc, index_cedar_items,
     parse_get_value_pairs, parse_smt_items,
@@ -522,10 +525,7 @@ impl JoinedProxySolver {
                     .as_list()
                     .and_then(|l| l.first())
                     .and_then(|e| e.as_symbol())
-                    && matches!(
-                        head,
-                        "reset" | "set-logic" | "set-option" | "check-sat" | "get-model"
-                    )
+                    && STRIPPED_BASE_HEADS.contains(&head)
                 {
                     continue;
                 }
@@ -798,20 +798,6 @@ impl Solver for JoinedProxySolver {
             ProxyCheckResult::Unknown { .. } => DecisionWithModel::Unknown,
         })
     }
-}
-
-fn resolve_anchor_placeholders(line: &str, index: &CedarScriptIndex) -> String {
-    if !line.contains("{{anchor:") {
-        return line.to_string();
-    }
-    let mut out = line.to_string();
-    for (var_id, (smt_name, _)) in &index.vars {
-        let token = format!("{{{{anchor:{var_id}}}}}");
-        if out.contains(&token) {
-            out = out.replace(&token, smt_name);
-        }
-    }
-    out
 }
 
 fn find_in_path_var(binary: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {

@@ -18,7 +18,7 @@ use crate::encoder::{
 use crate::sexpr::has_unsupported_smt_unicode;
 use crate::tier::{
     binder_slot_name, concrete_window_u64, is_single_event_condition, match_let_bind,
-    strip_formerly_tp,
+    strip_formerly_tp_cow,
 };
 use crate::witness::DeploymentSchedule;
 
@@ -134,6 +134,17 @@ impl<'a> Tier1Cx<'a> {
         }
     }
 
+    fn gate_int_by_presence(&mut self, expr: String, req_pres: &str) -> String {
+        if req_pres == "true" {
+            expr
+        } else if req_pres == "false" {
+            "0".to_string()
+        } else {
+            self.em
+                .define_fun("t1_pg", "Int", &format!("(ite {req_pres} {expr} 0)"))
+        }
+    }
+
     fn encode_cond(
         &mut self,
         cond: &Condition,
@@ -158,57 +169,69 @@ impl<'a> Tier1Cx<'a> {
                 format!("(not {i})")
             }
             ConditionKind::Formerly { within, body } => {
+                let empty_shadow = BTreeSet::new();
+                let req_pres = necessary_param_presence(body, bridge, let_env, &empty_shadow);
                 let let_keys: BTreeSet<String> = let_env.keys().cloned().collect();
-                if let Some(w) = concrete_window_u64(within)
+                let raw = if let Some(w) = concrete_window_u64(within)
                     && is_single_event_condition(body, &let_keys)
                 {
-                    let bkey = canonical_cond_key(body, let_env, &BTreeSet::new());
+                    let bkey = canonical_cond_key(body, let_env, &empty_shadow);
                     let cnt = self.get_or_declare_count(vis_group, bkey, w, true);
-                    return format!("(>= {cnt} 1)");
-                }
-                self.get_or_declare_generic(
-                    vis_group,
-                    canonical_cond_key(cond, let_env, &BTreeSet::new()),
-                )
+                    format!("(>= {cnt} 1)")
+                } else {
+                    self.get_or_declare_generic(
+                        vis_group,
+                        canonical_cond_key(cond, let_env, &empty_shadow),
+                    )
+                };
+                gate_bool_by_presence(raw, &req_pres)
             }
             ConditionKind::Previous { within, body } => {
+                let empty_shadow = BTreeSet::new();
+                let req_pres = necessary_param_presence(body, bridge, let_env, &empty_shadow);
                 let monotone_ok = self.clock != ClockDiscipline::Arrival || !relativized;
                 let let_keys: BTreeSet<String> = let_env.keys().cloned().collect();
-                if monotone_ok
+                let raw = if monotone_ok
                     && let Some(w) = concrete_window_u64(within)
                     && is_single_event_condition(body, &let_keys)
                 {
-                    let bkey = canonical_cond_key(body, let_env, &BTreeSet::new());
-                    return self.get_or_declare_mono_bool(vis_group, "prev", bkey, w);
-                }
-                self.get_or_declare_generic(
-                    vis_group,
-                    canonical_cond_key(cond, let_env, &BTreeSet::new()),
-                )
+                    let bkey = canonical_cond_key(body, let_env, &empty_shadow);
+                    self.get_or_declare_mono_bool(vis_group, "prev", bkey, w)
+                } else {
+                    self.get_or_declare_generic(
+                        vis_group,
+                        canonical_cond_key(cond, let_env, &empty_shadow),
+                    )
+                };
+                gate_bool_by_presence(raw, &req_pres)
             }
             ConditionKind::Since {
                 left,
                 within,
                 right,
             } => {
+                let empty_shadow = BTreeSet::new();
+                let req_pres = necessary_param_presence(right, bridge, let_env, &empty_shadow);
                 let monotone_ok = self.clock != ClockDiscipline::Arrival || !relativized;
                 let let_keys: BTreeSet<String> = let_env.keys().cloned().collect();
-                if monotone_ok
+                let raw = if monotone_ok
                     && let Some(w) = concrete_window_u64(within)
                     && is_single_event_condition(left, &let_keys)
                     && is_single_event_condition(right, &let_keys)
                 {
                     let bkey = format!(
                         "({},{})",
-                        lp_str(&canonical_cond_key(left, let_env, &BTreeSet::new())),
-                        lp_str(&canonical_cond_key(right, let_env, &BTreeSet::new()))
+                        lp_str(&canonical_cond_key(left, let_env, &empty_shadow)),
+                        lp_str(&canonical_cond_key(right, let_env, &empty_shadow))
                     );
-                    return self.get_or_declare_mono_bool(vis_group, "since", bkey, w);
-                }
-                self.get_or_declare_generic(
-                    vis_group,
-                    canonical_cond_key(cond, let_env, &BTreeSet::new()),
-                )
+                    self.get_or_declare_mono_bool(vis_group, "since", bkey, w)
+                } else {
+                    self.get_or_declare_generic(
+                        vis_group,
+                        canonical_cond_key(cond, let_env, &empty_shadow),
+                    )
+                };
+                gate_bool_by_presence(raw, &req_pres)
             }
             ConditionKind::Comparison { op, left, right } => {
                 let lv = self.encode_term(left, vis_group, bridge, let_env);
@@ -239,15 +262,23 @@ impl<'a> Tier1Cx<'a> {
                     let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
                     return smt_and_many(&refs);
                 }
-                self.get_or_declare_generic(
+                let empty_shadow = BTreeSet::new();
+                let req_pres = necessary_param_presence(cond, bridge, let_env, &empty_shadow);
+                let raw = self.get_or_declare_generic(
                     vis_group,
-                    canonical_cond_key(cond, let_env, &BTreeSet::new()),
-                )
+                    canonical_cond_key(cond, let_env, &empty_shadow),
+                );
+                gate_bool_by_presence(raw, &req_pres)
             }
-            _ => self.get_or_declare_generic(
-                vis_group,
-                canonical_cond_key(cond, let_env, &BTreeSet::new()),
-            ),
+            _ => {
+                let empty_shadow = BTreeSet::new();
+                let req_pres = necessary_param_presence(cond, bridge, let_env, &empty_shadow);
+                let raw = self.get_or_declare_generic(
+                    vis_group,
+                    canonical_cond_key(cond, let_env, &empty_shadow),
+                );
+                gate_bool_by_presence(raw, &req_pres)
+            }
         }
     }
 
@@ -283,6 +314,9 @@ impl<'a> Tier1Cx<'a> {
                 if v.unsupported_reason().is_some() {
                     None
                 } else {
+                    if let SymPayload::Int { smt, .. } | SymPayload::Decimal(smt) = &v.payload {
+                        self.em.prefer_int2bv_bridge(smt);
+                    }
                     Some(v)
                 }
             }
@@ -291,11 +325,14 @@ impl<'a> Tier1Cx<'a> {
                 if v.unsupported_reason().is_some() {
                     None
                 } else {
+                    if let SymPayload::Int { smt, .. } | SymPayload::Decimal(smt) = &v.payload {
+                        self.em.prefer_int2bv_bridge(smt);
+                    }
                     Some(v)
                 }
             }
             TemporalTerm::Var(v) => let_env.get(v).cloned(),
-            TemporalTerm::Agg(agg) => self.encode_agg(agg, vis_group, let_env),
+            TemporalTerm::Agg(agg) => self.encode_agg(agg, vis_group, bridge, let_env),
             TemporalTerm::Array(items) => {
                 let mut vals = Vec::with_capacity(items.len());
                 for item in items {
@@ -340,6 +377,7 @@ impl<'a> Tier1Cx<'a> {
         &mut self,
         agg: &AggExpr,
         vis_group: usize,
+        bridge: &CedarBridge,
         let_env: &BTreeMap<String, SymVal>,
     ) -> Option<SymVal> {
         let let_keys: BTreeSet<String> = let_env.keys().cloned().collect();
@@ -351,60 +389,185 @@ impl<'a> Tier1Cx<'a> {
                 {
                     let mut inner_keys = let_keys;
                     inner_keys.remove(tp);
-                    if let Some((w, inner)) = strip_formerly_tp(body, tp)
-                        && is_single_event_condition(inner, &inner_keys)
+                    if let Some((w, inner)) = strip_formerly_tp_cow(body, tp)
+                        && is_single_event_condition(&inner, &inner_keys)
                     {
                         let shadow = BTreeSet::from([tp.to_string()]);
+                        let req_pres = necessary_param_presence(&inner, bridge, let_env, &shadow);
                         let cnt = self.get_or_declare_count(
                             vis_group,
-                            canonical_cond_key(inner, let_env, &shadow),
+                            canonical_cond_key(&inner, let_env, &shadow),
                             w,
                             true,
                         );
-                        return Some(SymVal::present_int(cnt));
+                        let gated = self.gate_int_by_presence(cnt, &req_pres);
+                        return Some(SymVal::present_int(gated));
                     }
                 }
+                let shadow: BTreeSet<String> = for_vars
+                    .iter()
+                    .filter_map(|v| binder_slot_name(&v.slot).map(str::to_string))
+                    .collect();
+                let req_pres = necessary_param_presence(body, bridge, let_env, &shadow);
                 let key = format!(
                     "agg_cnt({})",
                     lp_str(&canonical_agg_key(agg, let_env, &BTreeSet::new()))
                 );
                 let v = self.get_or_declare_count(vis_group, key, 0, false);
-                Some(SymVal::present_int(v))
+                let gated = self.gate_int_by_presence(v, &req_pres);
+                Some(SymVal::present_int(gated))
             }
             AggExprKind::Sum {
                 bound_var,
                 for_vars,
                 body,
             } => {
+                let mut shadow: BTreeSet<String> = for_vars
+                    .iter()
+                    .filter_map(|v| binder_slot_name(&v.slot).map(str::to_string))
+                    .collect();
+                if let Some(bname) = binder_slot_name(bound_var) {
+                    shadow.insert(bname.to_string());
+                }
                 if for_vars.len() == 2
                     && let Some(tp_v) = for_vars.iter().find(|v| v.ty == TemporalType::Timepoint)
                     && let Some(tp_name) = binder_slot_name(&tp_v.slot)
-                    && let Some((w, inner)) = strip_formerly_tp(body, tp_name)
+                    && let Some((w, inner)) = strip_formerly_tp_cow(body, tp_name)
                 {
-                    let mut shadow: BTreeSet<String> = for_vars
-                        .iter()
-                        .filter_map(|v| binder_slot_name(&v.slot).map(str::to_string))
-                        .collect();
-                    if let Some(bname) = binder_slot_name(bound_var) {
-                        shadow.insert(bname.to_string());
-                    }
+                    let req_pres = necessary_param_presence(&inner, bridge, let_env, &shadow);
                     let bkey = format!(
                         "sum({},{})",
                         lp_binder_slot(bound_var),
-                        lp_str(&canonical_cond_key(inner, let_env, &shadow))
+                        lp_str(&canonical_cond_key(&inner, let_env, &shadow))
                     );
                     let s = self.get_or_declare_sum(vis_group, bkey, w);
-                    return Some(SymVal::present_int(s));
+                    let gated = self.gate_int_by_presence(s, &req_pres);
+                    return Some(SymVal::present_int(gated));
                 }
+                let req_pres = necessary_param_presence(body, bridge, let_env, &shadow);
                 let key = format!(
                     "agg_sum({})",
                     lp_str(&canonical_agg_key(agg, let_env, &BTreeSet::new()))
                 );
                 let s = self.get_or_declare_sum(vis_group, key, 0);
-                Some(SymVal::present_int(s))
+                let gated = self.gate_int_by_presence(s, &req_pres);
+                Some(SymVal::present_int(gated))
             }
             AggExprKind::Call(_) => None,
         }
+    }
+}
+
+fn gate_bool_by_presence(expr: String, req_pres: &str) -> String {
+    if req_pres == "true" {
+        expr
+    } else {
+        smt_and_many(&[req_pres, &expr])
+    }
+}
+
+fn collect_term_necessary_presence(
+    term: &TemporalTerm,
+    bridge: &CedarBridge,
+    let_env: &BTreeMap<String, SymVal>,
+    shadowed: &BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    let push_sym = |sv: &SymVal, out: &mut Vec<String>| {
+        if sv.unsupported_reason().is_none() {
+            if sv.is_statically_absent() {
+                out.push("false".to_string());
+            } else if sv.pres != "true" {
+                out.push(sv.pres.clone());
+            }
+        }
+    };
+    match term {
+        TemporalTerm::ContextField(path) => {
+            if let Some(sv) = bridge.ctx_vals.get(path) {
+                push_sym(sv, out);
+            }
+        }
+        TemporalTerm::ScopeField(path) => {
+            if let Some(sv) = bridge.scope_vals.get(path) {
+                push_sym(sv, out);
+            }
+        }
+        TemporalTerm::Var(v) => {
+            if !shadowed.contains(v)
+                && let Some(sv) = let_env.get(v)
+            {
+                push_sym(sv, out);
+            }
+        }
+        TemporalTerm::Arith { left, right, .. } => {
+            collect_term_necessary_presence(left, bridge, let_env, shadowed, out);
+            collect_term_necessary_presence(right, bridge, let_env, shadowed, out);
+        }
+        _ => {}
+    }
+}
+
+/// Computes a conservative SMT `Bool` guard that must hold whenever `cond` evaluates to `true`
+/// under `bridge` and `let_env`, ensuring absent optional request parameters force positive
+/// predicate matches, `formerly`/`previous`/`since`, `count`, and `sum` to `false` / `0`.
+fn necessary_param_presence(
+    cond: &Condition,
+    bridge: &CedarBridge,
+    let_env: &BTreeMap<String, SymVal>,
+    shadowed: &BTreeSet<String>,
+) -> String {
+    match &cond.kind {
+        ConditionKind::Predicate(p) => {
+            let mut parts = Vec::new();
+            for arg in &p.args {
+                collect_term_necessary_presence(&arg.value, bridge, let_env, shadowed, &mut parts);
+            }
+            let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+            smt_and_many(&refs)
+        }
+        ConditionKind::Comparison { left, right, .. } => {
+            let mut parts = Vec::new();
+            collect_term_necessary_presence(left, bridge, let_env, shadowed, &mut parts);
+            collect_term_necessary_presence(right, bridge, let_env, shadowed, &mut parts);
+            let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+            smt_and_many(&refs)
+        }
+        ConditionKind::And { left, right } => {
+            let l = necessary_param_presence(left, bridge, let_env, shadowed);
+            let r = necessary_param_presence(right, bridge, let_env, shadowed);
+            smt_and_many(&[&l, &r])
+        }
+        ConditionKind::Or { left, right } => {
+            let l = necessary_param_presence(left, bridge, let_env, shadowed);
+            if l == "true" {
+                return "true".to_string();
+            }
+            let r = necessary_param_presence(right, bridge, let_env, shadowed);
+            if r == "true" {
+                return "true".to_string();
+            }
+            smt_or_many(&[&l, &r])
+        }
+        ConditionKind::Formerly { body, .. } | ConditionKind::Previous { body, .. } => {
+            necessary_param_presence(body, bridge, let_env, shadowed)
+        }
+        ConditionKind::Since { right, .. } => {
+            necessary_param_presence(right, bridge, let_env, shadowed)
+        }
+        ConditionKind::Exists { var, body } => {
+            let Some(vname) = binder_slot_name(&var.slot) else {
+                return "true".to_string();
+            };
+            let mut next = shadowed.clone();
+            next.insert(vname.to_string());
+            necessary_param_presence(body, bridge, let_env, &next)
+        }
+        ConditionKind::Not { .. }
+        | ConditionKind::Tp { .. }
+        | ConditionKind::Call(_)
+        | ConditionKind::SigilRef { .. }
+        | ConditionKind::Refine { .. } => "true".to_string(),
     }
 }
 
@@ -574,145 +737,194 @@ enum AttrPathSchema {
     Indeterminate,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn action_request_paths_match(
+    a: &CompiledDogwoodBundle,
+    b: &CompiledDogwoodBundle,
+    vs_a: &ValidatorSchema,
+    vs_b: &ValidatorSchema,
+    ns: &[String],
+    act: &str,
+    ctx_paths: &BTreeSet<Vec<String>>,
+    scope_paths: &BTreeSet<Vec<String>>,
+) -> bool {
+    let (Some(aid_a), Some(aid_b)) = (
+        find_validator_action(vs_a, ns, act),
+        find_validator_action(vs_b, ns, act),
+    ) else {
+        return false;
+    };
+    let has_any_provider = a.lowered().provider_fields().next().is_some()
+        || b.lowered().provider_fields().next().is_some();
+    for path in ctx_paths {
+        let Some(head) = path.first() else {
+            return false;
+        };
+        let is_provider_ref = (head == "providers" && path.len() == 1 && has_any_provider)
+            || a.lowered().provider_fields().any(|pf| {
+                pf.id == *head
+                    || (head == "providers" && path.get(1).is_some_and(|sub| pf.id == *sub))
+            })
+            || b.lowered().provider_fields().any(|pf| {
+                pf.id == *head
+                    || (head == "providers" && path.get(1).is_some_and(|sub| pf.id == *sub))
+            });
+        if is_provider_ref {
+            return false;
+        }
+        let sa = resolve_action_context_path(vs_a, aid_a, path);
+        let sb = resolve_action_context_path(vs_b, aid_b, path);
+        if matches!(sa, AttrPathSchema::Indeterminate) || sa != sb {
+            return false;
+        }
+    }
+    for path in scope_paths {
+        let Some((root, tail)) = path.split_first() else {
+            return false;
+        };
+        match root.as_str() {
+            "principal" => {
+                if !tail.is_empty() {
+                    let etys: BTreeSet<String> = aid_a
+                        .applies_to_principals()
+                        .chain(aid_b.applies_to_principals())
+                        .map(ToString::to_string)
+                        .collect();
+                    if etys.is_empty() {
+                        return false;
+                    }
+                    for ety in &etys {
+                        let sa = resolve_entity_attr_path(vs_a, ety, tail);
+                        let sb = resolve_entity_attr_path(vs_b, ety, tail);
+                        if matches!(sa, AttrPathSchema::Indeterminate) || sa != sb {
+                            return false;
+                        }
+                    }
+                }
+            }
+            "resource" => {
+                if !tail.is_empty() {
+                    let etys: BTreeSet<String> = aid_a
+                        .applies_to_resources()
+                        .chain(aid_b.applies_to_resources())
+                        .map(ToString::to_string)
+                        .collect();
+                    if etys.is_empty() {
+                        return false;
+                    }
+                    for ety in &etys {
+                        let sa = resolve_entity_attr_path(vs_a, ety, tail);
+                        let sb = resolve_entity_attr_path(vs_b, ety, tail);
+                        if matches!(sa, AttrPathSchema::Indeterminate) || sa != sb {
+                            return false;
+                        }
+                    }
+                }
+            }
+            "action" => {
+                if !tail.is_empty() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn same_referenced_request_schemas(
     a: &CompiledDogwoodBundle,
     b: &CompiledDogwoodBundle,
     univ: &EventUniverse,
 ) -> bool {
-    let mut ctx_paths = BTreeSet::new();
-    let mut scope_paths = BTreeSet::new();
+    type ActionKey = (Vec<String>, String);
+    type PathPair = (BTreeSet<Vec<String>>, BTreeSet<Vec<String>>);
+
+    let mut leaf_ctx_paths = BTreeSet::new();
+    let mut leaf_scope_paths = BTreeSet::new();
+    let mut pin_paths_by_action: BTreeMap<ActionKey, PathPair> = BTreeMap::new();
     for bundle in [a, b] {
         for leaf in bundle.executable_leaves() {
-            if !collect_cond_request_refs(&leaf.condition, &mut ctx_paths, &mut scope_paths) {
+            if !collect_cond_request_refs(
+                &leaf.condition,
+                &mut leaf_ctx_paths,
+                &mut leaf_scope_paths,
+            ) {
                 return false;
             }
         }
         for sig in bundle.lowered().event_signatures() {
-            for pin in sig.pins() {
+            let mut pins = sig.pins().peekable();
+            if pins.peek().is_none() {
+                continue;
+            }
+            let entry = pin_paths_by_action
+                .entry((sig.namespace().to_vec(), sig.action().to_string()))
+                .or_default();
+            for pin in pins {
                 match pin.root() {
                     EventPinRoot::Context => {
-                        ctx_paths.insert(pin.target_path().to_vec());
+                        entry.0.insert(pin.target_path().to_vec());
                     }
                     EventPinRoot::Scope => {
-                        scope_paths.insert(pin.target_path().to_vec());
+                        entry.1.insert(pin.target_path().to_vec());
                     }
                 }
             }
         }
     }
-    if ctx_paths.is_empty() && scope_paths.is_empty() {
+    if leaf_ctx_paths.is_empty() && leaf_scope_paths.is_empty() && pin_paths_by_action.is_empty() {
         return true;
     }
 
     let vs_a: &ValidatorSchema = a.augmented_schema().as_ref();
     let vs_b: &ValidatorSchema = b.augmented_schema().as_ref();
-    let mut target_actions: BTreeSet<(Vec<String>, String)> = BTreeSet::new();
-    if !univ.current_decision_sigs.is_empty() {
-        for &sig_id in &univ.current_decision_sigs {
-            let Some(sig) = univ.signatures.get(sig_id) else {
-                return false;
-            };
-            target_actions.insert((sig.namespace.clone(), sig.action.clone()));
-        }
-    } else {
-        for vs in [vs_a, vs_b] {
-            for aid in vs.action_ids() {
-                let uid = aid.name();
-                let ns: Vec<String> = uid
-                    .entity_type()
-                    .to_string()
-                    .split("::")
-                    .map(str::to_string)
-                    .collect();
-                target_actions.insert((ns, AsRef::<str>::as_ref(uid.eid()).to_string()));
+    if !leaf_ctx_paths.is_empty() || !leaf_scope_paths.is_empty() {
+        let mut target_actions: BTreeSet<ActionKey> = BTreeSet::new();
+        if !univ.current_decision_sigs.is_empty() {
+            for &sig_id in &univ.current_decision_sigs {
+                let Some(sig) = univ.signatures.get(sig_id) else {
+                    return false;
+                };
+                target_actions.insert((sig.namespace.clone(), sig.action.clone()));
+            }
+        } else {
+            for vs in [vs_a, vs_b] {
+                for aid in vs.action_ids() {
+                    let uid = aid.name();
+                    let ns: Vec<String> = uid
+                        .entity_type()
+                        .to_string()
+                        .split("::")
+                        .map(str::to_string)
+                        .collect();
+                    target_actions.insert((ns, AsRef::<str>::as_ref(uid.eid()).to_string()));
+                }
             }
         }
-    }
-    if target_actions.is_empty() {
-        return false;
+        if target_actions.is_empty() {
+            return false;
+        }
+        for (ns, act) in &target_actions {
+            if !action_request_paths_match(
+                a,
+                b,
+                vs_a,
+                vs_b,
+                ns,
+                act,
+                &leaf_ctx_paths,
+                &leaf_scope_paths,
+            ) {
+                return false;
+            }
+        }
     }
 
-    for (ns, act) in &target_actions {
-        let (Some(aid_a), Some(aid_b)) = (
-            find_validator_action(vs_a, ns, act),
-            find_validator_action(vs_b, ns, act),
-        ) else {
+    // Check each historical/decision signature's pin target paths against its own action schema.
+    for ((ns, act), (pin_ctx, pin_scope)) in &pin_paths_by_action {
+        if !action_request_paths_match(a, b, vs_a, vs_b, ns, act, pin_ctx, pin_scope) {
             return false;
-        };
-        for path in &ctx_paths {
-            let Some(head) = path.first() else {
-                return false;
-            };
-            let has_any_provider = a.lowered().provider_fields().next().is_some()
-                || b.lowered().provider_fields().next().is_some();
-            let is_provider_ref = (head == "providers" && path.len() == 1 && has_any_provider)
-                || a.lowered().provider_fields().any(|pf| {
-                    pf.id == *head
-                        || (head == "providers" && path.get(1).is_some_and(|sub| pf.id == *sub))
-                })
-                || b.lowered().provider_fields().any(|pf| {
-                    pf.id == *head
-                        || (head == "providers" && path.get(1).is_some_and(|sub| pf.id == *sub))
-                });
-            if is_provider_ref {
-                return false;
-            }
-            let sa = resolve_action_context_path(vs_a, aid_a, path);
-            let sb = resolve_action_context_path(vs_b, aid_b, path);
-            if matches!(sa, AttrPathSchema::Indeterminate) || sa != sb {
-                return false;
-            }
-        }
-        for path in &scope_paths {
-            let Some((root, tail)) = path.split_first() else {
-                return false;
-            };
-            match root.as_str() {
-                "principal" => {
-                    if !tail.is_empty() {
-                        let etys: BTreeSet<String> = aid_a
-                            .applies_to_principals()
-                            .chain(aid_b.applies_to_principals())
-                            .map(ToString::to_string)
-                            .collect();
-                        if etys.is_empty() {
-                            return false;
-                        }
-                        for ety in &etys {
-                            let sa = resolve_entity_attr_path(vs_a, ety, tail);
-                            let sb = resolve_entity_attr_path(vs_b, ety, tail);
-                            if matches!(sa, AttrPathSchema::Indeterminate) || sa != sb {
-                                return false;
-                            }
-                        }
-                    }
-                }
-                "resource" => {
-                    if !tail.is_empty() {
-                        let etys: BTreeSet<String> = aid_a
-                            .applies_to_resources()
-                            .chain(aid_b.applies_to_resources())
-                            .map(ToString::to_string)
-                            .collect();
-                        if etys.is_empty() {
-                            return false;
-                        }
-                        for ety in &etys {
-                            let sa = resolve_entity_attr_path(vs_a, ety, tail);
-                            let sb = resolve_entity_attr_path(vs_b, ety, tail);
-                            if matches!(sa, AttrPathSchema::Indeterminate) || sa != sb {
-                                return false;
-                            }
-                        }
-                    }
-                }
-                "action" => {
-                    if !tail.is_empty() {
-                        return false;
-                    }
-                }
-                _ => return false,
-            }
         }
     }
     true
@@ -1568,7 +1780,7 @@ mod tests {
         let mut em_tp = SmtEmitter::new(0);
         {
             let mut cx = Tier1Cx::new(&mut em_tp, &cfg_small);
-            let _ = cx.encode_agg(&tp_count, 0, &BTreeMap::new());
+            let _ = cx.encode_agg(&tp_count, 0, &bridge, &BTreeMap::new());
         }
         assert!(em_tp.lines.iter().any(|l| l.ends_with(" 2))")));
         Ok(())
@@ -1793,5 +2005,44 @@ mod tests {
             encode_cmp_checked(CmpOp::NotEq, &with_absent, &one, None),
             Some("false".to_string())
         );
+    }
+
+    #[test]
+    fn ap_b_m2_tier1_gates_optional_request_param_presence() -> std::result::Result<(), String> {
+        use crate::encoder::CedarAnchorPlan;
+        use crate::sexpr::CedarScriptIndex;
+
+        let cfg = AnalysisConfig::default();
+        let mut em = SmtEmitter::new(0);
+        let mut bridge = CedarBridge::build(
+            &CedarAnchorPlan::default(),
+            &CedarScriptIndex::default(),
+            &mut em,
+        );
+        bridge.ctx_vals.insert(
+            vec!["input".into(), "opt".into()],
+            SymVal {
+                pres: "p_opt".into(),
+                payload: SymPayload::String("v_opt".into()),
+            },
+        );
+        let f_cond = dogwood_language::temporal_ast::parse_condition(
+            r#"formerly within 10m Demo::Action::"Start"::request{ input.x: context.input.opt }"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let neg_cond = dogwood_language::temporal_ast::parse_condition(
+            r#"formerly within 10m (!(Demo::Action::"Start"::request{ input.x: context.input.opt }))"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut cx = Tier1Cx::new(&mut em, &cfg);
+        let f_smt = cx.encode_cond(&f_cond, 0, false, &bridge, &BTreeMap::new());
+        assert!(f_smt.contains("p_opt"), "expected presence guard: {f_smt}");
+        // Under `Not`, absent `opt` still makes `!P` true, so no `p_opt` guard may be added.
+        let neg_smt = cx.encode_cond(&neg_cond, 0, false, &bridge, &BTreeMap::new());
+        assert!(
+            !neg_smt.contains("p_opt"),
+            "negated predicate must not require p_opt: {neg_smt}"
+        );
+        Ok(())
     }
 }

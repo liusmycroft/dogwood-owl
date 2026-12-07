@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cedar_policy::{Effect, EntityUid, Policy, PolicySet};
 use cedar_policy_core::ast::{
-    EntityReference, ExprKind, Policy as CorePolicy, PrincipalOrResourceConstraint, Var,
+    EntityReference, Expr, ExprKind, Policy as CorePolicy, PrincipalOrResourceConstraint, Var,
 };
 use cedar_policy_symcc::op::Op;
 use cedar_policy_symcc::term::Term;
@@ -13,9 +13,9 @@ use cedar_policy_symcc::type_abbrevs::{Attr, ExtType};
 use cedar_policy_symcc::{SymEnv, term_factory};
 use dogwood_language::ParsedPolicySet;
 use dogwood_symcc::{
-    AnalysisConfig, CheckOutcome, CompiledDogwoodBundle, CompiledEnvBundle, CustomEnvQuery,
-    DecisionKind, DeploymentSchedule, EnvQueryMode, Error, FlowQuerySpec, ProofScope,
-    ProviderModelTier, QuotaRaceQuerySpec, RequestEnvSummary, Result, TierLevel,
+    AnalysisConfig, BoundCertificate, CheckOutcome, CompiledDogwoodBundle, CompiledEnvBundle,
+    CustomEnvQuery, DecisionKind, DeploymentSchedule, EnvQueryMode, Error, FlowQuerySpec,
+    ProofScope, ProviderModelTier, QuotaRaceQuerySpec, RequestEnvSummary, Result, TierLevel,
     check_always_denies, check_equivalent, solve_cross_partition_bleed, solve_env_custom_query,
     solve_flow_perimeter_query, solve_quota_race_query,
 };
@@ -242,7 +242,7 @@ pub async fn run_static_defect_checks_with_warnings(
     findings.extend(
         check_unconditional_permit_bypass_into(bundle, exemptions, config, &mut warnings).await?,
     );
-    findings.extend(check_shadowed_forbid(bundle, config).await?);
+    findings.extend(check_shadowed_forbid_into(bundle, config, &mut warnings).await?);
 
     if let Some(p) = perimeter
         && !p.quota_rules.is_empty()
@@ -609,7 +609,16 @@ async fn check_cross_partition_state_bleed_into(
             continue;
         }
         match solve_cross_partition_bleed(bundle, env_bundle, expected_keys, config).await? {
-            CheckOutcome::Proved { .. } => {}
+            CheckOutcome::Proved { scope } if is_global_proof(&scope) => {}
+            CheckOutcome::Proved { scope } => {
+                warnings.push(format!(
+                    "缺陷检查未决 [CrossPartitionStateBleed] @ {}（期望隔离键 [{}]）: {BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}），无法全局排除跨分区状态泄漏",
+                    env_bundle.env_summary(),
+                    key_desc.join(", "),
+                    scope.tier_used,
+                    scope.history_bound
+                ));
+            }
             CheckOutcome::Counterexample { witness } => {
                 findings.push(DefectFinding {
                     kind: DefectKind::CrossPartitionStateBleed,
@@ -867,6 +876,15 @@ pub async fn check_shadowed_forbid(
     bundle: &CompiledDogwoodBundle,
     config: &AnalysisConfig,
 ) -> Result<Vec<DefectFinding>> {
+    let mut warnings = Vec::new();
+    check_shadowed_forbid_into(bundle, config, &mut warnings).await
+}
+
+async fn check_shadowed_forbid_into(
+    bundle: &CompiledDogwoodBundle,
+    config: &AnalysisConfig,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<DefectFinding>> {
     config.validate()?;
     let forbids: Vec<&Policy> = bundle
         .lowered()
@@ -881,7 +899,7 @@ pub async fn check_shadowed_forbid(
     let mut findings = Vec::new();
     for f_pol in forbids {
         let f_id = f_pol.id().to_string();
-        let shadowed_scope = check_single_forbid_shadowed(bundle, &f_id, config).await?;
+        let shadowed_scope = check_single_forbid_shadowed(bundle, &f_id, config, warnings).await?;
         if let Some(scope) = shadowed_scope {
             let scope_only = synthesize_scope_only_policy(f_pol)?;
             let mut envs: Vec<RequestEnvSummary> = Vec::new();
@@ -954,7 +972,7 @@ async fn check_response_based_rate_limit_race_with_keys(
                 continue;
             }
             let weight_field = match rule.weight_field.as_deref() {
-                Some(wf) => Some(resolve_param_path(wf, env_bundle)?),
+                Some(wf) => Some(resolve_quota_weight_field(wf, bundle, env_bundle)?),
                 None => None,
             };
             let spec = QuotaRaceQuerySpec {
@@ -965,7 +983,18 @@ async fn check_response_based_rate_limit_race_with_keys(
                 isolation_keys: isolation_keys.to_vec(),
             };
             match solve_quota_race_query(bundle, env_bundle, &spec, config).await? {
-                CheckOutcome::Proved { .. } => {}
+                CheckOutcome::Proved { scope } if is_global_proof(&scope) => {}
+                CheckOutcome::Proved { scope } => {
+                    warnings.push(format!(
+                        "缺陷检查未决 [ResponseBasedRateLimitRace] action=`{}` @ {}（上限 {}，窗口 {}s）: {BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}），无法全局排除配额竞态",
+                        rule.request_action,
+                        env_bundle.env_summary(),
+                        rule.intended_limit,
+                        rule.window_secs,
+                        scope.tier_used,
+                        scope.history_bound
+                    ));
+                }
                 CheckOutcome::Counterexample { witness } => {
                     findings.push(DefectFinding {
                         kind: DefectKind::ResponseBasedRateLimitRace,
@@ -1334,6 +1363,7 @@ async fn check_single_forbid_shadowed(
     bundle: &CompiledDogwoodBundle,
     forbid_id: &str,
     config: &AnalysisConfig,
+    warnings: &mut Vec<String>,
 ) -> Result<Option<ProofScope>> {
     if let Some(ctx) = bundle.source_context()
         && let Some(rule_ref) = bundle.lowered().rule_ref(forbid_id)
@@ -1381,6 +1411,14 @@ async fn check_single_forbid_shadowed(
 
     // 回退路径（未保存源码上下文时）：在同一 SymEnv 上对比移除该 forbid 后的决策项。
     let pset_without = build_policyset_without(bundle.lowered().as_cedar(), forbid_id)?;
+    let unique_non_opt = forbid_unique_non_optional_providers(bundle, forbid_id, &pset_without);
+    if !unique_non_opt.is_empty() {
+        warnings.push(format!(
+            "缺陷检查未决 [ShadowedForbid] policy={forbid_id}: 缺少源码上下文，且移除该 forbid 会消除独有的非可选 Provider [{}]，其 pre-Cedar fail-closed 报错可能改变授权结果，已保守跳过判定",
+            unique_non_opt.join(", ")
+        ));
+        return Ok(None);
+    }
     let oracle = DualOracle::new(bundle, config);
     let mut best: Option<ProofScope> = None;
     for env_bundle in bundle.envs() {
@@ -1399,10 +1437,184 @@ async fn check_single_forbid_shadowed(
             .await?
         {
             Some(scope) => ProofScope::merge_into(&mut best, scope),
-            None => return Ok(None),
+            None => {
+                oracle.shutdown().await;
+                return Ok(None);
+            }
         }
     }
+    oracle.shutdown().await;
     Ok(best)
+}
+
+fn forbid_unique_non_optional_providers(
+    bundle: &CompiledDogwoodBundle,
+    forbid_id: &str,
+    pset_without: &PolicySet,
+) -> Vec<String> {
+    let all_provider_ids: BTreeSet<&str> = bundle
+        .lowered()
+        .provider_fields()
+        .map(|pf| pf.id.as_str())
+        .collect();
+    if all_provider_ids.is_empty() {
+        return Vec::new();
+    }
+    let Some(forbid_pol) = bundle
+        .lowered()
+        .as_cedar()
+        .policies()
+        .find(|p| AsRef::<str>::as_ref(p.id()) == forbid_id)
+    else {
+        return Vec::new();
+    };
+    let forbid_providers = collect_referenced_providers(forbid_pol, &all_provider_ids);
+    if forbid_providers.is_empty() {
+        return Vec::new();
+    }
+    let mut kept_providers = BTreeSet::new();
+    for pol in pset_without.policies() {
+        kept_providers.extend(collect_referenced_providers(pol, &all_provider_ids));
+    }
+    bundle
+        .lowered()
+        .provider_fields()
+        .filter(|pf| {
+            forbid_providers.contains(pf.id.as_str())
+                && !kept_providers.contains(pf.id.as_str())
+                && provider_field_is_non_optional(bundle, pf.id.as_str())
+        })
+        .map(|pf| format!("{} ({})", pf.invocation.key(), pf.id.as_str()))
+        .collect()
+}
+
+fn provider_field_is_non_optional(bundle: &CompiledDogwoodBundle, field_id: &str) -> bool {
+    bundle
+        .envs()
+        .iter()
+        .filter(|e| bundle.env_has_decision_sig(e))
+        .any(|env_bundle| {
+            let ctx_ty = env_bundle.symenv().request.context.type_of();
+            let prov_ty = match &ctx_ty {
+                TermType::Record { rty } => match rty.get("providers") {
+                    Some(TermType::Record { rty: prov_rty }) => prov_rty.get(field_id),
+                    _ => None,
+                },
+                _ => None,
+            };
+            !matches!(prov_ty, Some(TermType::Option { .. }))
+        })
+}
+
+fn is_context_providers_expr(expr: &Expr) -> bool {
+    matches!(
+        expr.expr_kind(),
+        ExprKind::GetAttr { expr: base, attr }
+            if matches!(base.expr_kind(), ExprKind::Var(Var::Context))
+                && attr.as_str() == "providers"
+    )
+}
+
+fn collect_referenced_providers(
+    policy: &Policy,
+    provider_ids: &BTreeSet<&str>,
+) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    if provider_ids.is_empty() {
+        return found;
+    }
+    let core: &CorePolicy = policy.as_ref();
+    if let Some(expr) = core.non_scope_constraints() {
+        collect_referenced_providers_expr(expr, provider_ids, &mut found);
+    }
+    found
+}
+
+fn collect_referenced_providers_expr(
+    expr: &Expr,
+    provider_ids: &BTreeSet<&str>,
+    found: &mut BTreeSet<String>,
+) {
+    match expr.expr_kind() {
+        ExprKind::GetAttr { expr: base, attr } | ExprKind::HasAttr { expr: base, attr }
+            if is_context_providers_expr(base) =>
+        {
+            if provider_ids.contains(attr.as_str()) {
+                found.insert(attr.to_string());
+            }
+        }
+        ExprKind::ExtHasAttr { expr: base, attrs } if is_context_providers_expr(base) => {
+            if provider_ids.contains(attrs.head.as_str()) {
+                found.insert(attrs.head.to_string());
+            }
+        }
+        ExprKind::ExtHasAttr { expr: base, attrs }
+            if matches!(base.expr_kind(), ExprKind::Var(Var::Context))
+                && attrs.head.as_str() == "providers" =>
+        {
+            if let Some(first) = attrs.tail.first()
+                && provider_ids.contains(first.as_str())
+            {
+                found.insert(first.to_string());
+            }
+        }
+        ExprKind::GetAttr { expr: base, attr }
+            if matches!(base.expr_kind(), ExprKind::Var(Var::Context))
+                && attr.as_str() == "providers" =>
+        {
+            found.extend(provider_ids.iter().map(|id| (*id).to_string()));
+        }
+        ExprKind::GetAttr { expr: base, .. }
+        | ExprKind::HasAttr { expr: base, .. }
+        | ExprKind::ExtHasAttr { expr: base, .. }
+            if matches!(base.expr_kind(), ExprKind::Var(Var::Context)) => {}
+        ExprKind::Var(Var::Context) => {
+            found.extend(provider_ids.iter().map(|id| (*id).to_string()));
+        }
+        ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Slot(_) | ExprKind::Unknown(_) => {}
+        ExprKind::And { left, right } | ExprKind::Or { left, right } => {
+            collect_referenced_providers_expr(left, provider_ids, found);
+            collect_referenced_providers_expr(right, provider_ids, found);
+        }
+        ExprKind::If {
+            test_expr,
+            then_expr,
+            else_expr,
+        } => {
+            collect_referenced_providers_expr(test_expr, provider_ids, found);
+            collect_referenced_providers_expr(then_expr, provider_ids, found);
+            collect_referenced_providers_expr(else_expr, provider_ids, found);
+        }
+        ExprKind::UnaryApp { arg, .. } => {
+            collect_referenced_providers_expr(arg, provider_ids, found);
+        }
+        ExprKind::BinaryApp { arg1, arg2, .. } => {
+            collect_referenced_providers_expr(arg1, provider_ids, found);
+            collect_referenced_providers_expr(arg2, provider_ids, found);
+        }
+        ExprKind::GetAttr { expr: base, .. }
+        | ExprKind::HasAttr { expr: base, .. }
+        | ExprKind::ExtHasAttr { expr: base, .. }
+        | ExprKind::Like { expr: base, .. }
+        | ExprKind::Is { expr: base, .. } => {
+            collect_referenced_providers_expr(base, provider_ids, found);
+        }
+        ExprKind::ExtensionFunctionApp { args, .. } => {
+            for arg in args.iter() {
+                collect_referenced_providers_expr(arg, provider_ids, found);
+            }
+        }
+        ExprKind::Set(elems) => {
+            for elem in elems.iter() {
+                collect_referenced_providers_expr(elem, provider_ids, found);
+            }
+        }
+        ExprKind::Record(fields) => {
+            for val in fields.values() {
+                collect_referenced_providers_expr(val, provider_ids, found);
+            }
+        }
+    }
 }
 
 fn collect_referenced_leaves(policy: &Policy, leaf_ids: &BTreeSet<&str>) -> Vec<String> {
@@ -1473,11 +1685,106 @@ fn classify_full_shadow_bypass_outcome(
     }))
 }
 
+fn term_mentions_temporal_leaf(
+    term: &Term,
+    env_bundle: &CompiledEnvBundle,
+    bundle: &CompiledDogwoodBundle,
+) -> bool {
+    let mut leaf_ids: BTreeSet<&str> = bundle
+        .executable_leaves()
+        .iter()
+        .map(|l| l.id.as_str())
+        .collect();
+    leaf_ids.extend(bundle.lowered().temporal_fields().map(|f| f.id.as_str()));
+    leaf_ids.extend(
+        bundle
+            .lowered()
+            .nonrelativized_temporal_fields()
+            .map(|f| f.id.as_str()),
+    );
+    if leaf_ids.is_empty() {
+        return false;
+    }
+    let ctx_term = &env_bundle.symenv().request.context;
+    let mut visited: BTreeSet<&Term> = BTreeSet::new();
+    term_mentions_temporal_leaf_rec(term, ctx_term, &leaf_ids, &mut visited)
+}
+
+fn term_mentions_temporal_leaf_rec<'a>(
+    term: &'a Term,
+    ctx_term: &Term,
+    leaf_ids: &BTreeSet<&str>,
+    visited: &mut BTreeSet<&'a Term>,
+) -> bool {
+    if !visited.insert(term) {
+        return false;
+    }
+    if term == ctx_term {
+        return true;
+    }
+    match term {
+        Term::App {
+            op: Op::RecordGet(attr),
+            args,
+            ..
+        } if args.len() == 1 && &args[0] == ctx_term => leaf_ids.contains(attr.as_str()),
+        Term::App { args, .. } => args
+            .iter()
+            .any(|arg| term_mentions_temporal_leaf_rec(arg, ctx_term, leaf_ids, visited)),
+        Term::Some(inner) => term_mentions_temporal_leaf_rec(inner, ctx_term, leaf_ids, visited),
+        Term::Set { elts, .. } => elts
+            .iter()
+            .any(|elt| term_mentions_temporal_leaf_rec(elt, ctx_term, leaf_ids, visited)),
+        Term::Record(rec) => rec
+            .values()
+            .any(|val| term_mentions_temporal_leaf_rec(val, ctx_term, leaf_ids, visited)),
+        Term::Prim(_) | Term::Var(_) | Term::None(_) => false,
+    }
+}
+
+fn decision_kind_requires_prior_request(kind: &str) -> bool {
+    kind.eq_ignore_ascii_case("response")
+        || kind.eq_ignore_ascii_case("result")
+        || kind.eq_ignore_ascii_case("return")
+        || kind.eq_ignore_ascii_case("error")
+        || kind.eq_ignore_ascii_case("failure")
+        || kind.eq_ignore_ascii_case("err")
+}
+
+fn is_leaf_free_zero_history_proof(bundle: &CompiledDogwoodBundle, scope: &ProofScope) -> bool {
+    let prior_history_not_required = !scope
+        .platform_contract
+        .require_response_after_allowed_request
+        || bundle
+            .lowered()
+            .event_signatures()
+            .filter(|sig| sig.is_decision())
+            .all(|sig| !decision_kind_requires_prior_request(sig.kind()));
+    scope.tier_used == TierLevel::Tier0ZeroHistory
+        && prior_history_not_required
+        && matches!(
+            scope.bound_certificate,
+            None | Some(BoundCertificate::ZeroHistory)
+                | Some(BoundCertificate::BoundedFallback { max_history_k: 0 })
+        )
+}
+
 async fn term_satisfiable_in_mode(
     bundle: &CompiledDogwoodBundle,
     env_bundle: &CompiledEnvBundle,
     term: &Term,
     mode: EnvQueryMode,
+    config: &AnalysisConfig,
+) -> Result<TermSat> {
+    term_satisfiable_in_mode_inner(bundle, env_bundle, term, mode, false, config).await
+}
+
+async fn term_satisfiable_in_mode_inner(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    term: &Term,
+    mode: EnvQueryMode,
+    accept_k0_leaf_free: bool,
     config: &AnalysisConfig,
 ) -> Result<TermSat> {
     if *term == Term::from(false) {
@@ -1494,7 +1801,14 @@ async fn term_satisfiable_in_mode(
         expected_leaves: BTreeMap::new(),
     };
     match solve_env_custom_query(bundle, env_bundle, &q, config).await {
-        Ok(CheckOutcome::Proved { scope }) if is_global_proof(&scope) => Ok(TermSat::Unsat),
+        Ok(CheckOutcome::Proved { scope })
+            if is_global_proof(&scope)
+                || (accept_k0_leaf_free
+                    && mode == EnvQueryMode::ZeroHistory
+                    && is_leaf_free_zero_history_proof(bundle, &scope)) =>
+        {
+            Ok(TermSat::Unsat)
+        }
         Ok(CheckOutcome::Proved { scope }) => Ok(TermSat::Unknown(format!(
             "{BOUNDED_PROOF_REASON_PREFIX}（{:?}, K={:?}），无法全局判定不可满足",
             scope.tier_used, scope.history_bound
@@ -1516,8 +1830,16 @@ async fn static_term_satisfiable(
     term: &Term,
     config: &AnalysisConfig,
 ) -> Result<TermSat> {
-    match term_satisfiable_in_mode(bundle, env_bundle, term, EnvQueryMode::ZeroHistory, config)
-        .await?
+    let leaf_free = !term_mentions_temporal_leaf(term, env_bundle, bundle);
+    match term_satisfiable_in_mode_inner(
+        bundle,
+        env_bundle,
+        term,
+        EnvQueryMode::ZeroHistory,
+        leaf_free,
+        config,
+    )
+    .await?
     {
         TermSat::Sat => Ok(TermSat::Sat),
         TermSat::Unsat => Ok(TermSat::Unsat),
@@ -2174,6 +2496,82 @@ fn resolve_sink_critical_params(
     Ok(out)
 }
 
+fn resolve_quota_weight_field(
+    raw: &str,
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+) -> Result<Vec<String>> {
+    let segs = strip_leading_context_segments(raw);
+    if segs.is_empty() {
+        return Err(Error::ConfigParse(format!(
+            "参数路径 `{raw}` 为空或仅包含 `context` 前缀"
+        )));
+    }
+    let mut with_input = vec!["input".to_string()];
+    with_input.extend(segs.iter().cloned());
+    let has_context_prefix = raw.trim().starts_with("context.");
+    let target_action = &env_bundle.env_summary().action;
+    let matching_sigs: Vec<_> = bundle
+        .lowered()
+        .event_signatures()
+        .filter(|sig| {
+            if !sig.is_decision() {
+                return false;
+            }
+            let full = if sig.namespace().is_empty() {
+                format!("\"{}\"", sig.action())
+            } else {
+                format!("{}::\"{}\"", sig.namespace().join("::"), sig.action())
+            };
+            action_spec_matches(target_action, &full)
+        })
+        .collect();
+    // 1. 直接匹配 `.dwschema` 已声明的日志字段路径（支持未带 `context.` 前缀的别名 pin，如 `pin amt = context.real_amount`）。
+    if !has_context_prefix {
+        for sig in &matching_sigs {
+            if sig.fields().any(|f| f.path() == segs.as_slice())
+                || sig.pins().any(|p| p.field_path() == segs.as_slice())
+            {
+                return Ok(segs);
+            }
+        }
+        for sig in &matching_sigs {
+            if sig.fields().any(|f| f.path() == with_input.as_slice())
+                || sig.pins().any(|p| p.field_path() == with_input.as_slice())
+            {
+                return Ok(with_input);
+            }
+        }
+    }
+    // 2. 通过 `EventPinRoot::Context` 将 `context.<target>` 映射回对应的日志字段名。
+    for sig in &matching_sigs {
+        for pin in sig.pins() {
+            if pin.root() == dogwood_language::EventPinRoot::Context
+                && (pin.target_path() == segs.as_slice()
+                    || pin.target_path() == with_input.as_slice())
+            {
+                return Ok(pin.field_path().to_vec());
+            }
+        }
+    }
+    // 3. 回退到带 `context.` 前缀时的直接日志字段匹配或 Cedar 上下文路径解析。
+    if has_context_prefix {
+        for sig in &matching_sigs {
+            if sig.fields().any(|f| f.path() == segs.as_slice())
+                || sig.pins().any(|p| p.field_path() == segs.as_slice())
+            {
+                return Ok(segs);
+            }
+            if sig.fields().any(|f| f.path() == with_input.as_slice())
+                || sig.pins().any(|p| p.field_path() == with_input.as_slice())
+            {
+                return Ok(with_input);
+            }
+        }
+    }
+    resolve_param_path(raw, env_bundle)
+}
+
 fn resolve_param_path(raw: &str, env_bundle: &CompiledEnvBundle) -> Result<Vec<String>> {
     let segs = strip_leading_context_segments(raw);
     if segs.is_empty() {
@@ -2202,7 +2600,7 @@ mod tests {
     use std::path::PathBuf;
 
     use dogwood_language::{PolicySchema, ProviderDeclarations, ServiceSchema};
-    use dogwood_symcc::{BoundCertificate, WitnessStatus};
+    use dogwood_symcc::WitnessStatus;
 
     use super::*;
     use crate::report::ValidateReport;
@@ -2290,12 +2688,62 @@ mod tests {
             fixed_findings.is_empty(),
             "修复版 06 必须零误报通过，实际得到: {fixed_findings:?}"
         );
+        // Fixture 06 原始 policies.dw 未声明 Owl::Action::"Approve" 的 permit 规则，
+        // 在 Observe-Before-Decide 下默认拒绝（Deny）的 Approve::request 仍会被记入同会话历史并放行 Transfer，
+        // 因此 Flow 周界检查须如实产出 VerifiedReplay 反例而非假 Proved。
         let fixed_perim = check_data_perimeter(&fixed_bundle, &perim_fixed, &cfg)
             .await
             .expect("修复版 06 周界检查执行成功");
         assert!(
-            fixed_perim.clean,
-            "修复版 06 Flow 周界必须干净通过: {fixed_perim}"
+            !fixed_perim.clean
+                && fixed_perim.violations.iter().any(|v| {
+                    v.dimension == PerimeterDimension::Flow
+                        && matches!(
+                            &v.outcome,
+                            CheckOutcome::Counterexample { witness }
+                                if witness.status == WitnessStatus::VerifiedReplay
+                        )
+                }),
+            "修复版 06 缺少 Approve permit 时 Flow 周界须检出默认拒绝审批反例: {fixed_perim}"
+        );
+
+        // 补齐 Approve 动作 permit 规则并固定 `callerResource`（阻止 `resource: None` 绕过
+        // Strict 镜像后以 Deny 入库）后，配合双对称 pin 的修复版 schema 须干净通过 Flow 周界。
+        let dir06 = fixture_dir("06_cross_partition_state_bleed");
+        let schema06 = PolicySchema::from_cedarschema_str(
+            &fs::read_to_string(dir06.join("actions.cedarschema")).expect("读 schema"),
+        )
+        .expect("解析 schema");
+        let events06_fixed =
+            fs::read_to_string(dir06.join("events_fixed.dwschema")).expect("读 events");
+        let svc06 = ServiceSchema::builder()
+            .event_schema_str(&events06_fixed)
+            .build()
+            .expect("构建 service schema");
+        let pol06_with_approve = r#"
+permit (
+    principal,
+    action == Owl::Action::"Approve",
+    resource
+);
+permit (
+    principal,
+    action == Owl::Action::"Transfer",
+    resource
+)
+when temporal {
+    formerly within 10m Owl::Action::"Approve"::request{ input.approver: _, callerResource: _ }
+};
+"#;
+        let fixed_allowed_bundle =
+            CompiledDogwoodBundle::from_source(pol06_with_approve, &svc06, &schema06, &cfg)
+                .expect("编译带 Approve permit 的修复版夹具策略成功");
+        let fixed_allowed_perim = check_data_perimeter(&fixed_allowed_bundle, &perim_fixed, &cfg)
+            .await
+            .expect("带 Approve permit 的修复版 06 周界检查执行成功");
+        assert!(
+            fixed_allowed_perim.clean,
+            "带 Approve permit 与 callerResource 存在约束的修复版 06 Flow 周界必须干净通过: {fixed_allowed_perim:?}"
         );
     }
 
@@ -3103,14 +3551,88 @@ mod tests {
         .await
         .expect("正权重守卫加权配额直查成功");
         assert!(
-            matches!(fixed_guarded_raw, CheckOutcome::Proved { .. }),
-            "带 `a > 0` 守卫的 Call::request 加权配额须直接 Proved，实际: {fixed_guarded_raw:?}"
+            !matches!(fixed_guarded_raw, CheckOutcome::Proved { .. }),
+            "未绑定 pin 的 ...inputs(A) 加权配额（C4）不得误报 Proved，实际: {fixed_guarded_raw:?}"
         );
+
+        // 对称 pin `amount = context.amount` 且带正权重守卫（`a > 0`）的 Call::request 加权配额须直接返回 Proved。
+        let pinned_schema_src = r#"
+            namespace Qrp {
+                entity Agent;
+                entity Tool;
+                action "Call" appliesTo {
+                    principal: [Agent],
+                    resource: [Tool],
+                    context: { amount: Long }
+                };
+            }
+        "#;
+        let pinned_events_src = r#"
+            decision event <A>::request {
+                pin callerPrincipal: principalType(A) = principal,
+                callerResource: resourceType(A),
+                pin amount: Long = context.amount,
+            }
+            event <A>::response {
+                pin callerPrincipal: principalType(A) = principal,
+                callerResource: resourceType(A),
+            }
+        "#;
+        let pinned_ps = PolicySchema::from_cedarschema_str(pinned_schema_src).unwrap();
+        let pinned_ss = ServiceSchema::builder()
+            .event_schema_str(pinned_events_src)
+            .build()
+            .unwrap();
+        let fixed_w_pinned_src = r#"
+            permit(principal, action == Qrp::Action::"Call", resource)
+            when {
+                context.amount <= 40
+                && temporal {
+                    (sum a for (t: Timepoint), (a: Long). where (
+                        formerly within 1h ((Qrp::Action::"Call"::request{ amount: a } && a > 0) && tp(t))
+                    )) <= 100
+                }
+            };
+        "#;
+        let fixed_w_pinned =
+            CompiledDogwoodBundle::from_source(fixed_w_pinned_src, &pinned_ss, &pinned_ps, &cfg)
+                .unwrap();
+        let fixed_pinned_env = fixed_w_pinned
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Call"))
+            .expect("含 Call 环境");
+        let fixed_pinned_keys = vec![vec!["callerPrincipal".into()], vec!["amount".into()]];
+        let fixed_pinned_raw = solve_quota_race_query(
+            &fixed_w_pinned,
+            fixed_pinned_env,
+            &QuotaRaceQuerySpec {
+                completion_action: "Qrp::Action::\"Call\"::response".into(),
+                intended_limit: 100,
+                window_secs: 3600,
+                weight_field: Some(vec!["amount".into()]),
+                isolation_keys: fixed_pinned_keys.clone(),
+            },
+            &cfg,
+        )
+        .await
+        .expect("对称 pin 正权重守卫加权配额直查成功");
+        assert!(
+            matches!(fixed_pinned_raw, CheckOutcome::Proved { .. }),
+            "对称 pin 且带 `a > 0` 守卫的 Call::request 加权配额须直接 Proved，实际: {fixed_pinned_raw:?}"
+        );
+        let pinned_rule_w = vec![QuotaRuleConfig {
+            request_action: "Qrp::Action::\"Call\"".into(),
+            completion_action: "Qrp::Action::\"Call\"::response".into(),
+            intended_limit: 100,
+            window_secs: 3600,
+            weight_field: Some("context.amount".into()),
+        }];
         let mut guarded_warnings = Vec::new();
         let res_fixed_guarded = check_response_based_rate_limit_race_with_keys(
-            &fixed_w_guarded,
-            &rule_w,
-            &[vec!["callerPrincipal".into()]],
+            &fixed_w_pinned,
+            &pinned_rule_w,
+            &fixed_pinned_keys,
             &cfg,
             &mut guarded_warnings,
         )
@@ -3875,6 +4397,403 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("ResponseBasedRateLimitRace")),
             "Unknown 必须记录到 warnings 中: {warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn m4_static_term_satisfiable_accepts_k0_only_for_leaf_free_terms() {
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace M4 {
+                entity Agent;
+                entity Doc;
+                action "Approve" appliesTo {
+                    principal: [Agent],
+                    resource: [Doc],
+                    context: { input: { x: Long } }
+                };
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Doc],
+                    context: { input: { x: Long } }
+                };
+            }
+        "#;
+        let pol_src = r#"
+            permit(principal is M4::Agent, action == M4::Action::"Transfer", resource is M4::Doc)
+            when {
+                context.input.x == 1
+                && temporal { formerly within 10m M4::Action::"Approve"::request{} }
+            };
+        "#;
+        let ps = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let ss = ServiceSchema::defaults();
+        let bundle = CompiledDogwoodBundle::from_source(pol_src, &ss, &ps, &cfg).expect("bundle");
+        let transfer_env = bundle
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .expect("Transfer env");
+
+        let k0_fallback =
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier0ZeroHistory)
+                .with_bound_certificate(Some(BoundCertificate::BoundedFallback {
+                    max_history_k: 0,
+                }));
+        let k0_exact =
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier0ZeroHistory)
+                .with_bound_certificate(Some(BoundCertificate::ZeroHistory));
+        let t3_k0 =
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier3BoundedK(0))
+                .with_bound_certificate(Some(BoundCertificate::BoundedFallback {
+                    max_history_k: 0,
+                }));
+        let t1_fallback =
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier1AbstractOver)
+                .with_bound_certificate(Some(BoundCertificate::BoundedFallback {
+                    max_history_k: 0,
+                }));
+        assert!(is_leaf_free_zero_history_proof(&bundle, &k0_fallback));
+        assert!(is_leaf_free_zero_history_proof(&bundle, &k0_exact));
+        assert!(!is_leaf_free_zero_history_proof(&bundle, &t3_k0));
+        assert!(!is_leaf_free_zero_history_proof(&bundle, &t1_fallback));
+
+        let unsat_static_pol = Policy::parse(
+            None,
+            r#"permit(principal is M4::Agent, action == M4::Action::"Transfer", resource is M4::Doc) when { context.input.x > 5 && context.input.x < 3 };"#,
+        )
+        .expect("parse unsat static");
+        let unsat_static = bundle
+            .compile_policy_match_term(&unsat_static_pol, transfer_env.env())
+            .expect("compile unsat static");
+        assert!(!term_mentions_temporal_leaf(
+            &unsat_static,
+            transfer_env,
+            &bundle
+        ));
+        assert_eq!(
+            static_term_satisfiable(&bundle, transfer_env, &unsat_static, &cfg)
+                .await
+                .expect("leaf-free static sat"),
+            TermSat::Unsat
+        );
+
+        let leaf_id = &bundle.executable_leaves()[0].id;
+        let ctx_term = &transfer_env.symenv().request.context;
+        let leaf_term = term_factory::record_get(ctx_term.clone(), &Attr::new(leaf_id));
+        assert!(term_mentions_temporal_leaf(
+            &leaf_term,
+            transfer_env,
+            &bundle
+        ));
+        assert!(term_mentions_temporal_leaf(ctx_term, transfer_env, &bundle));
+        let leaf_sat = static_term_satisfiable(&bundle, transfer_env, &leaf_term, &cfg)
+            .await
+            .expect("leaf static sat");
+        assert_ne!(
+            leaf_sat,
+            TermSat::Unsat,
+            "leaf-bearing term must never accept K=0 BoundedFallback as Unsat"
+        );
+    }
+
+    #[tokio::test]
+    async fn m7_from_lowered_shadowed_forbid_skips_unique_non_optional_provider() {
+        use dogwood_language::LoweredPolicySet;
+
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace M7 {
+                entity Agent;
+                entity Doc;
+                action "Read" appliesTo {
+                    principal: [Agent],
+                    resource: [Doc],
+                    context: { input: { d: Long } }
+                };
+                action "Write" appliesTo {
+                    principal: [Agent],
+                    resource: [Doc],
+                    context: { input: { d: Long } }
+                };
+            }
+        "#;
+        let decls = ProviderDeclarations::from_json(
+            r#"{
+                "availableProviders": {
+                    "Risk::Div": {
+                        "argumentTypes": [{ "paramType": "integer" }],
+                        "outputType": { "paramType": "integer" },
+                        "implementation": { "kind": "rhai", "script": "fn evaluate(d) { 100 / d }" }
+                    }
+                }
+            }"#,
+        )
+        .expect("provider decls");
+        let ps = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let ss = ServiceSchema::builder()
+            .providers(decls)
+            .build()
+            .expect("service schema");
+
+        let pol_with_unique_provider = r#"
+            permit(principal is M7::Agent, action == M7::Action::"Read", resource is M7::Doc);
+            forbid(principal is M7::Agent, action == M7::Action::"Write", resource is M7::Doc)
+            when { Risk::Div(context.input.d) >= 1 && context.input.d == 1 && context.input.d == 2 };
+        "#;
+        let lowered = LoweredPolicySet::from_str(pol_with_unique_provider, &ss, &ps)
+            .expect("lower policy set");
+        let bundle = CompiledDogwoodBundle::compile(lowered, &cfg).expect("compile from lowered");
+        assert!(bundle.source_context().is_none());
+
+        let (findings, warnings) = run_static_defect_checks_with_warnings(&bundle, None, &cfg)
+            .await
+            .expect("defect checks");
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.kind != DefectKind::ShadowedForbid),
+            "unique non-optional fallible provider must prevent false ShadowedForbid: {findings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("ShadowedForbid")),
+            "expected conservative ShadowedForbid warning: {warnings:?}"
+        );
+
+        let pol_without_provider = r#"
+            permit(principal is M7::Agent, action == M7::Action::"Read", resource is M7::Doc);
+            forbid(principal is M7::Agent, action == M7::Action::"Write", resource is M7::Doc)
+            when { context.input.d == 1 && context.input.d == 2 };
+        "#;
+        let lowered_plain =
+            LoweredPolicySet::from_str(pol_without_provider, &ss, &ps).expect("lower plain");
+        let plain_bundle = CompiledDogwoodBundle::compile(lowered_plain, &cfg).expect("compile");
+        assert!(plain_bundle.source_context().is_none());
+        let plain_sf = check_shadowed_forbid(&plain_bundle, &cfg)
+            .await
+            .expect("shadowed forbid plain");
+        assert_eq!(plain_sf.len(), 1);
+        assert_eq!(plain_sf[0].kind, DefectKind::ShadowedForbid);
+    }
+
+    #[test]
+    fn r2_m4_zero_history_proof_rejects_response_and_error_decision_aliases_case_insensitively() {
+        let schema_src = r#"
+            namespace M4Alias {
+                entity Agent;
+                entity Doc;
+                action "Read" appliesTo {
+                    principal: [Agent],
+                    resource: [Doc],
+                    context: { input: { x: Long } }
+                };
+            }
+        "#;
+        let pol_src = r#"
+            permit(principal is M4Alias::Agent, action == M4Alias::Action::"Read", resource is M4Alias::Doc)
+            when { context.input.x == 1 };
+        "#;
+        let ps = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+
+        let mut cfg_contract = AnalysisConfig::default();
+        cfg_contract
+            .tier2
+            .platform_contract
+            .require_response_after_allowed_request = true;
+        let scope_contract = ProofScope::from_config(
+            &cfg_contract,
+            ProviderModelTier::None,
+            TierLevel::Tier0ZeroHistory,
+        )
+        .with_bound_certificate(Some(BoundCertificate::BoundedFallback { max_history_k: 0 }));
+
+        let cfg_no_contract = AnalysisConfig::default();
+        let scope_no_contract = ProofScope::from_config(
+            &cfg_no_contract,
+            ProviderModelTier::None,
+            TierLevel::Tier0ZeroHistory,
+        )
+        .with_bound_certificate(Some(BoundCertificate::BoundedFallback { max_history_k: 0 }));
+
+        for kind in [
+            "response", "Response", "result", "Result", "return", "RETURN", "error", "Error",
+            "failure", "Failure", "err", "ERR",
+        ] {
+            let events_src = format!(
+                r#"
+                decision event <A>::request {{
+                    ...inputs(A),
+                    callerPrincipal: principalType(A),
+                    callerResource: resourceType(A),
+                }}
+                decision event <A>::{kind} {{
+                    ...inputs(A),
+                    callerPrincipal: principalType(A),
+                    callerResource: resourceType(A),
+                }}
+                "#
+            );
+            let ss = ServiceSchema::builder()
+                .event_schema_str(&events_src)
+                .build()
+                .expect("service schema");
+            let bundle = CompiledDogwoodBundle::from_source(pol_src, &ss, &ps, &cfg_contract)
+                .expect("bundle");
+            assert!(
+                !is_leaf_free_zero_history_proof(&bundle, &scope_contract),
+                "decision kind `{kind}` must reject vacuous K=0 proof under require_response_after_allowed_request"
+            );
+            assert!(
+                is_leaf_free_zero_history_proof(&bundle, &scope_no_contract),
+                "decision kind `{kind}` remains accepted when require_response_after_allowed_request is false"
+            );
+        }
+
+        // Non-decision response/result event must not block K=0 proof for request-only decision events.
+        let non_decision_events = r#"
+            decision event <A>::request {
+                ...inputs(A),
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+            event <A>::result {
+                ...inputs(A),
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+        "#;
+        let ss_ok = ServiceSchema::builder()
+            .event_schema_str(non_decision_events)
+            .build()
+            .expect("service schema");
+        let ok_bundle = CompiledDogwoodBundle::from_source(pol_src, &ss_ok, &ps, &cfg_contract)
+            .expect("bundle");
+        assert!(is_leaf_free_zero_history_proof(&ok_bundle, &scope_contract));
+    }
+
+    #[tokio::test]
+    async fn r3_finding4_aliasing_quota_weight_field_resolves_logged_path() {
+        let cfg = AnalysisConfig::default();
+        let schema_a = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Qa {
+                entity Agent;
+                entity Tool;
+                action "Call" appliesTo {
+                    principal: [Agent],
+                    resource: [Tool],
+                    context: { real_amount: Long },
+                };
+            }
+            "#,
+        )
+        .expect("schema a");
+        let svc_a = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    pin callerPrincipal: principalType(A) = principal,
+                    callerResource: resourceType(A),
+                    pin amt: Long = context.real_amount,
+                }
+                event <A>::response {
+                    pin callerPrincipal: principalType(A) = principal,
+                    callerResource: resourceType(A),
+                }
+                "#,
+            )
+            .build()
+            .expect("svc a");
+        let pol_a = r#"
+            permit(principal, action == Qa::Action::"Call", resource)
+            when {
+                context.real_amount <= 40
+                && temporal {
+                    (sum a for (t: Timepoint), (a: Long). where (
+                        formerly within 1h ((Qa::Action::"Call"::request{ amt: a } && a > 0) && tp(t))
+                    )) <= 100
+                }
+            };
+        "#;
+        let b_a = CompiledDogwoodBundle::from_source(pol_a, &svc_a, &schema_a, &cfg).expect("ba");
+        let env_a = &b_a.envs()[0];
+        assert_eq!(
+            resolve_quota_weight_field("amt", &b_a, env_a).expect("resolve logged alias"),
+            vec!["amt".to_string()]
+        );
+        assert_eq!(
+            resolve_quota_weight_field("context.real_amount", &b_a, env_a)
+                .expect("resolve context target back to alias pin"),
+            vec!["amt".to_string()]
+        );
+
+        let schema_b = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Qb {
+                entity Agent;
+                entity Tool;
+                action "Call" appliesTo {
+                    principal: [Agent],
+                    resource: [Tool],
+                    context: { input: { amount: Long } },
+                };
+            }
+            "#,
+        )
+        .expect("schema b");
+        let svc_b = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    pin callerPrincipal: principalType(A) = principal,
+                    callerResource: resourceType(A),
+                    pin amount: Long = context.input.amount,
+                }
+                event <A>::response {
+                    pin callerPrincipal: principalType(A) = principal,
+                    callerResource: resourceType(A),
+                }
+                "#,
+            )
+            .build()
+            .expect("svc b");
+        let pol_b = r#"
+            permit(principal, action == Qb::Action::"Call", resource)
+            when {
+                context.input.amount <= 40
+                && temporal {
+                    (sum a for (t: Timepoint), (a: Long). where (
+                        formerly within 1h ((Qb::Action::"Call"::request{ amount: a } && a > 0) && tp(t))
+                    )) <= 100
+                }
+            };
+        "#;
+        let b_b = CompiledDogwoodBundle::from_source(pol_b, &svc_b, &schema_b, &cfg).expect("bb");
+        let env_b = &b_b.envs()[0];
+        assert_eq!(
+            resolve_quota_weight_field("amount", &b_b, env_b).expect("resolve top-level alias"),
+            vec!["amount".to_string()]
+        );
+        let mut warnings = Vec::new();
+        let rules = vec![QuotaRuleConfig {
+            request_action: "Qa::Action::\"Call\"".into(),
+            completion_action: "Qa::Action::\"Call\"::response".into(),
+            intended_limit: 100,
+            window_secs: 3600,
+            weight_field: Some("amt".into()),
+        }];
+        let findings = check_response_based_rate_limit_race_with_keys(
+            &b_a,
+            &rules,
+            &[vec!["callerPrincipal".into()], vec!["amt".into()]],
+            &cfg,
+            &mut warnings,
+        )
+        .await
+        .expect("aliasing weight_field `amt` must not return ConfigParse");
+        assert!(
+            findings.is_empty() && warnings.is_empty(),
+            "findings={findings:?} warnings={warnings:?}"
         );
     }
 }

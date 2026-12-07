@@ -15,8 +15,8 @@ use crate::encoder::{
 };
 use crate::sexpr::has_unsupported_smt_unicode;
 use crate::tier::{
-    BucketAgeRange, binder_slot_name, concrete_window_u64, match_let_bind, strip_formerly_tp,
-    sum_var_bound_by_single_positive_pred,
+    BucketAgeRange, binder_slot_name, concrete_window_u64, is_single_event_condition,
+    match_let_bind, strip_formerly_tp_cow, sum_var_bound_by_single_positive_pred,
 };
 
 /// Tier-2 年龄桶定义（支持非负年龄区间与 `Arrival` 未来时间戳桶）。
@@ -450,12 +450,18 @@ impl<'a> Tier2SideCx<'a> {
                 if let Some(reason) = v.unsupported_reason() {
                     self.em.note_unsupported(reason.to_string());
                 }
+                if let SymPayload::Int { smt, .. } | SymPayload::Decimal(smt) = &v.payload {
+                    self.em.prefer_int2bv_bridge(smt);
+                }
                 v
             }
             TemporalTerm::ScopeField(p) => {
                 let v = self.bridge.resolve_scope_path(p);
                 if let Some(reason) = v.unsupported_reason() {
                     self.em.note_unsupported(reason.to_string());
+                }
+                if let SymPayload::Int { smt, .. } | SymPayload::Decimal(smt) = &v.payload {
+                    self.em.prefer_int2bv_bridge(smt);
                 }
                 v
             }
@@ -522,14 +528,17 @@ impl<'a> Tier2SideCx<'a> {
                     return None;
                 }
                 let tp_name = binder_slot_name(&for_vars[0].slot)?;
-                let (w, inner) = strip_formerly_tp(body, tp_name)?;
-                let m0 = self.eval_single_event_bool(self.current_slot, inner, &empty_env);
+                let (w, inner) = strip_formerly_tp_cow(body, tp_name)?;
+                if !is_single_event_condition(&inner, &BTreeSet::new()) {
+                    return None;
+                }
+                let m0 = self.eval_single_event_bool(self.current_slot, &inner, &empty_env);
                 let p0 = smt_and_many(&[self.current_vis, &m0]);
                 let c_cur = self
                     .em
                     .define_fun("t2_dom_c0", "Int", &format!("(ite {p0} 1 0)"));
                 let in_w = self.bucket_in_window_expr(&self.slots[0].bucket_var, w);
-                let ml = self.eval_single_event_bool(&self.slots[0].event_slot, inner, &empty_env);
+                let ml = self.eval_single_event_bool(&self.slots[0].event_slot, &inner, &empty_env);
                 let pl = smt_and_many(&[&self.slot_vis[0], &in_w, &ml]);
                 let c_s0 = self
                     .em
@@ -546,7 +555,7 @@ impl<'a> Tier2SideCx<'a> {
                 }
                 let tp_v = for_vars.iter().find(|v| v.ty == TemporalType::Timepoint)?;
                 let tp_name = binder_slot_name(&tp_v.slot)?;
-                let (w, inner) = strip_formerly_tp(body, tp_name)?;
+                let (w, inner) = strip_formerly_tp_cow(body, tp_name)?;
                 let bname = binder_slot_name(bound_var)?;
                 if bname == tp_name
                     || !for_vars
@@ -555,11 +564,15 @@ impl<'a> Tier2SideCx<'a> {
                 {
                     return None;
                 }
-                if !sum_var_bound_by_single_positive_pred(inner, bname) {
+                let allowed = BTreeSet::from([bname.to_string()]);
+                if !is_single_event_condition(&inner, &allowed) {
+                    return None;
+                }
+                if !sum_var_bound_by_single_positive_pred(&inner, bname) {
                     return None;
                 }
                 let (m0, v0) =
-                    self.eval_single_event_with_var(self.current_slot, inner, bname, &empty_env);
+                    self.eval_single_event_with_var(self.current_slot, &inner, bname, &empty_env);
                 let SymPayload::Int { smt: x0, .. } = &v0.payload else {
                     return None;
                 };
@@ -570,7 +583,7 @@ impl<'a> Tier2SideCx<'a> {
                 let in_w = self.bucket_in_window_expr(&self.slots[0].bucket_var, w);
                 let (ml, vl) = self.eval_single_event_with_var(
                     &self.slots[0].event_slot,
-                    inner,
+                    &inner,
                     bname,
                     &empty_env,
                 );
@@ -600,17 +613,17 @@ impl<'a> Tier2SideCx<'a> {
                 let Some(tp_name) = binder_slot_name(&tp.slot) else {
                     return SymVal::present_int("0".into());
                 };
-                let Some((w, inner)) = strip_formerly_tp(body, tp_name) else {
+                let Some((w, inner)) = strip_formerly_tp_cow(body, tp_name) else {
                     return SymVal::present_int("0".into());
                 };
                 let inner_env = shed_for_binders(let_env, for_vars);
-                let m0 = self.eval_single_event_bool(self.current_slot, inner, &inner_env);
+                let m0 = self.eval_single_event_bool(self.current_slot, &inner, &inner_env);
                 let p0 = smt_and_many(&[self.current_vis, &m0]);
                 let mut sum_terms = vec![format!("(ite {p0} 1 0)")];
                 for l in 0..self.slots.len() {
                     let in_w = self.bucket_in_window_expr(&self.slots[l].bucket_var, w);
                     let ml =
-                        self.eval_single_event_bool(&self.slots[l].event_slot, inner, &inner_env);
+                        self.eval_single_event_bool(&self.slots[l].event_slot, &inner, &inner_env);
                     let pl = smt_and_many(&[&self.slot_vis[l], &in_w, &ml]);
                     sum_terms.push(format!("(ite {pl} {} 0)", self.slots[l].mult_var));
                 }
@@ -633,7 +646,7 @@ impl<'a> Tier2SideCx<'a> {
                 let Some(tp_name) = binder_slot_name(&tp_v.slot) else {
                     return SymVal::present_int("0".into());
                 };
-                let Some((w, inner)) = strip_formerly_tp(body, tp_name) else {
+                let Some((w, inner)) = strip_formerly_tp_cow(body, tp_name) else {
                     return SymVal::present_int("0".into());
                 };
                 let Some(bname) = binder_slot_name(bound_var) else {
@@ -645,7 +658,7 @@ impl<'a> Tier2SideCx<'a> {
 
                 // 当前决策步贡献。
                 let (m0, v0) =
-                    self.eval_single_event_with_var(self.current_slot, inner, bname, &inner_env);
+                    self.eval_single_event_with_var(self.current_slot, &inner, bname, &inner_env);
                 if let SymPayload::Int { smt: x0, .. } = &v0.payload {
                     let p0 = smt_and_many(&[self.current_vis, &m0, &v0.pres]);
                     sum_terms.push(format!("(ite {p0} {x0} 0)"));
@@ -656,7 +669,7 @@ impl<'a> Tier2SideCx<'a> {
                     let in_w = self.bucket_in_window_expr(&self.slots[l].bucket_var, w);
                     let (ml, vl) = self.eval_single_event_with_var(
                         &self.slots[l].event_slot,
-                        inner,
+                        &inner,
                         bname,
                         &inner_env,
                     );

@@ -995,6 +995,38 @@ impl ClockMonitorBuilder {
                 detail: format!("LRU named key count {key_id_count} exceeds u32 tag range"),
             });
         }
+        for existing in &self.lru_registers {
+            match (&existing.key_field, &key_field) {
+                (Some((existing_sig, _)), Some((new_sig, new_path))) if existing_sig == new_sig => {
+                    return Err(ClockMonitorReject::UnsupportedSharedLruKeys {
+                        field: format!("sig#{new_sig}.{}", new_path.join(".")),
+                    });
+                }
+                (None, Some((new_sig, new_path))) => {
+                    return Err(ClockMonitorReject::UnsupportedSharedLruKeys {
+                        field: format!("sig#{new_sig}.{}", new_path.join(".")),
+                    });
+                }
+                (Some((existing_sig, existing_path)), None) => {
+                    return Err(ClockMonitorReject::UnsupportedSharedLruKeys {
+                        field: format!("sig#{existing_sig}.{}", existing_path.join(".")),
+                    });
+                }
+                (None, None)
+                    if (
+                        existing.stream,
+                        existing.window,
+                        existing.key_id_count,
+                        existing.infinite_domain,
+                    ) != (stream, window, key_id_count, infinite_domain) =>
+                {
+                    return Err(ClockMonitorReject::UnsupportedSharedLruKeys {
+                        field: format!("stream#{stream}:untagged_lru"),
+                    });
+                }
+                _ => {}
+            }
+        }
         let k_slots = op.required_slots(threshold);
         let mut slot_clocks = Vec::with_capacity(k_slots);
         for _ in 0..k_slots {
@@ -1137,32 +1169,13 @@ pub fn has_foreign_key_background(universe: &EventUniverse) -> bool {
         .iter()
         .any(|pks| !pks.is_empty());
     let any_unlogged = universe.side_unlogged_isolation.iter().any(|&u| u);
-    let any_common_pin =
-        (0..universe.side_partition_keys.len()).any(|side| side_has_common_pin(universe, side));
+    let any_common_pin = (0..universe.side_partition_keys.len())
+        .any(|side| !side_universal_symmetric_pins(universe, side).is_empty());
     let any_all_invalid = universe
         .signatures
         .iter()
         .any(|sig| !sig.side_valid.is_empty() && sig.side_valid.iter().all(|&v| !v));
     any_pk || any_unlogged || any_common_pin || any_all_invalid
-}
-
-fn side_has_common_pin(universe: &EventUniverse, side: usize) -> bool {
-    let mut common: Option<BTreeSet<Vec<String>>> = None;
-    for sig in &universe.signatures {
-        if !sig.side_valid.get(side).copied().unwrap_or(false) {
-            continue;
-        }
-        let pin_paths: BTreeSet<Vec<String>> = sig
-            .side_pins
-            .get(side)
-            .map(|pins| pins.iter().map(|p| p.field_path().to_vec()).collect())
-            .unwrap_or_default();
-        common = match common {
-            None => Some(pin_paths),
-            Some(prev) => Some(prev.intersection(&pin_paths).cloned().collect()),
-        };
-    }
-    common.is_some_and(|set| !set.is_empty())
 }
 
 /// Compile 1 or 2 sides of Dogwood [`ExecutableTemporalLeaf`] conditions into a
@@ -1184,7 +1197,7 @@ pub fn compile_conditions_to_monitor(
                 .side_partition_keys
                 .get(s)
                 .is_some_and(|pks| !pks.is_empty())
-                || side_has_common_pin(universe, s)
+                || !side_universal_symmetric_pins(universe, s).is_empty()
         })
         .collect();
     compile_conditions_to_monitor_with_partition_keys(side_leaves, universe, &side_has_pks, config)
@@ -1601,7 +1614,7 @@ impl<'u> AstCompilerCx<'u> {
                     ),
                 });
             }
-            let Some((sort, required)) = sig.fields.get(&path) else {
+            let Some((sort, _required)) = sig.fields.get(&path) else {
                 // Undeclared field is absent and never matches.
                 return Ok(self.intern_const(false));
             };
@@ -1621,13 +1634,7 @@ impl<'u> AstCompilerCx<'u> {
                     ),
                 });
             }
-            let required_on_stream = if !sig.side_required_fields.is_empty() {
-                sig.side_required_fields
-                    .get(&stream)
-                    .is_some_and(|req_set| req_set.contains(&path))
-            } else {
-                *required
-            };
+            let required_on_stream = field_required_on_side(sig, stream, &path, self.mirror);
             let matcher = match &arg.value {
                 TemporalTerm::Wildcard => {
                     if required_on_stream {
@@ -1650,20 +1657,56 @@ impl<'u> AstCompilerCx<'u> {
                     }
                 }
                 TemporalTerm::ContextField(cpath) => {
+                    let param = FixedParamRef::Context(cpath.clone());
+                    if !param_is_guaranteed_present_on_stream(self.universe, stream, &param) {
+                        return Err(ClockMonitorReject::DynamicOrUnsupportedConstraint {
+                            detail: format!(
+                                "potentially optional request parameter `context.{}` on `sig#{sig_id}.{}`",
+                                cpath.join("."),
+                                path.join(".")
+                            ),
+                        });
+                    }
+                    if !temporal_sorts_equal(stream_sort, sort) {
+                        return Err(ClockMonitorReject::DynamicOrUnsupportedConstraint {
+                            detail: format!(
+                                "divergent per-side sorts on parameterized field `sig#{sig_id}.{}`",
+                                path.join(".")
+                            ),
+                        });
+                    }
                     if !sort_has_at_least_two_values(stream_sort, stream, self.universe) {
                         return Err(ClockMonitorReject::DynamicOrUnsupportedConstraint {
                             detail: format!("singleton domain for field `{}`", path.join(".")),
                         });
                     }
-                    CompiledFieldMatcher::EqParam(FixedParamRef::Context(cpath.clone()))
+                    CompiledFieldMatcher::EqParam(param)
                 }
                 TemporalTerm::ScopeField(spath) => {
+                    let param = FixedParamRef::Scope(spath.clone());
+                    if !param_is_guaranteed_present_on_stream(self.universe, stream, &param) {
+                        return Err(ClockMonitorReject::DynamicOrUnsupportedConstraint {
+                            detail: format!(
+                                "potentially optional scope parameter `{}` on `sig#{sig_id}.{}`",
+                                spath.join("."),
+                                path.join(".")
+                            ),
+                        });
+                    }
+                    if !temporal_sorts_equal(stream_sort, sort) {
+                        return Err(ClockMonitorReject::DynamicOrUnsupportedConstraint {
+                            detail: format!(
+                                "divergent per-side sorts on parameterized field `sig#{sig_id}.{}`",
+                                path.join(".")
+                            ),
+                        });
+                    }
                     if !sort_has_at_least_two_values(stream_sort, stream, self.universe) {
                         return Err(ClockMonitorReject::DynamicOrUnsupportedConstraint {
                             detail: format!("singleton domain for field `{}`", path.join(".")),
                         });
                     }
-                    CompiledFieldMatcher::EqParam(FixedParamRef::Scope(spath.clone()))
+                    CompiledFieldMatcher::EqParam(param)
                 }
                 other => {
                     let Some(lit) = extract_scalar_literal(other)? else {
@@ -2161,19 +2204,46 @@ impl<'u> AstCompilerCx<'u> {
 
         for sig in &self.universe.signatures {
             let is_cur_sig = self.universe.current_decision_sigs.contains(&sig.id);
-            let hist_masks = history_vis_masks_for_sig(
+            if num_streams == 2 {
+                let valid0 = sig.side_valid.first().copied().unwrap_or(false);
+                let valid1 = sig.side_valid.get(1).copied().unwrap_or(false);
+                if is_cur_sig
+                    && (valid0 != valid1
+                        || (valid0 && valid1 && dual_conformance_differs(sig, self.universe)))
+                {
+                    return Err(ClockMonitorReject::DynamicOrUnsupportedConstraint {
+                        detail: format!(
+                            "terminal decision signature `sig#{}` has divergent cross-side conformance",
+                            sig.id
+                        ),
+                    });
+                }
+                if valid0 && valid1 && !sig.dynamic_any_fields.is_empty() {
+                    return Err(ClockMonitorReject::DynamicOrUnsupportedConstraint {
+                        detail: format!(
+                            "dual-stream signature `sig#{}` contains dynamic Any/extension fields",
+                            sig.id
+                        ),
+                    });
+                }
+            }
+            let empty_facts = ComboFieldFacts::default();
+            let hist_masks = history_vis_masks_for_sig_with_mirror(
                 sig,
                 self.universe,
                 num_streams,
                 side_has_partition_keys,
                 &self.universe.side_unlogged_isolation,
                 shared_same_pks,
+                self.mirror,
+                &empty_facts,
             );
             if hist_masks.contains(&0) {
                 need_background = true;
             }
-            let non_zero_hist: Vec<u8> = hist_masks.into_iter().filter(|&m| m != 0).collect();
             let term_mask = terminal_vis_mask_for_sig(sig, num_streams);
+
+            self.check_same_mirror_source_compatibility(sig, num_streams)?;
 
             let field_choices =
                 self.build_field_choices_for_sig(sig, num_streams, side_has_partition_keys);
@@ -2194,29 +2264,97 @@ impl<'u> AstCompilerCx<'u> {
 
             for combo in combos {
                 let (atoms, weights) = self.eval_atoms_for_combo(sig.id, &field_choices, &combo);
+                let mut facts = ComboFieldFacts::default();
+                for ((path, _), ch) in field_choices.iter().zip(combo.iter()) {
+                    match ch {
+                        FieldChoice::Absent => {
+                            facts.absent.insert(path.as_slice());
+                        }
+                        FieldChoice::EqLiteral(lit) => {
+                            facts.present.insert(path.as_slice());
+                            facts.literals.insert(path.as_slice(), lit);
+                        }
+                        FieldChoice::EqParam(p) => {
+                            facts.present.insert(path.as_slice());
+                            facts.eq_params.insert(path.as_slice(), p);
+                        }
+                        FieldChoice::OtherPresent
+                        | FieldChoice::WeightMatch(_)
+                        | FieldChoice::WeightFail => {
+                            facts.present.insert(path.as_slice());
+                        }
+                    }
+                }
                 let terminal_mirror_ok = is_cur_sig
                     && self.combo_respects_terminal_mirror(
                         sig,
                         num_streams,
                         &field_choices,
                         &combo,
-                    );
-                let combo_hist_masks: Vec<u8> = non_zero_hist
-                    .iter()
-                    .copied()
-                    .filter(|&m| {
-                        (0..num_streams).all(|s| {
+                    )
+                    && (0..num_streams).all(|s| {
+                        (term_mask & (1u8 << (s as u8))) == 0
+                            || (self.combo_respects_same_mirror_source(
+                                sig,
+                                s,
+                                &field_choices,
+                                &combo,
+                            ) && combo_respects_side_required_fields(
+                                sig,
+                                s,
+                                self.mirror,
+                                &field_choices,
+                                &combo,
+                            ) && combo_respects_side_literals(
+                                sig,
+                                s,
+                                self.universe,
+                                &field_choices,
+                                &combo,
+                            ))
+                    });
+                let combo_hist_masks: Vec<u8> = history_vis_masks_for_sig_with_mirror(
+                    sig,
+                    self.universe,
+                    num_streams,
+                    side_has_partition_keys,
+                    &self.universe.side_unlogged_isolation,
+                    shared_same_pks,
+                    self.mirror,
+                    &facts,
+                )
+                .into_iter()
+                .filter(|&m| {
+                    m != 0
+                        && (0..num_streams).all(|s| {
                             (m & (1u8 << (s as u8))) == 0
-                                || self.combo_respects_visible_partition_mirror(
+                                || (self.combo_respects_visible_partition_mirror(
                                     sig,
                                     s,
                                     &field_choices,
                                     &combo,
                                     side_has_partition_keys,
-                                )
+                                ) && self.combo_respects_same_mirror_source(
+                                    sig,
+                                    s,
+                                    &field_choices,
+                                    &combo,
+                                ) && combo_respects_side_required_fields(
+                                    sig,
+                                    s,
+                                    self.mirror,
+                                    &field_choices,
+                                    &combo,
+                                ) && combo_respects_side_literals(
+                                    sig,
+                                    s,
+                                    self.universe,
+                                    &field_choices,
+                                    &combo,
+                                ))
                         })
-                    })
-                    .collect();
+                })
+                .collect();
 
                 let sig_label =
                     format!("{}::{}::{}", sig.namespace.join("::"), sig.action, sig.kind);
@@ -2298,21 +2436,16 @@ impl<'u> AstCompilerCx<'u> {
             if *sig_id != sig.id {
                 continue;
             }
-            let Some((sort, required)) = sig.fields.get(path) else {
+            let Some((sort, _required)) = sig.fields.get(path) else {
                 continue;
             };
-            let required_all_valid = if !sig.side_required_fields.is_empty() {
-                *required
-                    && (0..num_streams).all(|s| {
-                        !sig.side_valid.get(s).copied().unwrap_or(false)
-                            || sig
-                                .side_required_fields
-                                .get(&s)
-                                .is_some_and(|req_set| req_set.contains(path))
-                    })
-            } else {
-                *required
-            };
+            let any_valid =
+                (0..num_streams).any(|s| sig.side_valid.get(s).copied().unwrap_or(false));
+            let required_all_valid = any_valid
+                && (0..num_streams).all(|s| {
+                    !sig.side_valid.get(s).copied().unwrap_or(false)
+                        || field_required_on_side(sig, s, path, self.mirror)
+                });
             let mut choices = Vec::new();
             if !required_all_valid {
                 choices.push(FieldChoice::Absent);
@@ -2548,12 +2681,244 @@ impl<'u> AstCompilerCx<'u> {
             return true;
         }
         for ((path, _), ch) in fields.iter().zip(combo.iter()) {
-            if let FieldChoice::OtherPresent = ch
+            if matches!(ch, FieldChoice::OtherPresent | FieldChoice::Absent)
                 && let Some(spec) = self.field_domain_specs.get(&(sig.id, path.clone()))
                 && let Some(param) = &spec.param
                 && field_mirrors_param_all_valid_sides(sig, num_streams, path, param)
             {
                 return false;
+            }
+        }
+        true
+    }
+
+    fn check_same_mirror_source_compatibility(
+        &self,
+        sig: &EventSigInfo,
+        num_streams: usize,
+    ) -> std::result::Result<(), ClockMonitorReject> {
+        if self.mirror != MirrorMode::Strict {
+            return Ok(());
+        }
+        for s in 0..num_streams {
+            if !sig.side_valid.get(s).copied().unwrap_or(false) {
+                continue;
+            }
+            for group in same_mirror_source_groups(sig, s).values() {
+                if group.len() < 2 {
+                    continue;
+                }
+                let tracked: Vec<(&[String], &FieldDomainSpec)> = group
+                    .iter()
+                    .filter_map(|p| {
+                        self.field_domain_specs
+                            .get(&(sig.id, p.clone()))
+                            .map(|spec| (p.as_slice(), spec))
+                    })
+                    .collect();
+                for (i, &(p1, sp1)) in tracked.iter().enumerate() {
+                    for &(p2, sp2) in tracked.iter().skip(i + 1) {
+                        if spec_is_presence_only(sp1) || spec_is_presence_only(sp2) {
+                            continue;
+                        }
+                        let both_same_param = sp1.param.is_some()
+                            && sp1.param == sp2.param
+                            && sp1.literals.is_empty()
+                            && sp2.literals.is_empty()
+                            && sp1.weight_atom_id.is_none()
+                            && sp2.weight_atom_id.is_none()
+                            && !sp1.is_lru_key
+                            && !sp2.is_lru_key;
+                        let both_literals_only = !sp1.literals.is_empty()
+                            && !sp2.literals.is_empty()
+                            && sp1.param.is_none()
+                            && sp2.param.is_none()
+                            && sp1.weight_atom_id.is_none()
+                            && sp2.weight_atom_id.is_none()
+                            && !sp1.is_lru_key
+                            && !sp2.is_lru_key;
+                        if !both_same_param && !both_literals_only {
+                            return Err(ClockMonitorReject::DynamicOrUnsupportedConstraint {
+                                detail: format!(
+                                    "fields `{}` and `{}` on sig#{} share an effective MirrorSource with incompatible matchers under MirrorMode::Strict",
+                                    p1.join("."),
+                                    p2.join("."),
+                                    sig.id,
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn combo_respects_same_mirror_source(
+        &self,
+        sig: &EventSigInfo,
+        side: usize,
+        fields: &[(Vec<String>, Vec<FieldChoice>)],
+        combo: &[FieldChoice],
+    ) -> bool {
+        if self.mirror != MirrorMode::Strict {
+            return true;
+        }
+        let groups = same_mirror_source_groups(sig, side);
+        if groups.values().all(|g| g.len() < 2) {
+            return true;
+        }
+        let choice_map: BTreeMap<&[String], &FieldChoice> = fields
+            .iter()
+            .zip(combo.iter())
+            .map(|((path, _), ch)| (path.as_slice(), ch))
+            .collect();
+        let empty_enums = BTreeMap::new();
+        let enums_side = self
+            .universe
+            .side_enum_entities
+            .get(&side)
+            .unwrap_or(&empty_enums);
+        for group in groups.values() {
+            if group.len() < 2 {
+                continue;
+            }
+            let any_present = group.iter().any(|p| {
+                choice_map
+                    .get(p.as_slice())
+                    .is_some_and(|ch| !matches!(ch, FieldChoice::Absent))
+                    || field_directly_required_on_side(sig, side, p, self.mirror)
+            });
+            let any_absent = group.iter().any(|p| {
+                choice_map
+                    .get(p.as_slice())
+                    .is_some_and(|ch| matches!(ch, FieldChoice::Absent))
+            });
+            if any_present && any_absent {
+                return false;
+            }
+            if any_present {
+                for (i, p1) in group.iter().enumerate() {
+                    let s1 = side_field_sort(sig, side, p1);
+                    let ch1 = choice_map.get(p1.as_slice()).copied();
+                    for p2 in group.iter().skip(i + 1) {
+                        let s2 = side_field_sort(sig, side, p2);
+                        if let (Some(a), Some(b)) = (s1, s2)
+                            && sorts_disjoint(a, b, enums_side, enums_side)
+                        {
+                            return false;
+                        }
+                        if let (Some(FieldChoice::EqLiteral(l1)), Some(b)) = (ch1, s2)
+                            && !literal_compatible_with_sort(l1, b, side, self.universe)
+                        {
+                            return false;
+                        }
+                        if let (Some(FieldChoice::EqLiteral(l2)), Some(a)) =
+                            (choice_map.get(p2.as_slice()).copied(), s1)
+                            && !literal_compatible_with_sort(l2, a, side, self.universe)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            let tracked: Vec<(&[String], &FieldChoice)> = group
+                .iter()
+                .filter_map(|p| choice_map.get(p.as_slice()).map(|&ch| (p.as_slice(), ch)))
+                .collect();
+            for (i, &(p1, ch1)) in tracked.iter().enumerate() {
+                let sp1 = self.field_domain_specs.get(&(sig.id, p1.to_vec()));
+                let sort1 = side_field_sort(sig, side, p1);
+                for &(p2, ch2) in tracked.iter().skip(i + 1) {
+                    let sp2 = self.field_domain_specs.get(&(sig.id, p2.to_vec()));
+                    let sort2 = side_field_sort(sig, side, p2);
+                    match (ch1, ch2) {
+                        (FieldChoice::Absent, FieldChoice::Absent) => {}
+                        (FieldChoice::Absent, _) | (_, FieldChoice::Absent) => return false,
+                        (FieldChoice::EqLiteral(l1), FieldChoice::EqLiteral(l2)) => {
+                            if l1 != l2 {
+                                return false;
+                            }
+                        }
+                        (FieldChoice::EqLiteral(l1), FieldChoice::OtherPresent) => {
+                            if sp2.is_some_and(|s| s.literals.contains(l1)) {
+                                return false;
+                            }
+                            if let Some(s2) = sort2
+                                && !literal_compatible_with_sort(l1, s2, side, self.universe)
+                            {
+                                return false;
+                            }
+                        }
+                        (FieldChoice::OtherPresent, FieldChoice::EqLiteral(l2)) => {
+                            if sp1.is_some_and(|s| s.literals.contains(l2)) {
+                                return false;
+                            }
+                            if let Some(s1) = sort1
+                                && !literal_compatible_with_sort(l2, s1, side, self.universe)
+                            {
+                                return false;
+                            }
+                        }
+                        (FieldChoice::EqParam(pa), FieldChoice::EqParam(pb)) => {
+                            if pa != pb {
+                                return false;
+                            }
+                            if let (Some(s1), Some(s2)) = (sort1, sort2)
+                                && sorts_disjoint(s1, s2, enums_side, enums_side)
+                            {
+                                return false;
+                            }
+                        }
+                        (FieldChoice::EqParam(_), FieldChoice::OtherPresent) => {
+                            if sp2.is_some_and(|s| s.param.is_some()) {
+                                return false;
+                            }
+                            if let (Some(s1), Some(s2)) = (sort1, sort2)
+                                && sorts_disjoint(s1, s2, enums_side, enums_side)
+                            {
+                                return false;
+                            }
+                        }
+                        (FieldChoice::OtherPresent, FieldChoice::EqParam(_)) => {
+                            if sp1.is_some_and(|s| s.param.is_some()) {
+                                return false;
+                            }
+                            if let (Some(s1), Some(s2)) = (sort1, sort2)
+                                && sorts_disjoint(s1, s2, enums_side, enums_side)
+                            {
+                                return false;
+                            }
+                        }
+                        (FieldChoice::OtherPresent, FieldChoice::OtherPresent) => {
+                            if let (Some(s1), Some(s2)) = (sort1, sort2) {
+                                let mut excluded = BTreeSet::new();
+                                if let Some(spec1) = sp1 {
+                                    excluded.extend(spec1.literals.iter().cloned());
+                                }
+                                if let Some(spec2) = sp2 {
+                                    excluded.extend(spec2.literals.iter().cloned());
+                                }
+                                if !sorts_have_common_value_outside(
+                                    s1,
+                                    s2,
+                                    &excluded,
+                                    side,
+                                    self.universe,
+                                ) {
+                                    return false;
+                                }
+                            }
+                        }
+                        _ => {
+                            if let (Some(s1), Some(s2)) = (sort1, sort2)
+                                && sorts_disjoint(s1, s2, enums_side, enums_side)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
             }
         }
         true
@@ -2657,20 +3022,158 @@ fn pin_mirrors_param(pin: &EventPin, param: &FixedParamRef) -> bool {
     pin_tuple_mirrors_param(pin.root() == EventPinRoot::Scope, pin.target_path(), param)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum EffectiveMirrorSource {
+    Principal,
+    Resource,
+    Context(Vec<String>),
+}
+
+fn side_declares_field(sig: &EventSigInfo, side: usize, path: &[String]) -> bool {
+    if !sig.side_field_sorts.is_empty() {
+        sig.side_field_sorts
+            .get(&side)
+            .is_some_and(|m| m.contains_key(path))
+    } else {
+        sig.fields.contains_key(path)
+    }
+}
+
+fn side_field_sort<'a>(
+    sig: &'a EventSigInfo,
+    side: usize,
+    path: &[String],
+) -> Option<&'a TemporalSort> {
+    if !sig.side_field_sorts.is_empty() {
+        sig.side_field_sorts.get(&side).and_then(|m| m.get(path))
+    } else {
+        sig.fields.get(path).map(|(s, _)| s)
+    }
+}
+
+fn pin_effective_mirror_source(pin: &EventPin) -> Option<EffectiveMirrorSource> {
+    match pin.root() {
+        EventPinRoot::Context => Some(EffectiveMirrorSource::Context(pin.target_path().to_vec())),
+        EventPinRoot::Scope => match pin.target_path() {
+            [root] if root == "principal" => Some(EffectiveMirrorSource::Principal),
+            [root] if root == "resource" => Some(EffectiveMirrorSource::Resource),
+            _ => None,
+        },
+    }
+}
+
+fn effective_side_mirrors(
+    sig: &EventSigInfo,
+    side: usize,
+) -> BTreeSet<(Vec<String>, EffectiveMirrorSource)> {
+    let pins = sig.side_pins.get(side).map(Vec::as_slice).unwrap_or(&[]);
+    let mut mirrors: BTreeSet<(Vec<String>, EffectiveMirrorSource)> = pins
+        .iter()
+        .filter_map(|p| pin_effective_mirror_source(p).map(|src| (p.field_path().to_vec(), src)))
+        .collect();
+    for (field_name, src) in [
+        ("callerPrincipal", EffectiveMirrorSource::Principal),
+        ("callerResource", EffectiveMirrorSource::Resource),
+    ] {
+        let path = vec![field_name.to_string()];
+        if side_declares_field(sig, side, &path)
+            && !pins.iter().any(|p| p.field_path() == path.as_slice())
+        {
+            mirrors.insert((path, src));
+        }
+    }
+    mirrors
+}
+
+fn same_mirror_source_groups(
+    sig: &EventSigInfo,
+    side: usize,
+) -> BTreeMap<EffectiveMirrorSource, Vec<Vec<String>>> {
+    let mut groups: BTreeMap<EffectiveMirrorSource, Vec<Vec<String>>> = BTreeMap::new();
+    for (path, src) in effective_side_mirrors(sig, side) {
+        let entry = groups.entry(src).or_default();
+        if !entry.contains(&path) {
+            entry.push(path);
+        }
+    }
+    groups
+}
+
+fn spec_is_presence_only(spec: &FieldDomainSpec) -> bool {
+    spec.literals.is_empty()
+        && spec.param.is_none()
+        && spec.weight_atom_id.is_none()
+        && !spec.is_lru_key
+}
+
+fn sorts_have_common_value_outside(
+    sort_a: &TemporalSort,
+    sort_b: &TemporalSort,
+    excluded: &BTreeSet<ScalarLiteral>,
+    side: usize,
+    universe: &EventUniverse,
+) -> bool {
+    let empty_enums = BTreeMap::new();
+    let enums_side = universe
+        .side_enum_entities
+        .get(&side)
+        .unwrap_or(&empty_enums);
+    if sorts_disjoint(sort_a, sort_b, enums_side, enums_side) {
+        return false;
+    }
+    match (sort_a, sort_b) {
+        (TemporalSort::Bool, TemporalSort::Bool) => {
+            !(excluded.contains(&ScalarLiteral::Bool(false))
+                && excluded.contains(&ScalarLiteral::Bool(true)))
+        }
+        (
+            TemporalSort::Entity { allowed_types: at },
+            TemporalSort::Entity { allowed_types: bt },
+        ) if !at.is_empty() && !bt.is_empty() => {
+            let set_b: BTreeSet<&str> = bt.iter().map(String::as_str).collect();
+            at.iter().any(|ty| {
+                if !set_b.contains(ty.as_str()) {
+                    return false;
+                }
+                match stream_enum_choices_for_type(ty, side, universe) {
+                    None => true,
+                    Some(choices) => choices.iter().any(|id| {
+                        !excluded.contains(&ScalarLiteral::Entity {
+                            ty: ty.clone(),
+                            id: id.clone(),
+                        })
+                    }),
+                }
+            })
+        }
+        (
+            TemporalSort::Entity { allowed_types: at },
+            TemporalSort::Entity { allowed_types: bt },
+        ) if !at.is_empty() || !bt.is_empty() => {
+            let finite_types = if !at.is_empty() { at } else { bt };
+            finite_types.iter().any(
+                |ty| match stream_enum_choices_for_type(ty, side, universe) {
+                    None => true,
+                    Some(choices) => choices.iter().any(|id| {
+                        !excluded.contains(&ScalarLiteral::Entity {
+                            ty: ty.clone(),
+                            id: id.clone(),
+                        })
+                    }),
+                },
+            )
+        }
+        _ => true,
+    }
+}
+
 fn field_mirrors_param_on_side(
     sig: &EventSigInfo,
     side: usize,
     path: &[String],
     param: &FixedParamRef,
 ) -> bool {
-    let declared_on_side = if !sig.side_field_sorts.is_empty() {
-        sig.side_field_sorts
-            .get(&side)
-            .is_some_and(|m| m.contains_key(path))
-    } else {
-        sig.fields.contains_key(path)
-    };
-    if !declared_on_side {
+    if !side_declares_field(sig, side, path) {
         return false;
     }
     let pins = sig.side_pins.get(side).map(Vec::as_slice).unwrap_or(&[]);
@@ -2788,11 +3291,479 @@ fn enum_maps_equal(a: &BTreeMap<String, Vec<String>>, b: &BTreeMap<String, Vec<S
         })
 }
 
+fn param_is_guaranteed_present_on_stream(
+    universe: &EventUniverse,
+    stream: usize,
+    param: &FixedParamRef,
+) -> bool {
+    match param {
+        FixedParamRef::Scope(spath) => {
+            matches!(spath.as_slice(), [root] if root == "principal" || root == "resource")
+        }
+        FixedParamRef::Context(cpath) => {
+            if !matches!(cpath.first().map(String::as_str), Some("input" | "output")) {
+                return false;
+            }
+            if universe.current_decision_sigs.is_empty() {
+                return false;
+            }
+            let mut any_valid_cur = false;
+            for &cur_id in &universe.current_decision_sigs {
+                let Some(cur_sig) = universe.signatures.get(cur_id) else {
+                    return false;
+                };
+                if !cur_sig.side_valid.get(stream).copied().unwrap_or(false) {
+                    continue;
+                }
+                any_valid_cur = true;
+                let required = if !cur_sig.side_required_fields.is_empty() {
+                    cur_sig
+                        .side_required_fields
+                        .get(&stream)
+                        .is_some_and(|req_set| req_set.contains(cpath))
+                } else {
+                    cur_sig.fields.get(cpath).is_some_and(|(_, req)| *req)
+                };
+                if !required {
+                    return false;
+                }
+            }
+            any_valid_cur
+        }
+    }
+}
+
+fn field_directly_required_on_side(
+    sig: &EventSigInfo,
+    side: usize,
+    path: &[String],
+    mirror: MirrorMode,
+) -> bool {
+    let schema_req = if !sig.side_required_fields.is_empty() {
+        sig.side_required_fields
+            .get(&side)
+            .is_some_and(|req_set| req_set.contains(path))
+    } else {
+        sig.fields.get(path).is_some_and(|(_, req)| *req)
+    };
+    if schema_req {
+        return true;
+    }
+    if mirror != MirrorMode::Unchecked {
+        return sig
+            .side_pins
+            .get(side)
+            .is_some_and(|pins| pins.iter().any(|p| p.field_path() == path));
+    }
+    false
+}
+
+fn field_required_on_side(
+    sig: &EventSigInfo,
+    side: usize,
+    path: &[String],
+    mirror: MirrorMode,
+) -> bool {
+    if field_directly_required_on_side(sig, side, path, mirror) {
+        return true;
+    }
+    if mirror == MirrorMode::Strict {
+        return effective_required_fields(sig, side, mirror).contains(path);
+    }
+    false
+}
+
+fn effective_required_fields(
+    sig: &EventSigInfo,
+    side: usize,
+    mirror: MirrorMode,
+) -> BTreeSet<Vec<String>> {
+    let mut out: BTreeSet<Vec<String>> = if !sig.side_required_fields.is_empty() {
+        sig.side_required_fields
+            .get(&side)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        sig.fields
+            .iter()
+            .filter(|(_, (_, req))| *req)
+            .map(|(path, _)| path.clone())
+            .collect()
+    };
+    if mirror != MirrorMode::Unchecked
+        && let Some(pins) = sig.side_pins.get(side)
+    {
+        for p in pins {
+            out.insert(p.field_path().to_vec());
+        }
+    }
+    if mirror == MirrorMode::Strict {
+        let groups = same_mirror_source_groups(sig, side);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for group in groups.values() {
+                if group.len() >= 2 && group.iter().any(|p| out.contains(p)) {
+                    for p in group {
+                        if out.insert(p.clone()) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn combo_respects_side_required_fields(
+    sig: &EventSigInfo,
+    side: usize,
+    mirror: MirrorMode,
+    fields: &[(Vec<String>, Vec<FieldChoice>)],
+    combo: &[FieldChoice],
+) -> bool {
+    for ((path, _), ch) in fields.iter().zip(combo.iter()) {
+        if matches!(ch, FieldChoice::Absent) && field_required_on_side(sig, side, path, mirror) {
+            return false;
+        }
+    }
+    true
+}
+
+fn combo_respects_side_literals(
+    sig: &EventSigInfo,
+    side: usize,
+    universe: &EventUniverse,
+    fields: &[(Vec<String>, Vec<FieldChoice>)],
+    combo: &[FieldChoice],
+) -> bool {
+    for ((path, _), ch) in fields.iter().zip(combo.iter()) {
+        if let FieldChoice::EqLiteral(lit) = ch
+            && let Some(sort) = side_field_sort(sig, side, path)
+            && !literal_compatible_with_sort(lit, sort, side, universe)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn entity_type_values_subset(
+    ty: &str,
+    sub_enums: &BTreeMap<String, Vec<String>>,
+    sup_enums: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    match (sub_enums.get(ty), sup_enums.get(ty)) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(ms), Some(mp)) => {
+            let sup_set: BTreeSet<&str> = mp.iter().map(String::as_str).collect();
+            ms.iter().all(|m| sup_set.contains(m.as_str()))
+        }
+    }
+}
+
+fn entity_type_values_overlap(
+    ty: &str,
+    enums_a: &BTreeMap<String, Vec<String>>,
+    enums_b: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    match (enums_a.get(ty), enums_b.get(ty)) {
+        (Some(ma), Some(mb)) => {
+            let set_b: BTreeSet<&str> = mb.iter().map(String::as_str).collect();
+            ma.iter().any(|m| set_b.contains(m.as_str()))
+        }
+        (Some(ma), None) => !ma.is_empty(),
+        (None, Some(mb)) => !mb.is_empty(),
+        (None, None) => true,
+    }
+}
+
+fn enum_maps_subset(
+    sub_enums: &BTreeMap<String, Vec<String>>,
+    sup_enums: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    sup_enums
+        .keys()
+        .all(|ty| entity_type_values_subset(ty, sub_enums, sup_enums))
+}
+
+fn sort_subset_of(
+    sub: &TemporalSort,
+    sup: &TemporalSort,
+    sub_enums: &BTreeMap<String, Vec<String>>,
+    sup_enums: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    match (sub, sup) {
+        (TemporalSort::Bool, TemporalSort::Bool)
+        | (TemporalSort::Int, TemporalSort::Int)
+        | (TemporalSort::Decimal, TemporalSort::Decimal)
+        | (TemporalSort::String, TemporalSort::String) => true,
+        (
+            TemporalSort::Entity { allowed_types: at },
+            TemporalSort::Entity { allowed_types: bt },
+        ) => {
+            if bt.is_empty() {
+                if at.is_empty() {
+                    enum_maps_subset(sub_enums, sup_enums)
+                } else {
+                    at.iter()
+                        .all(|ty| entity_type_values_subset(ty, sub_enums, sup_enums))
+                }
+            } else if at.is_empty() {
+                false
+            } else {
+                let sup_set: BTreeSet<&str> = bt.iter().map(String::as_str).collect();
+                at.iter().all(|ty| {
+                    sup_set.contains(ty.as_str())
+                        && entity_type_values_subset(ty, sub_enums, sup_enums)
+                })
+            }
+        }
+        _ => false,
+    }
+}
+
+fn sorts_disjoint(
+    a: &TemporalSort,
+    b: &TemporalSort,
+    enums_a: &BTreeMap<String, Vec<String>>,
+    enums_b: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    match (a, b) {
+        (TemporalSort::Bool, TemporalSort::Bool)
+        | (TemporalSort::Int, TemporalSort::Int)
+        | (TemporalSort::Decimal, TemporalSort::Decimal)
+        | (TemporalSort::String, TemporalSort::String) => false,
+        (
+            TemporalSort::Entity { allowed_types: at },
+            TemporalSort::Entity { allowed_types: bt },
+        ) => {
+            if at.is_empty() && bt.is_empty() {
+                false
+            } else if at.is_empty() {
+                !bt.iter()
+                    .any(|ty| entity_type_values_overlap(ty, enums_a, enums_b))
+            } else if bt.is_empty() {
+                !at.iter()
+                    .any(|ty| entity_type_values_overlap(ty, enums_a, enums_b))
+            } else {
+                let set_b: BTreeSet<&str> = bt.iter().map(String::as_str).collect();
+                !at.iter().any(|ty| {
+                    set_b.contains(ty.as_str()) && entity_type_values_overlap(ty, enums_a, enums_b)
+                })
+            }
+        }
+        _ => true,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DualConformanceRel {
+    can_be_0_only: bool,
+    can_be_1_only: bool,
+    can_be_both: bool,
+}
+
+#[derive(Default)]
+struct ComboFieldFacts<'a> {
+    present: BTreeSet<&'a [String]>,
+    absent: BTreeSet<&'a [String]>,
+    literals: BTreeMap<&'a [String], &'a ScalarLiteral>,
+    eq_params: BTreeMap<&'a [String], &'a FixedParamRef>,
+}
+
+fn collect_referenced_entity_types<'a>(
+    sort: &'a TemporalSort,
+    refs: &mut BTreeSet<&'a str>,
+) -> bool {
+    if let TemporalSort::Entity { allowed_types } = sort {
+        if allowed_types.is_empty() {
+            return false;
+        }
+        for ty in allowed_types {
+            refs.insert(ty.as_str());
+        }
+    }
+    true
+}
+
+fn enum_maps_equal_for_sig(
+    sig: &EventSigInfo,
+    enums0: &BTreeMap<String, Vec<String>>,
+    enums1: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    let mut referenced: BTreeSet<&str> = BTreeSet::new();
+    if !sig.side_field_sorts.is_empty() {
+        for side in [0usize, 1usize] {
+            if let Some(map) = sig.side_field_sorts.get(&side) {
+                for sort in map.values() {
+                    if !collect_referenced_entity_types(sort, &mut referenced) {
+                        return enum_maps_equal(enums0, enums1);
+                    }
+                }
+            }
+        }
+    } else {
+        for (sort, _) in sig.fields.values() {
+            if !collect_referenced_entity_types(sort, &mut referenced) {
+                return enum_maps_equal(enums0, enums1);
+            }
+        }
+    }
+    referenced.into_iter().all(|ty| {
+        entity_type_values_subset(ty, enums0, enums1)
+            && entity_type_values_subset(ty, enums1, enums0)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn field_sort_implied_for_combo(
+    path: &[String],
+    sd: &TemporalSort,
+    ss: Option<&TemporalSort>,
+    dst: usize,
+    universe: &EventUniverse,
+    enums_src: &BTreeMap<String, Vec<String>>,
+    enums_dst: &BTreeMap<String, Vec<String>>,
+    facts: &ComboFieldFacts<'_>,
+) -> bool {
+    if facts.absent.contains(path) {
+        return true;
+    }
+    if let Some(&lit) = facts.literals.get(path)
+        && !matches!(sd, TemporalSort::Entity { allowed_types } if allowed_types.is_empty())
+    {
+        return literal_compatible_with_sort(lit, sd, dst, universe);
+    }
+    ss.is_some_and(|src_sort| sort_subset_of(src_sort, sd, enums_src, enums_dst))
+}
+
+fn side_conforms_implies_with_present(
+    src: usize,
+    dst: usize,
+    sig: &EventSigInfo,
+    universe: &EventUniverse,
+    mirror: MirrorMode,
+    facts: &ComboFieldFacts<'_>,
+) -> bool {
+    if !sig.dynamic_any_fields.is_empty() {
+        return false;
+    }
+    if mirror != MirrorMode::Unchecked
+        && !effective_side_mirrors(sig, dst).is_subset(&effective_side_mirrors(sig, src))
+    {
+        return false;
+    }
+    let req_src = effective_required_fields(sig, src, mirror);
+    let req_dst = effective_required_fields(sig, dst, mirror);
+    if !req_dst
+        .iter()
+        .all(|p| req_src.contains(p) || facts.present.contains(p.as_slice()))
+    {
+        return false;
+    }
+    let empty_enums = BTreeMap::new();
+    let enums_src = universe
+        .side_enum_entities
+        .get(&src)
+        .unwrap_or(&empty_enums);
+    let enums_dst = universe
+        .side_enum_entities
+        .get(&dst)
+        .unwrap_or(&empty_enums);
+    if sig.side_field_sorts.is_empty() {
+        return sig.fields.iter().all(|(path, (sd, _))| {
+            field_sort_implied_for_combo(
+                path.as_slice(),
+                sd,
+                Some(sd),
+                dst,
+                universe,
+                enums_src,
+                enums_dst,
+                facts,
+            )
+        });
+    }
+    let empty_sorts = BTreeMap::new();
+    let sorts_src = sig.side_field_sorts.get(&src).unwrap_or(&empty_sorts);
+    let sorts_dst = sig.side_field_sorts.get(&dst).unwrap_or(&empty_sorts);
+    // Official `conformance.rs:769-798` checks only `dst`'s declared fields (open on
+    // unknown top-level logged fields): extra fields only on `src` never fail `dst`,
+    // while extra optional fields only on `dst` can fail `dst` on ill-typed values
+    // unless the combo fixes them `Absent` or to a `dst`-valid literal.
+    sorts_dst.iter().all(|(path, sd)| {
+        field_sort_implied_for_combo(
+            path.as_slice(),
+            sd,
+            sorts_src.get(path),
+            dst,
+            universe,
+            enums_src,
+            enums_dst,
+            facts,
+        )
+    })
+}
+
+fn dual_conformance_rel_with_present(
+    sig: &EventSigInfo,
+    universe: &EventUniverse,
+    mirror: MirrorMode,
+    facts: &ComboFieldFacts<'_>,
+) -> DualConformanceRel {
+    if !sig.dynamic_any_fields.is_empty() {
+        return DualConformanceRel {
+            can_be_0_only: true,
+            can_be_1_only: true,
+            can_be_both: true,
+        };
+    }
+    let empty_sorts = BTreeMap::new();
+    let sorts0 = sig.side_field_sorts.get(&0).unwrap_or(&empty_sorts);
+    let sorts1 = sig.side_field_sorts.get(&1).unwrap_or(&empty_sorts);
+    let empty_enums = BTreeMap::new();
+    let enums0 = universe.side_enum_entities.get(&0).unwrap_or(&empty_enums);
+    let enums1 = universe.side_enum_entities.get(&1).unwrap_or(&empty_enums);
+    let req0 = effective_required_fields(sig, 0, mirror);
+    let req1 = effective_required_fields(sig, 1, mirror);
+    let has_disjoint_field = if !sig.side_field_sorts.is_empty() {
+        sorts0.iter().any(|(path, s0)| {
+            sorts1.get(path).is_some_and(|s1| {
+                !facts.absent.contains(path.as_slice())
+                    && (req0.contains(path)
+                        || req1.contains(path)
+                        || facts.present.contains(path.as_slice()))
+                    && sorts_disjoint(s0, s1, enums0, enums1)
+            })
+        })
+    } else {
+        sig.fields.iter().any(|(path, (s, _))| {
+            !facts.absent.contains(path.as_slice())
+                && (req0.contains(path)
+                    || req1.contains(path)
+                    || facts.present.contains(path.as_slice()))
+                && sorts_disjoint(s, s, enums0, enums1)
+        })
+    };
+    let can_be_0_only = !side_conforms_implies_with_present(0, 1, sig, universe, mirror, facts);
+    let can_be_1_only = !side_conforms_implies_with_present(1, 0, sig, universe, mirror, facts);
+    DualConformanceRel {
+        can_be_0_only,
+        can_be_1_only,
+        can_be_both: !has_disjoint_field,
+    }
+}
+
 fn dual_conformance_differs(sig: &EventSigInfo, universe: &EventUniverse) -> bool {
     if !sig.dynamic_any_fields.is_empty() {
         return true;
     }
-    if side_pins_canonical(sig, 0) != side_pins_canonical(sig, 1) {
+    if side_pins_canonical(sig, 0) != side_pins_canonical(sig, 1)
+        || effective_side_mirrors(sig, 0) != effective_side_mirrors(sig, 1)
+    {
         return true;
     }
     let empty_req = BTreeSet::new();
@@ -2810,27 +3781,161 @@ fn dual_conformance_differs(sig: &EventSigInfo, universe: &EventUniverse) -> boo
     let empty_enums = BTreeMap::new();
     let enums0 = universe.side_enum_entities.get(&0).unwrap_or(&empty_enums);
     let enums1 = universe.side_enum_entities.get(&1).unwrap_or(&empty_enums);
-    !enum_maps_equal(enums0, enums1)
+    !enum_maps_equal_for_sig(sig, enums0, enums1)
 }
 
-fn history_vis_masks_for_sig(
+fn combo_fixes_partition_key_on_side(
+    sig: &EventSigInfo,
+    side: usize,
+    pk: &[String],
+    universe: &EventUniverse,
+    facts: &ComboFieldFacts<'_>,
+    mirror: MirrorMode,
+) -> bool {
+    if mirror != MirrorMode::Strict {
+        return false;
+    }
+    let Some(&param) = facts.eq_params.get(pk) else {
+        return false;
+    };
+    let expected_src = match param {
+        FixedParamRef::Scope(pp) if matches!(pp.as_slice(), [r] if r == "principal") => {
+            EffectiveMirrorSource::Principal
+        }
+        FixedParamRef::Scope(pp) if matches!(pp.as_slice(), [r] if r == "resource") => {
+            EffectiveMirrorSource::Resource
+        }
+        FixedParamRef::Context(pp) => EffectiveMirrorSource::Context(pp.clone()),
+        FixedParamRef::Scope(_) => return false,
+    };
+    let needle = (pk.to_vec(), expected_src);
+    if !effective_side_mirrors(sig, side).contains(&needle) {
+        return false;
+    }
+    let mut any_cur = false;
+    for &cur_id in &universe.current_decision_sigs {
+        let Some(cur_sig) = universe.signatures.get(cur_id) else {
+            return false;
+        };
+        if !cur_sig.side_valid.get(side).copied().unwrap_or(false) {
+            continue;
+        }
+        any_cur = true;
+        if !effective_side_mirrors(cur_sig, side).contains(&needle) {
+            return false;
+        }
+    }
+    any_cur
+}
+
+#[allow(clippy::too_many_arguments)]
+fn partition_key_match_implies(
+    sig: &EventSigInfo,
+    src: usize,
+    dst: usize,
+    universe: &EventUniverse,
+    side_has_partition_keys: &[bool],
+    side_unlogged: &[bool],
+    shared_same_pks: bool,
+    mirror: MirrorMode,
+    facts: &ComboFieldFacts<'_>,
+) -> bool {
+    if side_unlogged.get(dst).copied().unwrap_or(false) {
+        return false;
+    }
+    if shared_same_pks {
+        return true;
+    }
+    let exp_src = universe
+        .side_partition_keys
+        .get(src)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let exp_dst = universe
+        .side_partition_keys
+        .get(dst)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let has_dst = side_has_partition_keys.get(dst).copied().unwrap_or(false) || !exp_dst.is_empty();
+    if !has_dst {
+        return true;
+    }
+    let has_src = side_has_partition_keys.get(src).copied().unwrap_or(false) || !exp_src.is_empty();
+    let dst_pk_covered = |pk: &[String], src_fields: &BTreeSet<Vec<String>>| {
+        src_fields.contains(pk)
+            || combo_fixes_partition_key_on_side(sig, dst, pk, universe, facts, mirror)
+    };
+    if !exp_src.is_empty() && !exp_dst.is_empty() {
+        let set_src: BTreeSet<Vec<String>> = exp_src.iter().cloned().collect();
+        return exp_dst.iter().all(|pk| dst_pk_covered(pk, &set_src));
+    }
+    if !has_src && !exp_dst.is_empty() {
+        let empty = BTreeSet::new();
+        return exp_dst.iter().all(|pk| dst_pk_covered(pk, &empty));
+    }
+    if mirror != MirrorMode::Strict {
+        return false;
+    }
+    let up_src = side_universal_symmetric_pins(universe, src);
+    let up_dst = side_universal_symmetric_pins(universe, dst);
+    if exp_src.is_empty() && exp_dst.is_empty() {
+        return !up_dst.is_empty()
+            && up_dst.iter().all(|entry| {
+                (has_src && up_src.contains(entry))
+                    || combo_fixes_partition_key_on_side(
+                        sig, dst, &entry.0, universe, facts, mirror,
+                    )
+            });
+    }
+    let src_fields: BTreeSet<Vec<String>> = if !exp_src.is_empty() {
+        exp_src.iter().cloned().collect()
+    } else if has_src && !up_src.is_empty() {
+        up_src.into_iter().map(|(fp, _, _)| fp).collect()
+    } else {
+        BTreeSet::new()
+    };
+    let dst_fields: BTreeSet<Vec<String>> = if !exp_dst.is_empty() {
+        exp_dst.iter().cloned().collect()
+    } else if !up_dst.is_empty() {
+        up_dst.into_iter().map(|(fp, _, _)| fp).collect()
+    } else {
+        return false;
+    };
+    dst_fields.iter().all(|pk| dst_pk_covered(pk, &src_fields))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn history_vis_masks_for_sig_with_mirror(
     sig: &EventSigInfo,
     universe: &EventUniverse,
     num_streams: usize,
     side_has_partition_keys: &[bool],
     side_unlogged: &[bool],
     shared_same_pks: bool,
+    mirror: MirrorMode,
+    facts: &ComboFieldFacts<'_>,
 ) -> Vec<u8> {
     let valid0 = sig.side_valid.first().copied().unwrap_or(false);
     let valid1 = num_streams == 2 && sig.side_valid.get(1).copied().unwrap_or(false);
-    let conf_differs =
-        num_streams == 2 && valid0 && valid1 && dual_conformance_differs(sig, universe);
-    if num_streams == 2 && shared_same_pks && valid0 && valid1 {
-        return if conf_differs {
-            vec![0b00, 0b01, 0b10, 0b11]
-        } else {
-            vec![0b00, 0b11]
-        };
+    let rel = (num_streams == 2 && valid0 && valid1)
+        .then(|| dual_conformance_rel_with_present(sig, universe, mirror, facts));
+    if num_streams == 2
+        && shared_same_pks
+        && valid0
+        && valid1
+        && let Some(r) = rel
+    {
+        let mut masks = vec![0b00];
+        if r.can_be_0_only {
+            masks.push(0b01);
+        }
+        if r.can_be_1_only {
+            masks.push(0b10);
+        }
+        if r.can_be_both {
+            masks.push(0b11);
+        }
+        return masks;
     }
     let mut masks = vec![0u8];
     for s in 0..num_streams {
@@ -2851,13 +3956,66 @@ fn history_vis_masks_for_sig(
         }
         masks = next;
     }
-    if conf_differs {
-        masks.push(0b01);
-        masks.push(0b10);
+    if let Some(r) = rel {
+        if !r.can_be_both {
+            masks.retain(|&m| m != 0b11);
+        }
+        if r.can_be_0_only {
+            masks.push(0b01);
+        } else if partition_key_match_implies(
+            sig,
+            0,
+            1,
+            universe,
+            side_has_partition_keys,
+            side_unlogged,
+            shared_same_pks,
+            mirror,
+            facts,
+        ) {
+            masks.retain(|&m| m != 0b01);
+        }
+        if r.can_be_1_only {
+            masks.push(0b10);
+        } else if partition_key_match_implies(
+            sig,
+            1,
+            0,
+            universe,
+            side_has_partition_keys,
+            side_unlogged,
+            shared_same_pks,
+            mirror,
+            facts,
+        ) {
+            masks.retain(|&m| m != 0b10);
+        }
     }
     masks.sort_unstable();
     masks.dedup();
     masks
+}
+
+#[cfg(test)]
+fn history_vis_masks_for_sig(
+    sig: &EventSigInfo,
+    universe: &EventUniverse,
+    num_streams: usize,
+    side_has_partition_keys: &[bool],
+    side_unlogged: &[bool],
+    shared_same_pks: bool,
+) -> Vec<u8> {
+    let empty_facts = ComboFieldFacts::default();
+    history_vis_masks_for_sig_with_mirror(
+        sig,
+        universe,
+        num_streams,
+        side_has_partition_keys,
+        side_unlogged,
+        shared_same_pks,
+        MirrorMode::Strict,
+        &empty_facts,
+    )
 }
 
 fn terminal_vis_mask_for_sig(sig: &EventSigInfo, num_streams: usize) -> u8 {
@@ -3502,6 +4660,10 @@ impl Bound {
     /// Largest representable finite upper bound (`i128::MAX - 1`).
     pub const MAX_FINITE: i128 = i128::MAX - 1;
 
+    /// Smallest representable symmetric finite upper bound (`-(i128::MAX - 1)`),
+    /// ensuring exact negation never overflows `i128::MIN` or collides with [`Self::INF`].
+    pub const MIN_FINITE: i128 = -(i128::MAX - 1);
+
     /// Construct an upper bound from `val`, saturating `i128::MAX` to [`Self::INF`]
     /// so no finite value ever wraps or collides silently with the sentinel.
     #[inline]
@@ -3513,10 +4675,40 @@ impl Bound {
         }
     }
 
+    /// Construct a finite bound iff `val ∈ [Self::MIN_FINITE, Self::MAX_FINITE]`.
+    #[inline]
+    pub const fn try_finite(val: i128) -> Option<Self> {
+        if val >= Self::MIN_FINITE && val <= Self::MAX_FINITE {
+            Some(Self(val))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` iff this bound is `+∞` or lies in `[Self::MIN_FINITE, Self::MAX_FINITE]`.
+    #[inline]
+    pub const fn is_valid_dbm_entry(self) -> bool {
+        self.is_inf() || (self.0 >= Self::MIN_FINITE && self.0 <= Self::MAX_FINITE)
+    }
+
     /// Returns `true` iff this bound is the `+∞` sentinel.
     #[inline]
     pub const fn is_inf(self) -> bool {
         self.0 == i128::MAX
+    }
+
+    /// Checked exact addition in `Z ∪ {+∞}`: returns `None` if adding two finite
+    /// bounds falls outside `[Self::MIN_FINITE, Self::MAX_FINITE]`, preventing silent
+    /// saturation from masking negative cycles during DBM closure.
+    #[inline]
+    pub const fn checked_add(self, other: Self) -> Option<Self> {
+        if self.is_inf() || other.is_inf() {
+            return Some(Self::INF);
+        }
+        match self.0.checked_add(other.0) {
+            Some(sum) if sum >= Self::MIN_FINITE && sum <= Self::MAX_FINITE => Some(Self(sum)),
+            _ => None,
+        }
     }
 
     /// Checked addition in `Z ∪ {+∞}` (saturating to [`Self::INF`] on positive
@@ -3597,14 +4789,31 @@ impl IntDbm {
         if i >= self.dim || j >= self.dim {
             return Bound::INF;
         }
-        self.entries[i * self.dim + j]
+        self.entries
+            .get(i.saturating_mul(self.dim).saturating_add(j))
+            .copied()
+            .unwrap_or(Bound::INF)
     }
 
     /// Write raw matrix entry without restoring closure (call [`close`](Self::close) after).
     pub fn set(&mut self, i: usize, j: usize, bound: Bound) {
-        if i < self.dim && j < self.dim {
-            self.entries[i * self.dim + j] = bound;
+        if i < self.dim
+            && j < self.dim
+            && let Some(cell) = self
+                .entries
+                .get_mut(i.saturating_mul(self.dim).saturating_add(j))
+        {
+            *cell = bound;
         }
+    }
+
+    fn all_finite_in_range(&self) -> bool {
+        self.dim > 0
+            && self
+                .dim
+                .checked_mul(self.dim)
+                .is_some_and(|expected| self.entries.len() == expected)
+            && self.entries.iter().all(|b| b.is_valid_dbm_entry())
     }
 
     fn mark_empty(&mut self) {
@@ -3614,8 +4823,13 @@ impl IntDbm {
     }
 
     /// Floyd–Warshall canonical shortest-path closure. Returns `false` if a
-    /// negative cycle is detected (empty zone).
+    /// negative cycle is detected or if any finite difference bound overflows
+    /// `[Bound::MIN_FINITE, Bound::MAX_FINITE]` (empty / rejected zone).
     pub fn close(&mut self) -> bool {
+        if !self.all_finite_in_range() {
+            self.mark_empty();
+            return false;
+        }
         let d = self.dim;
         for i in 0..d {
             if self.entries[i * d + i] < Bound::ZERO {
@@ -3635,7 +4849,10 @@ impl IntDbm {
                     if kj.is_inf() {
                         continue;
                     }
-                    let cand = ik.add(kj);
+                    let Some(cand) = ik.checked_add(kj) else {
+                        self.mark_empty();
+                        return false;
+                    };
                     let cell = i * d + j;
                     if cand < self.entries[cell] {
                         self.entries[cell] = cand;
@@ -3650,9 +4867,14 @@ impl IntDbm {
         !self.is_empty()
     }
 
-    /// Returns `true` if any diagonal entry is strictly negative.
+    /// Returns `true` if the matrix is malformed or any diagonal entry is strictly negative.
     pub fn is_empty(&self) -> bool {
-        (0..self.dim).any(|i| self.entries[i * self.dim + i] < Bound::ZERO)
+        self.dim == 0
+            || self
+                .dim
+                .checked_mul(self.dim)
+                .is_none_or(|expected| self.entries.len() != expected)
+            || (0..self.dim).any(|i| self.entries[i * self.dim + i] < Bound::ZERO)
     }
 
     /// Returns `true` iff `other ⊆ self` (both assumed canonically closed).
@@ -3674,20 +4896,25 @@ impl IntDbm {
 
     /// Lower bound on 0-based clock `clock` (`x_{clock+1} >= lb`).
     pub fn lower_bound(&self, clock: usize) -> Option<i128> {
-        let idx = clock + 1;
+        let idx = clock.checked_add(1)?;
         if idx >= self.dim || self.is_empty() {
             return None;
         }
-        self.entries[idx].as_finite().and_then(i128::checked_neg)
+        self.entries[idx]
+            .as_finite()
+            .filter(|v| (Bound::MIN_FINITE..=Bound::MAX_FINITE).contains(v))
+            .and_then(i128::checked_neg)
     }
 
     /// Upper bound on 0-based clock `clock` (`x_{clock+1} <= ub`).
     pub fn upper_bound(&self, clock: usize) -> Option<i128> {
-        let idx = clock + 1;
+        let idx = clock.checked_add(1)?;
         if idx >= self.dim || self.is_empty() {
             return None;
         }
-        self.entries[idx * self.dim].as_finite()
+        self.entries[idx * self.dim]
+            .as_finite()
+            .filter(|v| (Bound::MIN_FINITE..=Bound::MAX_FINITE).contains(v))
     }
 
     /// Returns `true` iff 0-based clock `clock` is pinned strictly to `0`.
@@ -3696,13 +4923,17 @@ impl IntDbm {
     }
 
     /// Incrementally enforce `x_a - x_b <= val` (matrix indices `0..dim`) on a
-    /// closed DBM in `O(n^2)` time while preserving canonical closure.
+    /// closed DBM in `O(n^2)` time while preserving canonical closure. Rejects
+    /// out-of-range values or intermediate sums overflowing `[Bound::MIN_FINITE, Bound::MAX_FINITE]`.
     pub fn constrain_diff(&mut self, a: usize, b: usize, val: i128) -> bool {
-        if a >= self.dim || b >= self.dim || self.is_empty() {
+        let Some(v) = Bound::try_finite(val) else {
+            self.mark_empty();
+            return false;
+        };
+        if a >= self.dim || b >= self.dim || self.is_empty() || !self.all_finite_in_range() {
             self.mark_empty();
             return false;
         }
-        let v = Bound::finite(val);
         let d = self.dim;
         if a == b {
             if val < 0 {
@@ -3711,18 +4942,24 @@ impl IntDbm {
             }
             return true;
         }
-        if self.entries[b * d + a].add(v) < Bound::ZERO {
-            self.mark_empty();
-            return false;
-        }
         if v >= self.entries[a * d + b] {
             return true;
+        }
+        match self.entries[b * d + a].checked_add(v) {
+            Some(sum) if sum >= Bound::ZERO => {}
+            _ => {
+                self.mark_empty();
+                return false;
+            }
         }
         self.entries[a * d + b] = v;
         for i in 0..d {
             let ia = self.entries[i * d + a];
             if !ia.is_inf() {
-                let cand = ia.add(v);
+                let Some(cand) = ia.checked_add(v) else {
+                    self.mark_empty();
+                    return false;
+                };
                 let cell = i * d + b;
                 if cand < self.entries[cell] {
                     self.entries[cell] = cand;
@@ -3739,7 +4976,10 @@ impl IntDbm {
                 if bj.is_inf() {
                     continue;
                 }
-                let cand = ib.add(bj);
+                let Some(cand) = ib.checked_add(bj) else {
+                    self.mark_empty();
+                    return false;
+                };
                 let cell = i * d + j;
                 if cand < self.entries[cell] {
                     self.entries[cell] = cand;
@@ -3751,19 +4991,32 @@ impl IntDbm {
 
     /// Enforce `x_{clock} <= val` (0-based clock index).
     pub fn constrain_le(&mut self, clock: usize, val: i128) -> bool {
-        self.constrain_diff(clock + 1, 0, val)
+        let Some(idx) = clock.checked_add(1) else {
+            self.mark_empty();
+            return false;
+        };
+        self.constrain_diff(idx, 0, val)
     }
 
     /// Enforce `x_{clock} >= val` (0-based clock index).
     pub fn constrain_ge(&mut self, clock: usize, val: i128) -> bool {
-        if self.is_empty() || clock + 1 >= self.dim {
+        let Some(idx) = clock.checked_add(1) else {
+            self.mark_empty();
+            return false;
+        };
+        if self.is_empty()
+            || idx >= self.dim
+            || Bound::try_finite(val).is_none()
+            || val.checked_neg().and_then(Bound::try_finite).is_none()
+        {
             self.mark_empty();
             return false;
         }
         let Some(neg) = val.checked_neg() else {
-            return true;
+            self.mark_empty();
+            return false;
         };
-        self.constrain_diff(0, clock + 1, neg)
+        self.constrain_diff(0, idx, neg)
     }
 
     /// Reset 0-based clock `clock` to `0` (`x := x_0`), preserving closure in `O(n)`.
@@ -3822,7 +5075,8 @@ impl IntDbm {
     /// differences `x_i - x_j` stay invariant while `M'[i][0] = M[i][0] + hi`
     /// and `M'[0][i] = M[0][i] - lo`, preserving canonical closure directly.
     pub fn delay_interval(&mut self, lo: i128, hi: Option<i128>) -> bool {
-        if self.is_empty() {
+        if self.is_empty() || !self.all_finite_in_range() {
+            self.mark_empty();
             return false;
         }
         if let Some(h) = hi
@@ -3831,18 +5085,33 @@ impl IntDbm {
             self.mark_empty();
             return false;
         }
+        let Some(hi_b) = (match hi {
+            Some(h) => Bound::try_finite(h),
+            None => Some(Bound::INF),
+        }) else {
+            self.mark_empty();
+            return false;
+        };
+        let Some(neg_lo) = lo.checked_neg().and_then(Bound::try_finite) else {
+            self.mark_empty();
+            return false;
+        };
+        if Bound::try_finite(lo).is_none() {
+            self.mark_empty();
+            return false;
+        }
         let d = self.dim;
-        let hi_b = match hi {
-            Some(h) => Bound::finite(h),
-            None => Bound::INF,
-        };
-        let neg_lo = match lo.checked_neg() {
-            Some(v) => Bound::finite(v),
-            None => Bound::INF,
-        };
         for i in 1..d {
-            self.entries[i * d] = self.entries[i * d].add(hi_b);
-            self.entries[i] = self.entries[i].add(neg_lo);
+            let Some(new_ub) = self.entries[i * d].checked_add(hi_b) else {
+                self.mark_empty();
+                return false;
+            };
+            let Some(new_lb) = self.entries[i].checked_add(neg_lo) else {
+                self.mark_empty();
+                return false;
+            };
+            self.entries[i * d] = new_ub;
+            self.entries[i] = new_lb;
         }
         self.close()
     }
@@ -3890,12 +5159,34 @@ impl IntDbm {
         expired
     }
 
+    fn contains_point(&self, pt: &[i128]) -> bool {
+        let d = self.dim;
+        if pt.len() + 1 != d || !self.all_finite_in_range() {
+            return false;
+        }
+        let coord = |idx: usize| -> i128 { if idx == 0 { 0 } else { pt[idx - 1] } };
+        for i in 0..d {
+            let xi = coord(i);
+            for j in 0..d {
+                if let Some(ub) = self.entries[i * d + j].as_finite() {
+                    let Some(diff) = xi.checked_sub(coord(j)) else {
+                        return false;
+                    };
+                    if diff > ub {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Sample a concrete integer point `x = (x_1, ..., x_n)` in this closed DBM.
     /// Returns the componentwise minimum `x_i = -M[0][i]` whenever all clocks
     /// have finite lower bounds, with exact iterative fixing fallback if any
     /// clock is unbounded below.
     pub fn sample_point(&self) -> Option<Vec<i128>> {
-        if self.is_empty() {
+        if self.is_empty() || !self.all_finite_in_range() {
             return None;
         }
         let n = self.num_clocks();
@@ -3913,10 +5204,13 @@ impl IntDbm {
             }
         }
         if all_lb_finite {
-            return Some(min_pt);
+            return self.contains_point(&min_pt).then_some(min_pt);
         }
 
         let mut work = self.clone();
+        if !work.close() {
+            return None;
+        }
         let mut pt = Vec::with_capacity(n);
         for c in 0..n {
             let val = work
@@ -3928,13 +5222,13 @@ impl IntDbm {
             }
             pt.push(val);
         }
-        Some(pt)
+        self.contains_point(&pt).then_some(pt)
     }
 
     /// Sample the componentwise maximum integer point when all clocks have
     /// finite upper bounds.
     pub fn sample_max_point(&self) -> Option<Vec<i128>> {
-        if self.is_empty() {
+        if self.is_empty() || !self.all_finite_in_range() {
             return None;
         }
         let n = self.num_clocks();
@@ -3942,7 +5236,7 @@ impl IntDbm {
         for c in 0..n {
             pt.push(self.upper_bound(c)?);
         }
-        Some(pt)
+        self.contains_point(&pt).then_some(pt)
     }
 }
 
@@ -5188,10 +6482,8 @@ pub struct MonitorZoneGraph {
     explored_zones: usize,
     inductive_history_verified: bool,
     terminal_outputs: Vec<(usize, u8, Vec<bool>)>,
-    expected_num_nodes: usize,
-    expected_num_clocks: usize,
-    expected_num_dbm_clocks: usize,
-    expected_alphabet_len: usize,
+    expected_program: ClockMonitorProgram,
+    expected_alphabet: Vec<MonitorLetter>,
 }
 
 impl MonitorZoneGraph {
@@ -5212,6 +6504,12 @@ impl MonitorZoneGraph {
     ) -> std::result::Result<Self, String> {
         if program.clock_discipline == ClockDiscipline::Arrival {
             return Err(ClockMonitorReject::OutOfOrderClock.to_string());
+        }
+        if !program_is_well_formed(program) {
+            return Err("ClockMonitorProgram is not well-formed".to_string());
+        }
+        if let Some(reason) = has_uncoupled_lru_registers(program, alphabet) {
+            return Err(reason);
         }
 
         let init_ctrl = program.initial_control_state();
@@ -5392,10 +6690,8 @@ impl MonitorZoneGraph {
             explored_zones,
             inductive_history_verified,
             terminal_outputs,
-            expected_num_nodes: program.nodes.len(),
-            expected_num_clocks: program.clocks.len(),
-            expected_num_dbm_clocks: program.num_dbm_clocks,
-            expected_alphabet_len: alphabet.len(),
+            expected_program: program.clone(),
+            expected_alphabet: alphabet.to_vec(),
         })
     }
 
@@ -5430,10 +6726,10 @@ impl MonitorZoneGraph {
                 explored_zones: 0,
             };
         }
-        if program.nodes.len() != self.expected_num_nodes
-            || program.clocks.len() != self.expected_num_clocks
-            || program.num_dbm_clocks != self.expected_num_dbm_clocks
-            || alphabet.len() != self.expected_alphabet_len
+        if !program_is_well_formed(program)
+            || has_uncoupled_lru_registers(program, alphabet).is_some()
+            || program != &self.expected_program
+            || alphabet != self.expected_alphabet.as_slice()
         {
             return MonitorSearchResult::ResourceCapped {
                 reason: "MonitorZoneGraph does not match supplied program or alphabet".to_string(),
@@ -5594,6 +6890,18 @@ pub fn check_monitor_reachability(
     if program.clock_discipline == ClockDiscipline::Arrival {
         return MonitorSearchResult::ResourceCapped {
             reason: ClockMonitorReject::OutOfOrderClock.to_string(),
+            explored_zones: 0,
+        };
+    }
+    if !program_is_well_formed(program) {
+        return MonitorSearchResult::ResourceCapped {
+            reason: "ClockMonitorProgram is not well-formed".to_string(),
+            explored_zones: 0,
+        };
+    }
+    if let Some(reason) = has_uncoupled_lru_registers(program, alphabet) {
+        return MonitorSearchResult::ResourceCapped {
+            reason,
             explored_zones: 0,
         };
     }
@@ -6055,28 +7363,78 @@ fn solve_macro_iterations(total_delay: u128, l_step: i128, u_step: Option<i128>)
     Some(n)
 }
 
+fn has_uncoupled_lru_registers(
+    program: &ClockMonitorProgram,
+    alphabet: &[MonitorLetter],
+) -> Option<String> {
+    if program.lru_registers.len() <= 1 {
+        return None;
+    }
+    let mut seen_sigs = BTreeSet::new();
+    for reg in &program.lru_registers {
+        let Some((sig_id, path)) = &reg.key_field else {
+            return Some(
+                "multiple untagged LRU distinct registers have uncoupled single-step key choices"
+                    .to_string(),
+            );
+        };
+        if !seen_sigs.insert(*sig_id) {
+            return Some(
+                ClockMonitorReject::UnsupportedSharedLruKeys {
+                    field: format!("sig#{sig_id}.{}", path.join(".")),
+                }
+                .to_string(),
+            );
+        }
+    }
+    if alphabet
+        .iter()
+        .any(|l| l.sig_id.is_none() && l.allowed_vis_masks.iter().any(|&m| m != 0))
+    {
+        return Some(
+            "multiple LRU distinct registers cannot share a visible letter without a signature id"
+                .to_string(),
+        );
+    }
+    None
+}
+
 fn program_is_well_formed(program: &ClockMonitorProgram) -> bool {
-    if program.num_streams > 8
+    if program.num_streams == 0
+        || program.num_streams > 8
         || program.stream_prev_clock.len() != program.num_streams
+        || program.leaf_nodes.len() != program.num_streams
         || program.recency_node_map.len() != program.nodes.len()
         || program.node_cross_stream_used.len() != program.nodes.len()
     {
         return false;
     }
     if program
-        .clocks
+        .leaf_nodes
         .iter()
-        .any(|c| c.dbm_index.is_some_and(|idx| idx >= program.num_dbm_clocks))
+        .any(|m| m.values().any(|&idx| idx >= program.nodes.len()))
     {
         return false;
     }
-    if program
-        .stream_prev_clock
-        .iter()
-        .flatten()
-        .any(|&clk| clk >= program.clocks.len())
-    {
+    if program.clocks.iter().any(|c| {
+        c.stream >= program.num_streams
+            || c.max_finite_window.is_some_and(|w| w == u64::MAX)
+            || c.dbm_index.is_some_and(|idx| idx >= program.num_dbm_clocks)
+    }) {
         return false;
+    }
+
+    let mut used_clocks = vec![false; program.clocks.len()];
+    for (stream, clk_opt) in program.stream_prev_clock.iter().enumerate() {
+        if let Some(clk) = *clk_opt {
+            let Some(meta) = program.clocks.get(clk) else {
+                return false;
+            };
+            if meta.stream != stream || meta.role != ClockRole::StreamPrevious || used_clocks[clk] {
+                return false;
+            }
+            used_clocks[clk] = true;
+        }
     }
     if program
         .recency_node_map
@@ -6086,77 +7444,162 @@ fn program_is_well_formed(program: &ClockMonitorProgram) -> bool {
     {
         return false;
     }
+
+    let mut claim_clock = |clk: usize, stream: usize, role: ClockRole, window: u64| -> bool {
+        let Some(meta) = program.clocks.get(clk) else {
+            return false;
+        };
+        let expected_win = (window < u64::MAX).then_some(window);
+        if used_clocks[clk]
+            || meta.stream != stream
+            || meta.role != role
+            || meta.max_finite_window != expected_win
+        {
+            return false;
+        }
+        used_clocks[clk] = true;
+        true
+    };
+
+    let mut used_prev_bits = vec![false; program.num_prev_bits];
+    let mut used_lru_regs = vec![false; program.lru_registers.len()];
     for (idx, node) in program.nodes.iter().enumerate() {
         let ok = match node {
-            MonitorNode::Const(_) | MonitorNode::Atom { .. } => true,
+            MonitorNode::Const(_) => true,
+            MonitorNode::Atom { atom_id } => *atom_id < program.num_atoms,
             MonitorNode::Not(inner) => *inner < idx,
             MonitorNode::And(left, right) | MonitorNode::Or(left, right) => {
                 *left < idx && *right < idx
             }
             MonitorNode::Formerly {
                 stream,
+                window,
                 body,
                 clock_idx,
-                ..
-            } => *stream < program.num_streams && *body < idx && *clock_idx < program.clocks.len(),
+            } => {
+                *stream < program.num_streams
+                    && *body < idx
+                    && claim_clock(*clock_idx, *stream, ClockRole::Formerly, *window)
+            }
             MonitorNode::Since {
                 stream,
+                window,
                 left,
                 right,
                 clock_idx,
-                ..
             } => {
                 *stream < program.num_streams
                     && *left < idx
                     && *right < idx
-                    && *clock_idx < program.clocks.len()
+                    && claim_clock(*clock_idx, *stream, ClockRole::Since, *window)
             }
             MonitorNode::Previous {
                 stream,
+                window,
                 body,
                 prev_bit_idx,
-                ..
             } => {
-                *stream < program.num_streams
-                    && *body < idx
-                    && *prev_bit_idx < program.num_prev_bits
+                let prev_clk_ok = *stream < program.num_streams
+                    && program.stream_prev_clock[*stream].is_some_and(|clk| {
+                        *window == u64::MAX
+                            || program.clocks[clk]
+                                .max_finite_window
+                                .is_some_and(|w| w >= *window)
+                    });
+                let bit_ok =
+                    *prev_bit_idx < program.num_prev_bits && !used_prev_bits[*prev_bit_idx];
+                if bit_ok {
+                    used_prev_bits[*prev_bit_idx] = true;
+                }
+                prev_clk_ok && *body < idx && bit_ok
             }
             MonitorNode::RecencyCount {
                 stream,
+                window,
                 body,
+                op,
+                threshold,
                 slot_clocks,
-                ..
-            }
-            | MonitorNode::RecencyNonNegSum {
-                stream,
-                body,
-                slot_clocks,
-                ..
             } => {
                 *stream < program.num_streams
                     && *body < idx
+                    && slot_clocks.len() == op.required_slots(*threshold)
                     && slot_clocks.len() <= u8::MAX as usize
-                    && slot_clocks.iter().all(|&c| c < program.clocks.len())
+                    && slot_clocks
+                        .iter()
+                        .all(|&c| claim_clock(c, *stream, ClockRole::RecencySlot, *window))
+            }
+            MonitorNode::RecencyNonNegSum {
+                stream,
+                window,
+                body,
+                op,
+                threshold,
+                weight_atom_id,
+                slot_clocks,
+            } => {
+                *stream < program.num_streams
+                    && *body < idx
+                    && *weight_atom_id < program.num_weight_atoms
+                    && slot_clocks.len() == op.required_slots(*threshold)
+                    && slot_clocks.len() <= u8::MAX as usize
+                    && slot_clocks
+                        .iter()
+                        .all(|&c| claim_clock(c, *stream, ClockRole::RecencySlot, *window))
             }
             MonitorNode::LruDistinct {
                 stream,
+                window,
                 body,
+                key_id_count,
+                op,
+                threshold,
                 slot_clocks,
                 reg_idx,
-                ..
             } => {
+                let reg_ok = program.lru_registers.get(*reg_idx).is_some_and(|reg| {
+                    !used_lru_regs[*reg_idx]
+                        && reg.stream == *stream
+                        && reg.window == *window
+                        && reg.k_slots == slot_clocks.len()
+                        && reg.key_id_count == *key_id_count
+                        && reg.key_id_count < u32::MAX as usize
+                        && reg.slot_clocks == *slot_clocks
+                });
+                if reg_ok {
+                    used_lru_regs[*reg_idx] = true;
+                }
                 *stream < program.num_streams
                     && *body < idx
-                    && *reg_idx < program.lru_registers.len()
+                    && reg_ok
+                    && slot_clocks.len() == op.required_slots(*threshold)
                     && slot_clocks.len() <= u8::MAX as usize
-                    && slot_clocks.iter().all(|&c| c < program.clocks.len())
+                    && slot_clocks
+                        .iter()
+                        .all(|&c| claim_clock(c, *stream, ClockRole::LruSlot, *window))
             }
         };
         if !ok {
             return false;
         }
     }
-    true
+    if used_clocks.iter().any(|&u| !u)
+        || used_prev_bits.iter().any(|&u| !u)
+        || used_lru_regs.iter().any(|&u| !u)
+    {
+        return false;
+    }
+
+    // Recompute private cached tables (`dbm_index`, `num_dbm_clocks`,
+    // `recency_node_map`, `num_recency_nodes`, `node_cross_stream_used`)
+    // to reject tampered deserialized programs.
+    let mut canonical = program.clone();
+    canonical.finalize();
+    canonical.clocks == program.clocks
+        && canonical.num_dbm_clocks == program.num_dbm_clocks
+        && canonical.recency_node_map == program.recency_node_map
+        && canonical.num_recency_nodes == program.num_recency_nodes
+        && canonical.node_cross_stream_used == program.node_cross_stream_used
 }
 
 fn ctrl_is_well_formed(program: &ClockMonitorProgram, ctrl: &MonitorControlState) -> bool {
@@ -6255,6 +7698,9 @@ fn verify_zone_history_closure(
     alphabet: &[MonitorLetter],
     visited_zones: &HashMap<MonitorControlState, Vec<IntDbm>>,
 ) -> Option<Vec<(usize, u8, Vec<bool>)>> {
+    if has_uncoupled_lru_registers(program, alphabet).is_some() {
+        return None;
+    }
     let closed_zones = close_and_validate_zones(program, visited_zones)?;
     let init_ctrl = program.initial_control_state();
     let init_dbm = IntDbm::zero(program.num_dbm_clocks);
@@ -6321,6 +7767,9 @@ pub fn verify_zone_invariant(
     is_terminal_bad: &dyn Fn(usize, u8, &[bool]) -> bool,
     visited_zones: &HashMap<MonitorControlState, Vec<IntDbm>>,
 ) -> bool {
+    if has_uncoupled_lru_registers(program, alphabet).is_some() {
+        return false;
+    }
     let Some(closed_zones) = close_and_validate_zones(program, visited_zones) else {
         return false;
     };
@@ -6503,8 +7952,17 @@ pub fn expand_witness_path(edges: &[ResolvedPathSegment], max_events: usize) -> 
                         id
                     }
                 };
-                if step_key.is_none() {
-                    step_key = Some(chosen_id);
+                match step_key {
+                    None => step_key = Some(chosen_id),
+                    Some(prev) if prev == chosen_id => {}
+                    Some(prev) => {
+                        return ExpandedPath::OverBudget {
+                            total_events,
+                            summary: format!(
+                                "uncoupled multi-LRU step produced conflicting key choices ({prev} vs {chosen_id})"
+                            ),
+                        };
+                    }
                 }
             }
             steps.push(ConcreteTimedStep {
@@ -7778,6 +9236,979 @@ mod tests {
                 (d, c) => panic!("cached zone graph disagreed with direct search: {d:?} vs {c:?}"),
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ap_b_m10_int_dbm_rejects_4d_negative_cycle_overflow_and_sentinel_collisions() {
+        // Positive-sum overflow masking a 4D negative cycle:
+        // 2^126 + 2^126 - 2^126 - (2^126 + 1) = -1.
+        let m = 1i128 << 126;
+        let mut pos_cycle = IntDbm::unconstrained(3);
+        pos_cycle.set(1, 0, Bound::finite(m));
+        pos_cycle.set(2, 1, Bound::finite(m));
+        pos_cycle.set(3, 2, Bound::finite(-m));
+        pos_cycle.set(0, 3, Bound::finite(-(m + 1)));
+        assert!(!pos_cycle.close());
+        assert!(pos_cycle.is_empty());
+        assert_eq!(pos_cycle.sample_point(), None);
+
+        // Negative-sum overflow masking a 4D negative cycle:
+        // -2^126 - 2^126 + 2^126 + (2^126 - 1) = -1.
+        let mut neg_cycle = IntDbm::unconstrained(3);
+        neg_cycle.set(1, 0, Bound::finite(-m));
+        neg_cycle.set(2, 1, Bound::finite(-m));
+        neg_cycle.set(3, 2, Bound::finite(m));
+        neg_cycle.set(0, 3, Bound::finite(m - 1));
+        assert!(!neg_cycle.close());
+        assert!(neg_cycle.is_empty());
+        assert_eq!(neg_cycle.sample_point(), None);
+
+        // Sentinel collisions: `i128::MIN` and `-i128::MAX` must not silently drop bounds.
+        let mut d1 = IntDbm::unconstrained(1);
+        assert!(!d1.constrain_ge(0, i128::MIN));
+        assert!(d1.is_empty());
+
+        let mut d2 = IntDbm::unconstrained(1);
+        assert!(!d2.constrain_ge(0, -i128::MAX));
+        assert!(d2.is_empty());
+
+        let mut d3 = IntDbm::zero(1);
+        assert!(!d3.delay_interval(-i128::MAX, Some(0)));
+        assert!(d3.is_empty());
+
+        let mut raw_min = IntDbm::unconstrained(1);
+        raw_min.set(0, 1, Bound::finite(i128::MIN));
+        assert_eq!(raw_min.lower_bound(0), None);
+        assert_eq!(raw_min.sample_point(), None);
+        assert!(!raw_min.close());
+    }
+
+    #[test]
+    fn ap_b_m10_asymmetric_pin_not_treated_as_partition_key() -> std::result::Result<(), String> {
+        use crate::bundle::CompiledDogwoodBundle;
+        use dogwood_language::{PolicySchema, ServiceSchema};
+
+        let schema = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity Agent { dept: String };
+                entity Account;
+                action "Approve" appliesTo { principal: [Agent], resource: [Account], context: { input: {} } };
+                action "Transfer" appliesTo { principal: [Agent], resource: [Account], context: { input: {} } };
+            }
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        let svc = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    pin dept: String = principal.dept,
+                }
+                "#,
+            )
+            .build()
+            .map_err(|e| e.to_string())?;
+        let pol = r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { temporal { formerly within 10m Demo::Action::"Approve"::request{} } };
+        "#;
+        let cfg = AnalysisConfig::default();
+        let b = CompiledDogwoodBundle::from_source(pol, &svc, &schema, &cfg)
+            .map_err(|e| e.to_string())?;
+        let transfer_env = b
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .ok_or("missing Transfer env")?
+            .env();
+        let univ = EventUniverse::build(&[&b, &b], transfer_env);
+        assert!(!has_foreign_key_background(&univ));
+        // Relativized leaf injects `dept: principal.dept`, which M2 conservatively rejects
+        // because entity-attribute optionality is absent from `EventUniverse`.
+        assert!(matches!(
+            compile_conditions_to_monitor(
+                &[b.executable_leaves(), b.executable_leaves()],
+                &univ,
+                &cfg,
+            ),
+            Err(ClockMonitorReject::DynamicOrUnsupportedConstraint { .. })
+        ));
+        let mut raw_leaf = b.executable_leaves()[0].clone();
+        raw_leaf.condition = dogwood_language::temporal_ast::parse_condition(
+            r#"formerly within 10m Demo::Action::"Approve"::request{}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let raw_slice = std::slice::from_ref(&raw_leaf);
+        let compiled = compile_conditions_to_monitor(&[raw_slice, raw_slice], &univ, &cfg)
+            .map_err(|e| e.to_string())?;
+        assert!(!compiled.has_background_step);
+        let hist_masks: BTreeSet<u8> = compiled
+            .alphabet
+            .iter()
+            .filter(|l| l.can_be_history)
+            .flat_map(|l| l.allowed_vis_masks.iter().copied())
+            .collect();
+        assert_eq!(hist_masks, BTreeSet::from([0b11]));
+        Ok(())
+    }
+
+    #[test]
+    fn ap_b_c1_m2_directional_dual_visibility_masks_and_optional_eq_param()
+    -> std::result::Result<(), String> {
+        let req_path = vec!["input".to_string(), "req".to_string()];
+        let opt_path = vec!["input".to_string(), "opt".to_string()];
+
+        // 1. `Conformance(lhs) ⊂ Conformance(rhs)`: lhs requires `input.req: Long`, rhs optional.
+        let mut fields = BTreeMap::new();
+        fields.insert(req_path.clone(), (TemporalSort::Int, false));
+        let mut sorts = BTreeMap::new();
+        sorts.insert(0, BTreeMap::from([(req_path.clone(), TemporalSort::Int)]));
+        sorts.insert(1, BTreeMap::from([(req_path.clone(), TemporalSort::Int)]));
+        let mut req_lhs_strict = BTreeMap::new();
+        req_lhs_strict.insert(0, BTreeSet::from([req_path.clone()]));
+        req_lhs_strict.insert(1, BTreeSet::new());
+
+        let start_sig = EventSigInfo {
+            id: 0,
+            namespace: vec!["Demo".to_string(), "Action".to_string()],
+            action: "Start".to_string(),
+            kind: "request".to_string(),
+            is_decision: true,
+            fields: fields.clone(),
+            side_valid: vec![true, true],
+            side_pins: vec![Vec::new(), Vec::new()],
+            dynamic_any_fields: BTreeSet::new(),
+            side_required_fields: req_lhs_strict,
+            side_field_sorts: sorts.clone(),
+        };
+        let mut go_fields = BTreeMap::new();
+        go_fields.insert(req_path.clone(), (TemporalSort::Int, true));
+        go_fields.insert(opt_path.clone(), (TemporalSort::Int, false));
+        let mut go_sorts = BTreeMap::new();
+        let go_per_side = BTreeMap::from([
+            (req_path.clone(), TemporalSort::Int),
+            (opt_path.clone(), TemporalSort::Int),
+        ]);
+        go_sorts.insert(0, go_per_side.clone());
+        go_sorts.insert(1, go_per_side);
+        let mut go_req = BTreeMap::new();
+        go_req.insert(0, BTreeSet::from([req_path.clone()]));
+        go_req.insert(1, BTreeSet::from([req_path.clone()]));
+        let go_sig = EventSigInfo {
+            id: 1,
+            namespace: vec!["Demo".to_string(), "Action".to_string()],
+            action: "Go".to_string(),
+            kind: "request".to_string(),
+            is_decision: true,
+            fields: go_fields,
+            side_valid: vec![true, true],
+            side_pins: vec![Vec::new(), Vec::new()],
+            dynamic_any_fields: BTreeSet::new(),
+            side_required_fields: go_req,
+            side_field_sorts: go_sorts,
+        };
+        let univ = EventUniverse {
+            signatures: vec![start_sig.clone(), go_sig.clone()],
+            tracked_fields: BTreeMap::new(),
+            current_decision_sigs: vec![1],
+            side_partition_keys: vec![Vec::new(), Vec::new()],
+            side_unlogged_isolation: vec![false, false],
+            enum_entities: BTreeMap::new(),
+            side_enum_entities: BTreeMap::new(),
+        };
+        // No impossible `0b01` when `Conformance(lhs) ⊂ Conformance(rhs)`.
+        assert_eq!(
+            history_vis_masks_for_sig(
+                &start_sig,
+                &univ,
+                2,
+                &[false, false],
+                &[false, false],
+                false,
+            ),
+            vec![0b10, 0b11]
+        );
+
+        // Reverse inclusion `Conformance(rhs) ⊂ Conformance(lhs)` suppresses `0b10`.
+        let mut start_rhs_strict = start_sig.clone();
+        start_rhs_strict
+            .side_required_fields
+            .insert(0, BTreeSet::new());
+        start_rhs_strict
+            .side_required_fields
+            .insert(1, BTreeSet::from([req_path.clone()]));
+        assert_eq!(
+            history_vis_masks_for_sig(
+                &start_rhs_strict,
+                &univ,
+                2,
+                &[false, false],
+                &[false, false],
+                false,
+            ),
+            vec![0b01, 0b11]
+        );
+
+        // 2. Cross-side required disjoint sorts (`Int` vs `String`) eliminate `0b11`.
+        let mut conflict_sig = start_sig.clone();
+        conflict_sig
+            .side_required_fields
+            .insert(1, BTreeSet::from([req_path.clone()]));
+        conflict_sig.side_field_sorts.insert(
+            1,
+            BTreeMap::from([(req_path.clone(), TemporalSort::String)]),
+        );
+        assert_eq!(
+            history_vis_masks_for_sig(
+                &conflict_sig,
+                &univ,
+                2,
+                &[false, false],
+                &[false, false],
+                false,
+            ),
+            vec![0b01, 0b10]
+        );
+
+        // 3. `FieldChoice::Absent` is never paired with bit 0 (where `input.req` is required).
+        let sp = dummy_span();
+        let mk_leaf = |cond: Condition| ExecutableTemporalLeaf {
+            id: "l0".to_string(),
+            content_hash: "h".to_string(),
+            relativized: false,
+            body_span: 0..1,
+            principal: LeafScopeConstraint::Any,
+            resource: LeafScopeConstraint::Any,
+            target_actions: Vec::new(),
+            horizon_secs: 60,
+            condition: cond,
+        };
+        let pred_wild = dogwood_language::temporal_ast::parse_condition(
+            r#"formerly within 1m Demo::Action::"Start"::request{ input.req: 7 }"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let leaf_wild = mk_leaf(pred_wild);
+        let cfg = AnalysisConfig::default();
+        let compiled = compile_conditions_to_monitor(
+            &[
+                std::slice::from_ref(&leaf_wild),
+                std::slice::from_ref(&leaf_wild),
+            ],
+            &univ,
+            &cfg,
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(
+            compiled
+                .alphabet
+                .iter()
+                .filter(|l| l.sig_id == Some(0))
+                .all(|l| !l.allowed_vis_masks.contains(&0b01))
+        );
+
+        // 4. Divergent terminal decision conformance rejects dual clock monitor conservatively.
+        let mut bad_term_univ = univ.clone();
+        bad_term_univ.current_decision_sigs = vec![0];
+        assert!(matches!(
+            compile_conditions_to_monitor(
+                &[
+                    std::slice::from_ref(&leaf_wild),
+                    std::slice::from_ref(&leaf_wild),
+                ],
+                &bad_term_univ,
+                &cfg,
+            ),
+            Err(ClockMonitorReject::DynamicOrUnsupportedConstraint { .. })
+        ));
+
+        // 5. Optional `EqParam` (`context.input.opt`) is rejected; required `context.input.req` compiles.
+        let opt_cond = Condition {
+            span: sp,
+            kind: ConditionKind::Formerly {
+                within: WithinSpec::Concrete(Interval {
+                    amount: 1,
+                    unit: TimeUnit::Minutes,
+                }),
+                body: Box::new(Condition {
+                    span: sp,
+                    kind: ConditionKind::Predicate(Predicate {
+                        span: sp,
+                        namespace: vec!["Demo".to_string(), "Action".to_string()],
+                        action: "Start".to_string(),
+                        kind: "request".to_string(),
+                        args: vec![NamedArg {
+                            name: "input.req".to_string(),
+                            value: TemporalTerm::ContextField(opt_path),
+                        }],
+                    }),
+                }),
+            },
+        };
+        let req_cond = Condition {
+            span: sp,
+            kind: ConditionKind::Formerly {
+                within: WithinSpec::Concrete(Interval {
+                    amount: 1,
+                    unit: TimeUnit::Minutes,
+                }),
+                body: Box::new(Condition {
+                    span: sp,
+                    kind: ConditionKind::Predicate(Predicate {
+                        span: sp,
+                        namespace: vec!["Demo".to_string(), "Action".to_string()],
+                        action: "Start".to_string(),
+                        kind: "request".to_string(),
+                        args: vec![NamedArg {
+                            name: "input.req".to_string(),
+                            value: TemporalTerm::ContextField(req_path),
+                        }],
+                    }),
+                }),
+            },
+        };
+        assert!(matches!(
+            compile_conditions_to_monitor(&[&[mk_leaf(opt_cond)]], &univ, &cfg),
+            Err(ClockMonitorReject::DynamicOrUnsupportedConstraint { .. })
+        ));
+        assert!(compile_conditions_to_monitor(&[&[mk_leaf(req_cond)]], &univ, &cfg).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn ap_b_m10_zone_graph_fingerprint_program_tables_and_uncoupled_lru() -> TestResult {
+        let mut b = ClockMonitorBuilder::new(1, ClockDiscipline::Nondecreasing)?;
+        let a = b.declare_atom();
+        b.add_letter("A", vec![true], vec![1]);
+        let na = b.atom(a);
+        let _ = b.formerly(0, 10, na)?;
+        let prog = b.build();
+
+        let cfg = MonitorSearchConfig::default();
+        let graph = MonitorZoneGraph::build(&prog, &prog.alphabet, &cfg).expect("valid zone graph");
+
+        // Same array lengths, different window bound -> rejected by `check_terminal`.
+        let mut b2 = ClockMonitorBuilder::new(1, ClockDiscipline::Nondecreasing)?;
+        let a2 = b2.declare_atom();
+        b2.add_letter("A", vec![true], vec![1]);
+        let na2 = b2.atom(a2);
+        let _ = b2.formerly(0, 20, na2)?;
+        let prog2 = b2.build();
+        assert!(matches!(
+            graph.check_terminal(&prog2, &prog2.alphabet, &|_, _, _| false, true),
+            MonitorSearchResult::ResourceCapped { .. }
+        ));
+
+        // Tampered cached table rejected by `program_is_well_formed`.
+        let mut tampered = prog.clone();
+        tampered.node_cross_stream_used[0] = true;
+        assert!(!program_is_well_formed(&tampered));
+
+        // Mismatched untagged LRU rejected by builder; identical untagged pair rejected by zone search.
+        let mut bl = ClockMonitorBuilder::new(1, ClockDiscipline::Nondecreasing)?;
+        let la = bl.declare_atom();
+        bl.add_letter("L", vec![true], vec![1]);
+        let nla = bl.atom(la);
+        let _ = bl.lru_distinct(0, 10, nla, 2, true, ThresholdOp::Ge, 2)?;
+        assert!(matches!(
+            bl.lru_distinct(0, 20, nla, 2, true, ThresholdOp::Ge, 2),
+            Err(ClockMonitorReject::UnsupportedSharedLruKeys { .. })
+        ));
+        let _ = bl.lru_distinct(0, 10, nla, 2, true, ThresholdOp::Eq, 1)?;
+        let uncoupled = bl.build();
+        assert!(MonitorZoneGraph::build(&uncoupled, &uncoupled.alphabet, &cfg).is_err());
+        assert!(matches!(
+            check_monitor_reachability(&uncoupled, &uncoupled.alphabet, &|_, _, _| false, &cfg),
+            MonitorSearchResult::ResourceCapped { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn r2_b_implicit_caller_mirror_and_same_mirror_source_consistency()
+    -> std::result::Result<(), String> {
+        use crate::bundle::CompiledDogwoodBundle;
+        use dogwood_language::{PolicySchema, ServiceSchema};
+
+        let schema = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity User { delegate: User };
+                entity Account;
+                action "Ping" appliesTo { principal: [User], resource: [Account], context: { input: {} } };
+                action "Transfer" appliesTo { principal: [User], resource: [Account], context: { input: {} } };
+            }
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        let svc_lhs = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    callerPrincipal: principalType(A),
+                }
+                event <A>::response {
+                    pin callerPrincipal: principalType(A) = principal.delegate,
+                }
+                "#,
+            )
+            .build()
+            .map_err(|e| e.to_string())?;
+        let svc_rhs = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    callerPrincipal: principalType(A),
+                }
+                event <A>::response {
+                    callerPrincipal: principalType(A),
+                }
+                "#,
+            )
+            .build()
+            .map_err(|e| e.to_string())?;
+        let pol = r#"
+            permit(principal is Demo::User, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { temporal { previous within 10m Demo::Action::"Ping"::request{} } };
+        "#;
+        let cfg = AnalysisConfig::default();
+        let lhs = CompiledDogwoodBundle::from_source(pol, &svc_lhs, &schema, &cfg)
+            .map_err(|e| e.to_string())?;
+        let rhs = CompiledDogwoodBundle::from_source(pol, &svc_rhs, &schema, &cfg)
+            .map_err(|e| e.to_string())?;
+        let transfer_env = lhs
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .ok_or("missing Transfer env")?
+            .env();
+        let univ = EventUniverse::build(&[&lhs, &rhs], transfer_env);
+        let ping_resp = univ
+            .signatures
+            .iter()
+            .find(|s| s.action == "Ping" && s.kind == "response")
+            .ok_or("missing Ping::response sig")?;
+
+        // 1. Explicit `pin callerPrincipal = principal.delegate` on side 0 suppresses the implicit
+        // `MirrorSource::Principal` retained on side 1, preserving `0b01` under Strict and Current.
+        let empty = ComboFieldFacts::default();
+        for mode in [MirrorMode::Strict, MirrorMode::Current] {
+            assert!(!side_conforms_implies_with_present(
+                0, 1, ping_resp, &univ, mode, &empty
+            ));
+            assert_eq!(
+                history_vis_masks_for_sig_with_mirror(
+                    ping_resp,
+                    &univ,
+                    2,
+                    &[false, false],
+                    &[false, false],
+                    false,
+                    mode,
+                    &empty,
+                ),
+                vec![0b01, 0b10, 0b11]
+            );
+            let cp = vec!["callerPrincipal".to_string()];
+            let mut present_cp = ComboFieldFacts::default();
+            present_cp.present.insert(cp.as_slice());
+            assert_eq!(
+                history_vis_masks_for_sig_with_mirror(
+                    ping_resp,
+                    &univ,
+                    2,
+                    &[false, false],
+                    &[false, false],
+                    false,
+                    mode,
+                    &present_cp,
+                ),
+                vec![0b01, 0b11]
+            );
+        }
+        assert_eq!(
+            history_vis_masks_for_sig_with_mirror(
+                ping_resp,
+                &univ,
+                2,
+                &[false, false],
+                &[false, false],
+                false,
+                MirrorMode::Unchecked,
+                &empty,
+            ),
+            vec![0b11]
+        );
+        let compiled_dual = compile_conditions_to_monitor(
+            &[lhs.executable_leaves(), rhs.executable_leaves()],
+            &univ,
+            &cfg,
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(compiled_dual.alphabet.iter().any(|l| {
+            l.sig_id == Some(ping_resp.id)
+                && l.can_be_history
+                && l.allowed_vis_masks.contains(&0b01)
+        }));
+
+        // 2. Historical same-MirrorSource consistency (`pin actor = principal` + unpinned `callerPrincipal`).
+        let svc_alias = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    callerPrincipal: principalType(A),
+                }
+                event <A>::response {
+                    pin actor: principalType(A) = principal,
+                    callerPrincipal: principalType(A),
+                }
+                "#,
+            )
+            .build()
+            .map_err(|e| e.to_string())?;
+        let b_alias = CompiledDogwoodBundle::from_source(pol, &svc_alias, &schema, &cfg)
+            .map_err(|e| e.to_string())?;
+        let alias_env = b_alias
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .ok_or("missing Transfer env in alias bundle")?
+            .env();
+        let univ_alias = EventUniverse::build(&[&b_alias], alias_env);
+        let resp_alias = univ_alias
+            .signatures
+            .iter()
+            .find(|s| s.action == "Ping" && s.kind == "response")
+            .ok_or("missing Ping::response sig in alias bundle")?;
+        let cp_path = vec!["callerPrincipal".to_string()];
+        assert!(field_required_on_side(
+            resp_alias,
+            0,
+            &cp_path,
+            MirrorMode::Strict
+        ));
+        assert!(!field_required_on_side(
+            resp_alias,
+            0,
+            &cp_path,
+            MirrorMode::Current
+        ));
+
+        let sp = dummy_span();
+        let mk_leaf = |args: Vec<NamedArg>| ExecutableTemporalLeaf {
+            id: "l0".to_string(),
+            content_hash: "h".to_string(),
+            relativized: false,
+            body_span: 0..1,
+            principal: LeafScopeConstraint::Any,
+            resource: LeafScopeConstraint::Any,
+            target_actions: Vec::new(),
+            horizon_secs: 60,
+            condition: Condition {
+                span: sp,
+                kind: ConditionKind::Formerly {
+                    within: WithinSpec::Concrete(Interval {
+                        amount: 1,
+                        unit: TimeUnit::Minutes,
+                    }),
+                    body: Box::new(Condition {
+                        span: sp,
+                        kind: ConditionKind::Predicate(Predicate {
+                            span: sp,
+                            namespace: resp_alias.namespace.clone(),
+                            action: "Ping".to_string(),
+                            kind: "response".to_string(),
+                            args,
+                        }),
+                    }),
+                },
+            },
+        };
+        let alice = TemporalTerm::Entity {
+            ty: "Demo::User".to_string(),
+            id: "alice".to_string(),
+        };
+        let bob = TemporalTerm::Entity {
+            ty: "Demo::User".to_string(),
+            id: "bob".to_string(),
+        };
+
+        // Single-field `callerPrincipal` monitor stays valid.
+        let single_cp_leaf = mk_leaf(vec![NamedArg {
+            name: "callerPrincipal".to_string(),
+            value: alice.clone(),
+        }]);
+        assert!(compile_conditions_to_monitor(&[&[single_cp_leaf]], &univ_alias, &cfg).is_ok());
+
+        // Contradictory literals on same MirrorSource are forbidden under Strict, allowed under Current.
+        let contra_leaf = mk_leaf(vec![
+            NamedArg {
+                name: "actor".to_string(),
+                value: alice.clone(),
+            },
+            NamedArg {
+                name: "callerPrincipal".to_string(),
+                value: bob,
+            },
+        ]);
+        let strict_compiled =
+            compile_conditions_to_monitor(&[std::slice::from_ref(&contra_leaf)], &univ_alias, &cfg)
+                .map_err(|e| e.to_string())?;
+        assert!(
+            strict_compiled
+                .alphabet
+                .iter()
+                .filter(|l| l.sig_id == Some(resp_alias.id))
+                .all(|l| l.atoms.iter().all(|&a| !a))
+        );
+        let cur_cfg = AnalysisConfig {
+            mirror: MirrorMode::Current,
+            ..AnalysisConfig::default()
+        };
+        let cur_compiled = compile_conditions_to_monitor(&[&[contra_leaf]], &univ_alias, &cur_cfg)
+            .map_err(|e| e.to_string())?;
+        assert!(
+            cur_compiled
+                .alphabet
+                .iter()
+                .any(|l| l.sig_id == Some(resp_alias.id) && l.atoms.iter().any(|&a| a))
+        );
+
+        // Mixed param + literal on same MirrorSource rejects conservatively under Strict.
+        let mixed_leaf = mk_leaf(vec![
+            NamedArg {
+                name: "actor".to_string(),
+                value: TemporalTerm::ScopeField(vec!["principal".to_string()]),
+            },
+            NamedArg {
+                name: "callerPrincipal".to_string(),
+                value: alice,
+            },
+        ]);
+        assert!(matches!(
+            compile_conditions_to_monitor(&[std::slice::from_ref(&mixed_leaf)], &univ_alias, &cfg),
+            Err(ClockMonitorReject::DynamicOrUnsupportedConstraint { .. })
+        ));
+        assert!(compile_conditions_to_monitor(&[&[mixed_leaf]], &univ_alias, &cur_cfg).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn r2_b_scoped_enum_subset_extra_fields_and_partition_key_subset_masks() {
+        let a_path = vec!["a".to_string()];
+        let extra_path = vec!["extra".to_string()];
+        let role_path = vec!["role".to_string()];
+        let tenant_path = vec!["tenant".to_string()];
+        let user_path = vec!["user".to_string()];
+
+        // 1. Unrelated global enum narrowing must not inject spurious 0b01/0b10 masks.
+        let mut sig_int = EventSigInfo {
+            id: 0,
+            namespace: vec!["Demo".to_string(), "Action".to_string()],
+            action: "Ping".to_string(),
+            kind: "response".to_string(),
+            is_decision: false,
+            fields: BTreeMap::from([(a_path.clone(), (TemporalSort::Int, false))]),
+            side_valid: vec![true, true],
+            side_pins: vec![Vec::new(), Vec::new()],
+            dynamic_any_fields: BTreeSet::new(),
+            side_required_fields: BTreeMap::new(),
+            side_field_sorts: BTreeMap::from([
+                (0, BTreeMap::from([(a_path.clone(), TemporalSort::Int)])),
+                (1, BTreeMap::from([(a_path.clone(), TemporalSort::Int)])),
+            ]),
+        };
+        let mut side_enums = BTreeMap::new();
+        side_enums.insert(
+            0,
+            BTreeMap::from([
+                (
+                    "UnusedRole".to_string(),
+                    vec!["a".to_string(), "b".to_string()],
+                ),
+                ("Role".to_string(), vec!["a".to_string(), "b".to_string()]),
+            ]),
+        );
+        side_enums.insert(
+            1,
+            BTreeMap::from([
+                ("UnusedRole".to_string(), vec!["a".to_string()]),
+                ("Role".to_string(), vec!["a".to_string()]),
+            ]),
+        );
+        let mut univ = EventUniverse {
+            signatures: vec![sig_int.clone()],
+            tracked_fields: BTreeMap::new(),
+            current_decision_sigs: Vec::new(),
+            side_partition_keys: vec![Vec::new(), Vec::new()],
+            side_unlogged_isolation: vec![false, false],
+            enum_entities: BTreeMap::new(),
+            side_enum_entities: side_enums,
+        };
+        assert!(!dual_conformance_differs(&sig_int, &univ));
+        assert_eq!(
+            history_vis_masks_for_sig(&sig_int, &univ, 2, &[false, false], &[false, false], false),
+            vec![0b11]
+        );
+
+        // Referenced enum `Role` keeps `0b01` when unconstrained, drops it on shared literal `Role::"a"` or `Absent`.
+        let role_sort = TemporalSort::Entity {
+            allowed_types: vec!["Role".to_string()],
+        };
+        let mut sig_role = sig_int.clone();
+        sig_role
+            .fields
+            .insert(role_path.clone(), (role_sort.clone(), false));
+        sig_role.side_field_sorts = BTreeMap::from([
+            (
+                0,
+                BTreeMap::from([
+                    (a_path.clone(), TemporalSort::Int),
+                    (role_path.clone(), role_sort.clone()),
+                ]),
+            ),
+            (
+                1,
+                BTreeMap::from([
+                    (a_path.clone(), TemporalSort::Int),
+                    (role_path.clone(), role_sort),
+                ]),
+            ),
+        ]);
+        assert!(dual_conformance_differs(&sig_role, &univ));
+        assert_eq!(
+            history_vis_masks_for_sig(&sig_role, &univ, 2, &[false, false], &[false, false], false),
+            vec![0b01, 0b11]
+        );
+        let lit_a = ScalarLiteral::Entity {
+            ty: "Role".to_string(),
+            id: "a".to_string(),
+        };
+        let mut lit_facts = ComboFieldFacts::default();
+        lit_facts.present.insert(role_path.as_slice());
+        lit_facts.literals.insert(role_path.as_slice(), &lit_a);
+        assert_eq!(
+            history_vis_masks_for_sig_with_mirror(
+                &sig_role,
+                &univ,
+                2,
+                &[false, false],
+                &[false, false],
+                false,
+                MirrorMode::Strict,
+                &lit_facts,
+            ),
+            vec![0b11]
+        );
+        let mut abs_facts = ComboFieldFacts::default();
+        abs_facts.absent.insert(role_path.as_slice());
+        assert_eq!(
+            history_vis_masks_for_sig_with_mirror(
+                &sig_role,
+                &univ,
+                2,
+                &[false, false],
+                &[false, false],
+                false,
+                MirrorMode::Strict,
+                &abs_facts,
+            ),
+            vec![0b11]
+        );
+
+        // 2. Open top-level event conformance: extra optional field on side 0 suppresses `0b01`,
+        // keeps `0b10` when unconstrained (ill-typed extra field fails side 0), drops `0b10` when `Absent`.
+        sig_int.side_field_sorts.insert(
+            0,
+            BTreeMap::from([
+                (a_path.clone(), TemporalSort::Int),
+                (extra_path.clone(), TemporalSort::String),
+            ]),
+        );
+        assert_eq!(
+            history_vis_masks_for_sig(&sig_int, &univ, 2, &[false, false], &[false, false], false),
+            vec![0b10, 0b11]
+        );
+        let mut extra_absent = ComboFieldFacts::default();
+        extra_absent.absent.insert(extra_path.as_slice());
+        assert_eq!(
+            history_vis_masks_for_sig_with_mirror(
+                &sig_int,
+                &univ,
+                2,
+                &[false, false],
+                &[false, false],
+                false,
+                MirrorMode::Strict,
+                &extra_absent,
+            ),
+            vec![0b11]
+        );
+
+        // 3. Strict-subset partition keys: `pk0 ⊂ pk1` eliminates `0b10`; `pk1 ⊂ pk0` eliminates `0b01`.
+        sig_int
+            .side_field_sorts
+            .insert(0, BTreeMap::from([(a_path, TemporalSort::Int)]));
+        univ.side_partition_keys = vec![
+            vec![tenant_path.clone()],
+            vec![tenant_path.clone(), user_path.clone()],
+        ];
+        assert_eq!(
+            history_vis_masks_for_sig(&sig_int, &univ, 2, &[true, true], &[false, false], false),
+            vec![0b00, 0b01, 0b11]
+        );
+        assert_eq!(
+            history_vis_masks_for_sig(&sig_int, &univ, 2, &[true, true], &[true, false], false),
+            vec![0b00, 0b01, 0b10, 0b11]
+        );
+        univ.side_partition_keys = vec![vec![tenant_path.clone(), user_path], vec![tenant_path]];
+        assert_eq!(
+            history_vis_masks_for_sig(&sig_int, &univ, 2, &[true, true], &[false, false], false),
+            vec![0b00, 0b10, 0b11]
+        );
+    }
+
+    #[test]
+    fn r3_finding3_untracked_disjoint_mirror_and_eq_param_pk_subset()
+    -> std::result::Result<(), String> {
+        use crate::bundle::CompiledDogwoodBundle;
+        use dogwood_language::{PolicySchema, ServiceSchema};
+
+        // 3a: untracked implicit `callerPrincipal: Customer` vs tracked `pin actor: Admin = principal`.
+        let schema_3a = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace M3a {
+                entity Admin;
+                entity Customer;
+                action "Ping" appliesTo { principal: [Customer], resource: [Customer] };
+                action "Transfer" appliesTo { principal: [Admin], resource: [Customer] };
+            }
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        let svc_3a = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                event <A>::response {
+                    pin actor: Admin = principal,
+                    callerPrincipal: principalType(A),
+                }
+                decision event <A>::request {
+                    pin actor: Admin = principal,
+                }
+                "#,
+            )
+            .build()
+            .map_err(|e| e.to_string())?;
+        let pol_3a = r#"
+            permit(principal is M3a::Admin, action == M3a::Action::"Transfer", resource is M3a::Customer)
+            when { temporal { formerly within 10m M3a::Action::"Ping"::response{} } };
+        "#;
+        let cfg = AnalysisConfig {
+            engine_mode: crate::EngineMode::Partitioned,
+            ..AnalysisConfig::default()
+        };
+        let b_3a = CompiledDogwoodBundle::from_source(pol_3a, &svc_3a, &schema_3a, &cfg)
+            .map_err(|e| e.to_string())?;
+        let t_env = b_3a
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .ok_or("missing Transfer env")?
+            .env();
+        let u_3a = EventUniverse::build(&[&b_3a], t_env);
+        let ping_id = u_3a
+            .signatures
+            .iter()
+            .find(|s| s.action == "Ping" && s.kind == "response")
+            .ok_or("missing Ping::response")?
+            .id;
+        let compiled_3a = compile_conditions_to_monitor(&[b_3a.executable_leaves()], &u_3a, &cfg)
+            .map_err(|e| e.to_string())?;
+        assert!(
+            compiled_3a
+                .alphabet
+                .iter()
+                .all(|l| l.sig_id != Some(ping_id) || !l.can_be_history),
+            "disjoint untracked callerPrincipal vs pinned actor must exclude Ping::response history letters"
+        );
+
+        // 3b: `pk0 = {callerPrincipal} ⊂ pk1 = {callerPrincipal, callerResource}` with `callerResource = EqParam(resource)`.
+        let schema_3b = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace M3b {
+                entity User;
+                entity Doc;
+                action "Ping" appliesTo { principal: [User], resource: [Doc] };
+                action "Transfer" appliesTo { principal: [User], resource: [Doc] };
+            }
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        let svc_lhs = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                event <A>::response {
+                    pin callerPrincipal: principalType(A) = principal,
+                    callerResource: resourceType(A),
+                }
+                decision event <A>::request {
+                    pin callerPrincipal: principalType(A) = principal,
+                    pin callerResource: resourceType(A) = resource,
+                }
+                "#,
+            )
+            .build()
+            .map_err(|e| e.to_string())?;
+        let svc_rhs = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                event <A>::response {
+                    pin callerPrincipal: principalType(A) = principal,
+                    pin callerResource: resourceType(A) = resource,
+                }
+                decision event <A>::request {
+                    pin callerPrincipal: principalType(A) = principal,
+                    pin callerResource: resourceType(A) = resource,
+                }
+                "#,
+            )
+            .build()
+            .map_err(|e| e.to_string())?;
+        let pol_3b = r#"
+            permit(principal is M3b::User, action == M3b::Action::"Transfer", resource is M3b::Doc)
+            when { temporal { formerly within 10m M3b::Action::"Ping"::response{ callerResource: resource } } };
+        "#;
+        let b_l = CompiledDogwoodBundle::from_source(pol_3b, &svc_lhs, &schema_3b, &cfg)
+            .map_err(|e| e.to_string())?;
+        let b_r = CompiledDogwoodBundle::from_source(pol_3b, &svc_rhs, &schema_3b, &cfg)
+            .map_err(|e| e.to_string())?;
+        let u_3b = EventUniverse::build(&[&b_l, &b_r], b_l.envs()[0].env());
+        let ping_3b = u_3b
+            .signatures
+            .iter()
+            .find(|s| s.action == "Ping" && s.kind == "response")
+            .ok_or("missing Ping::response")?;
+        let cr_path = vec!["callerResource".to_string()];
+        let res_param = FixedParamRef::Scope(vec!["resource".to_string()]);
+        let mut facts = ComboFieldFacts::default();
+        facts.present.insert(cr_path.as_slice());
+        facts.eq_params.insert(cr_path.as_slice(), &res_param);
+        let masks = history_vis_masks_for_sig_with_mirror(
+            ping_3b,
+            &u_3b,
+            2,
+            &[true, true],
+            &[false, false],
+            false,
+            MirrorMode::Strict,
+            &facts,
+        );
+        assert!(
+            !masks.contains(&0b01),
+            "EqParam(resource) covering extra pk1 field must suppress 0b01 mask, got {masks:?}"
+        );
         Ok(())
     }
 }

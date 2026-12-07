@@ -31,7 +31,7 @@ use crate::witness::{DeploymentSchedule, ProviderModelTier};
 const FNV1A_128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const FNV1A_128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
-const STRIPPED_BASE_HEADS: &[&str] = &[
+pub(crate) const STRIPPED_BASE_HEADS: &[&str] = &[
     "reset",
     "reset-assertions",
     "set-logic",
@@ -905,31 +905,41 @@ fn sanitize_base_script(raw: &str) -> Result<CompiledBaseScript> {
     })
 }
 
-fn resolve_anchor_placeholders(text: &str, index: &CedarScriptIndex) -> String {
-    if !text.contains("{{anchor:") {
+pub(crate) fn resolve_anchor_placeholders(text: &str, index: &CedarScriptIndex) -> String {
+    const PREFIX: &str = "{{anchor:";
+    const SUFFIX: &str = "}}";
+    let Some(first) = text.find(PREFIX) else {
         return text.to_string();
-    }
-    let mut out = text.to_string();
-    for (var_id, (smt_name, _)) in &index.vars {
-        let token = format!("{{{{anchor:{var_id}}}}}");
-        if out.contains(&token) {
-            out = out.replace(&token, smt_name);
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut search_from = first;
+    while let Some(rel_start) = text[search_from..].find(PREFIX) {
+        let start = search_from + rel_start;
+        let id_start = start + PREFIX.len();
+        let Some(rel_end) = text[id_start..].find(SUFFIX) else {
+            break;
+        };
+        let end = id_start + rel_end;
+        let var_id = &text[id_start..end];
+        if let Some((smt_name, _)) = index.vars.get(var_id) {
+            out.push_str(&text[cursor..start]);
+            out.push_str(smt_name);
+            cursor = end + SUFFIX.len();
+            search_from = cursor;
+        } else {
+            search_from = id_start;
         }
     }
+    out.push_str(&text[cursor..]);
     out
 }
 
-fn resolve_anchor_placeholders_owned(mut text: String, index: &CedarScriptIndex) -> String {
+fn resolve_anchor_placeholders_owned(text: String, index: &CedarScriptIndex) -> String {
     if !text.contains("{{anchor:") {
         return text;
     }
-    for (var_id, (smt_name, _)) in &index.vars {
-        let token = format!("{{{{anchor:{var_id}}}}}");
-        if text.contains(&token) {
-            text = text.replace(&token, smt_name);
-        }
-    }
-    text
+    resolve_anchor_placeholders(&text, index)
 }
 
 fn normalize_smt_command(raw: String, label: &str) -> Result<String> {
@@ -2442,5 +2452,45 @@ mod tests {
                 .count();
             assert_eq!(lemma_occurrences, 2);
         }
+    }
+
+    #[test]
+    fn resolve_anchor_placeholders_single_pass_handles_hits_misses_and_nested_prefixes() {
+        let mut index = CedarScriptIndex::default();
+        index.vars.insert(
+            "principal".to_string(),
+            ("c_p".to_string(), "E0".to_string()),
+        );
+        index
+            .vars
+            .insert("ctx".to_string(), ("c_ctx".to_string(), "R0".to_string()));
+
+        assert_eq!(
+            resolve_anchor_placeholders("(assert true)", &index),
+            "(assert true)"
+        );
+        assert_eq!(
+            resolve_anchor_placeholders("(assert (= {{anchor:principal}} {{anchor:ctx}}))", &index),
+            "(assert (= c_p c_ctx))"
+        );
+        assert_eq!(
+            resolve_anchor_placeholders("{{anchor:missing}} {{anchor:principal}}", &index),
+            "{{anchor:missing}} c_p"
+        );
+        assert_eq!(
+            resolve_anchor_placeholders("{{anchor:open {{anchor:ctx}} tail", &index),
+            "{{anchor:open c_ctx tail"
+        );
+        assert_eq!(
+            resolve_anchor_placeholders("{{anchor:unclosed", &index),
+            "{{anchor:unclosed"
+        );
+        assert_eq!(
+            resolve_anchor_placeholders_owned(
+                "(= {{anchor:ctx}} {{anchor:ctx}})".to_string(),
+                &index
+            ),
+            "(= c_ctx c_ctx)"
+        );
     }
 }

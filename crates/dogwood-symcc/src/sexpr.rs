@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use cedar_policy_core::validator::types::{Attributes, Type as ValType};
+use cedar_policy_core::validator::types::{Attributes, EntityKind, Type as ValType};
 use cedar_policy_core::validator::{ValidatorEntityTypeKind, ValidatorSchema};
 
 use crate::config::{Error, Result};
@@ -51,8 +51,12 @@ const fn is_valid_smt_unicode_scalar(cp: u32) -> bool {
     cp <= SMT_LIB_MAX_CODE_POINT && (cp < 0xD800 || cp > 0xDFFF)
 }
 
-/// Returns `true` iff `s` contains any Unicode scalar value above `0x2FFFF` that SMT-LIB 2.6/2.7
-/// (`cvc5 1.4.2`) cannot represent via `\u{...}`.
+/// Returns `true` iff `s` contains any Unicode scalar value above `0x2FFFF` (or surrogate) that
+/// SMT-LIB 2.6/2.7 (`cvc5 1.4.2`) cannot represent via `\u{...}`.
+///
+/// Callers building sound SMT axioms or allowlists (such as `PointwiseProviderCache` args/outputs
+/// or `approval_trusted_orgs`) must check this predicate before calling [`encode_smt_string`] or
+/// `smt_str`, which replace unsupported scalars with `U+FFFD` (`\u{fffd}`).
 pub fn has_unsupported_smt_unicode(s: &str) -> bool {
     s.chars().any(|c| !is_valid_smt_unicode_scalar(c as u32))
 }
@@ -424,19 +428,20 @@ pub fn index_cedar_items(items: &[TopLevelItem]) -> CedarScriptIndex {
                 } else if (sort_name.starts_with('R') || sort_name.contains("_R"))
                     && let Some(inner) = comment.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
                 {
+                    let norm_inner = normalize_record_comment_text(inner);
                     let sorts = extract_record_selector_sorts(&list[2]);
-                    let names: Vec<String> = if inner.is_empty() {
+                    let names: Vec<String> = if norm_inner.is_empty() {
                         if sorts.len() == 1 {
                             vec![String::new()]
                         } else {
                             Vec::new()
                         }
                     } else {
-                        inner.split(", ").map(str::to_string).collect()
+                        norm_inner.split(", ").map(str::to_string).collect()
                     };
                     let fields = names.into_iter().zip(sorts).collect();
                     idx.raw_record_comments
-                        .insert(sort_name.to_string(), inner.to_string());
+                        .insert(sort_name.to_string(), norm_inner);
                     idx.record_types_by_sort.insert(
                         sort_name.to_string(),
                         RecordTypeDeclInfo {
@@ -530,11 +535,27 @@ pub fn apply_validator_schema_enums(index: &mut CedarScriptIndex, schema: &Valid
     }
 }
 
+struct SchemaRecordCandidate<'a> {
+    keys: Vec<String>,
+    attr_types: Vec<(bool, &'a ValType)>,
+}
+
+/// 将记录注释与 schema 属性名中的 `\n` / `\r` 统一归一化为空格，
+/// 对齐 `cedar-policy-symcc` `SmtLibScript::comment` 的单行替换行为。
+fn normalize_record_comment_text(s: &str) -> String {
+    s.chars()
+        .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
+        .collect()
+}
+
 /// 用 `ValidatorSchema` 精确回填 `index` 中的枚举实体成员列表与记录属性名。
+///
+/// 归一化属性名中的 `\n` / `\r` 以匹配 `cedar-policy-symcc` 注释输出，
+/// 并在同元数 `", "` 或换行归一化发生碰撞时利用选择器 SMT sort 消解歧义。
 pub fn apply_validator_schema(index: &mut CedarScriptIndex, schema: &ValidatorSchema) {
     apply_validator_schema_enums(index, schema);
 
-    let mut candidates: BTreeMap<(usize, String), Option<Vec<String>>> = BTreeMap::new();
+    let mut candidates: BTreeMap<(usize, String), Vec<SchemaRecordCandidate<'_>>> = BTreeMap::new();
     for ve in schema.entity_types() {
         collect_schema_record_keys(ve.attributes(), &mut candidates);
         if let Some(tag_ty) = ve.tag_type() {
@@ -547,12 +568,48 @@ pub fn apply_validator_schema(index: &mut CedarScriptIndex, schema: &ValidatorSc
         }
     }
 
-    for (sort, rec_info) in &mut index.record_types_by_sort {
+    let mut updates: Vec<(String, Vec<String>)> = Vec::new();
+    for (sort, rec_info) in &index.record_types_by_sort {
         let Some(raw_inner) = index.raw_record_comments.get(sort) else {
             continue;
         };
-        let lookup_key = (rec_info.fields.len(), raw_inner.clone());
-        if let Some(Some(exact_keys)) = candidates.get(&lookup_key) {
+        let lookup_key = (
+            rec_info.fields.len(),
+            normalize_record_comment_text(raw_inner),
+        );
+        let Some(bucket) = candidates.get(&lookup_key) else {
+            continue;
+        };
+        let mut matched_keys: Option<&Vec<String>> = None;
+        let mut ambiguous = false;
+        for cand in bucket {
+            if cand.attr_types.len() != rec_info.fields.len() {
+                continue;
+            }
+            let sorts_ok = cand
+                .attr_types
+                .iter()
+                .zip(rec_info.fields.iter())
+                .all(|((req, ty), (_, fsort))| attr_matches_smt_sort(*req, ty, fsort, index));
+            if !sorts_ok {
+                continue;
+            }
+            match matched_keys {
+                None => matched_keys = Some(&cand.keys),
+                Some(prev) if prev == &cand.keys => {}
+                Some(_) => {
+                    ambiguous = true;
+                    break;
+                }
+            }
+        }
+        if !ambiguous && let Some(exact_keys) = matched_keys {
+            updates.push((sort.clone(), exact_keys.clone()));
+        }
+    }
+
+    for (sort, exact_keys) in updates {
+        if let Some(rec_info) = index.record_types_by_sort.get_mut(&sort) {
             for ((fname, _), exact) in rec_info.fields.iter_mut().zip(exact_keys.iter()) {
                 *fname = exact.clone();
             }
@@ -560,28 +617,31 @@ pub fn apply_validator_schema(index: &mut CedarScriptIndex, schema: &ValidatorSc
     }
 }
 
-fn collect_schema_record_keys(
-    attrs: &Attributes,
-    candidates: &mut BTreeMap<(usize, String), Option<Vec<String>>>,
+fn collect_schema_record_keys<'a>(
+    attrs: &'a Attributes,
+    candidates: &mut BTreeMap<(usize, String), Vec<SchemaRecordCandidate<'a>>>,
 ) {
     let mut keys: Vec<String> = Vec::new();
+    let mut attr_types: Vec<(bool, &'a ValType)> = Vec::new();
     for (k, attr_ty) in attrs.iter() {
         keys.push(k.to_string());
-        collect_schema_valtype_records(attr_ty.attr_type.as_ref(), candidates);
+        let ty = attr_ty.attr_type.as_ref();
+        attr_types.push((attr_ty.is_required(), ty));
+        collect_schema_valtype_records(ty, candidates);
     }
-    let key = (keys.len(), keys.join(", "));
-    if let Some(slot) = candidates.get_mut(&key) {
-        if slot.as_ref() != Some(&keys) {
-            *slot = None;
-        }
-    } else {
-        candidates.insert(key, Some(keys));
+    let key = (keys.len(), normalize_record_comment_text(&keys.join(", ")));
+    let bucket = candidates.entry(key).or_default();
+    if !bucket
+        .iter()
+        .any(|c| c.keys == keys && c.attr_types == attr_types)
+    {
+        bucket.push(SchemaRecordCandidate { keys, attr_types });
     }
 }
 
-fn collect_schema_valtype_records(
-    ty: &ValType,
-    candidates: &mut BTreeMap<(usize, String), Option<Vec<String>>>,
+fn collect_schema_valtype_records<'a>(
+    ty: &'a ValType,
+    candidates: &mut BTreeMap<(usize, String), Vec<SchemaRecordCandidate<'a>>>,
 ) {
     match ty {
         ValType::Record { attrs, .. } => collect_schema_record_keys(attrs, candidates),
@@ -589,6 +649,91 @@ fn collect_schema_valtype_records(
             element_type: Some(elem),
         } => collect_schema_valtype_records(elem.as_ref(), candidates),
         _ => {}
+    }
+}
+
+fn attr_matches_smt_sort(
+    required: bool,
+    ty: &ValType,
+    smt_sort: &str,
+    index: &CedarScriptIndex,
+) -> bool {
+    let trimmed = smt_sort.trim();
+    if required {
+        valtype_matches_smt_sort(ty, trimmed, index)
+    } else if let Some(inner) = trimmed
+        .strip_prefix("(Option ")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        valtype_matches_smt_sort(ty, inner.trim(), index)
+    } else {
+        false
+    }
+}
+
+fn valtype_matches_smt_sort(ty: &ValType, smt_sort: &str, index: &CedarScriptIndex) -> bool {
+    match ty {
+        ValType::Never => false,
+        ValType::Bool(_) => smt_sort == "Bool",
+        ValType::Long => smt_sort == "(_ BitVec 64)",
+        ValType::String => smt_sort == "String",
+        ValType::ExtensionType { name } => match name.basename().as_ref() {
+            "decimal" => smt_sort == "Decimal",
+            "ipaddr" => smt_sort == "IPAddr",
+            "duration" => smt_sort == "Duration",
+            "datetime" => smt_sort == "Datetime",
+            _ => true,
+        },
+        ValType::Entity(EntityKind::Entity(lub)) => {
+            if let Some(info) = index.entity_types_by_sort.get(smt_sort) {
+                lub.get_single_entity()
+                    .is_none_or(|ety| info.cedar_type == ety.to_string())
+            } else {
+                smt_sort.starts_with('E') || smt_sort.contains("_E")
+            }
+        }
+        ValType::Entity(EntityKind::AnyEntity) => {
+            index.entity_types_by_sort.contains_key(smt_sort)
+                || smt_sort.starts_with('E')
+                || smt_sort.contains("_E")
+        }
+        ValType::Set { element_type } => {
+            let Some(inner) = smt_sort
+                .strip_prefix("(Set ")
+                .and_then(|s| s.strip_suffix(')'))
+            else {
+                return false;
+            };
+            element_type
+                .as_deref()
+                .is_none_or(|elem| valtype_matches_smt_sort(elem, inner.trim(), index))
+        }
+        ValType::Record { attrs, .. } => {
+            let Some(rec) = index.record_types_by_sort.get(smt_sort) else {
+                return smt_sort.starts_with('R') || smt_sort.contains("_R");
+            };
+            if rec.fields.len() != attrs.keys().count() {
+                return false;
+            }
+            if let Some(raw) = index.raw_record_comments.get(smt_sort) {
+                let expected = normalize_record_comment_text(
+                    &attrs
+                        .keys()
+                        .map(|k| k.as_str())
+                        .collect::<Vec<&str>>()
+                        .join(", "),
+                );
+                if normalize_record_comment_text(raw) != expected {
+                    return false;
+                }
+            }
+            attrs
+                .iter()
+                .zip(rec.fields.iter())
+                .all(|((_, a), (_, fs))| {
+                    attr_matches_smt_sort(a.is_required(), a.attr_type.as_ref(), fs, index)
+                })
+        }
     }
 }
 
@@ -1037,6 +1182,113 @@ mod tests {
             vec![
                 ("a, b".to_string(), "(_ BitVec 64)".to_string()),
                 ("c".to_string(), "String".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn m8_record_comment_newline_normalization_and_sort_disambiguation() {
+        let raw_smt = concat!(
+            "; {line1 line2, tag}\n",
+            "(declare-datatype R0 ((R0 (R0_a0 (_ BitVec 64)) (R0_a1 String))))\n",
+            "; {a\r b}\n",
+            "(declare-datatype R1 ((R1 (R1_a0 Bool))))\n",
+            "; {a, b, c}\n",
+            "(declare-datatype R10 ((R10 (R10_a0 (_ BitVec 64)) (R10_a1 String))))\n",
+            "; {a, b, c}\n",
+            "(declare-datatype R11 ((R11 (R11_a0 Bool) (R11_a1 String))))\n",
+            "; {p, q, r}\n",
+            "(declare-datatype R12 ((R12 (R12_a0 (Option String)) (R12_a1 String))))\n",
+            "; {p, q, r}\n",
+            "(declare-datatype R13 ((R13 (R13_a0 String) (R13_a1 (Option String)))))\n",
+            "; {x, y, z}\n",
+            "(declare-datatype R14 ((R14 (R14_a0 String) (R14_a1 String))))\n",
+        );
+        let schema_src = r#"
+            namespace Demo {
+                entity WithNewline = {
+                    "line1\nline2": Long,
+                    tag: String,
+                };
+                entity WithCrLf = {
+                    "a\r\nb": Bool,
+                };
+                entity First = {
+                    "a, b": Long,
+                    c: String,
+                };
+                entity Second = {
+                    a: Bool,
+                    "b, c": String,
+                };
+                entity OptFirst = {
+                    "p, q"?: String,
+                    r: String,
+                };
+                entity OptSecond = {
+                    p: String,
+                    "q, r"?: String,
+                };
+                entity Amb1 = {
+                    "x, y": String,
+                    z: String,
+                };
+                entity Amb2 = {
+                    x: String,
+                    "y, z": String,
+                };
+            }
+        "#;
+        let items = parse_smt_items(raw_smt).expect("parse SMT items");
+        let (schema, _) =
+            cedar_policy::Schema::from_cedarschema_str(schema_src).expect("parse Cedar schema");
+        let idx = index_cedar_items_with_schema(&items, schema.as_ref());
+
+        assert_eq!(
+            idx.record_types_by_sort["R0"].fields,
+            vec![
+                ("line1\nline2".to_string(), "(_ BitVec 64)".to_string()),
+                ("tag".to_string(), "String".to_string()),
+            ]
+        );
+        assert_eq!(
+            idx.record_types_by_sort["R1"].fields,
+            vec![("a\r\nb".to_string(), "Bool".to_string())]
+        );
+        assert_eq!(
+            idx.record_types_by_sort["R10"].fields,
+            vec![
+                ("a, b".to_string(), "(_ BitVec 64)".to_string()),
+                ("c".to_string(), "String".to_string()),
+            ]
+        );
+        assert_eq!(
+            idx.record_types_by_sort["R11"].fields,
+            vec![
+                ("a".to_string(), "Bool".to_string()),
+                ("b, c".to_string(), "String".to_string()),
+            ]
+        );
+        assert_eq!(
+            idx.record_types_by_sort["R12"].fields,
+            vec![
+                ("p, q".to_string(), "(Option String)".to_string()),
+                ("r".to_string(), "String".to_string()),
+            ]
+        );
+        assert_eq!(
+            idx.record_types_by_sort["R13"].fields,
+            vec![
+                ("p".to_string(), "String".to_string()),
+                ("q, r".to_string(), "(Option String)".to_string()),
+            ]
+        );
+        // Truly identical arity, normalized comment, and selector sorts stay ambiguous (not guessed).
+        assert_eq!(
+            idx.record_types_by_sort["R14"].fields,
+            vec![
+                ("x".to_string(), "String".to_string()),
+                ("y".to_string(), "String".to_string()),
             ]
         );
     }

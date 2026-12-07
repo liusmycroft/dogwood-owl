@@ -47,9 +47,14 @@ pub const RHAI_MAX_MAP_SIZE: usize = 4_096;
 /// `RHAI_MAX_OPERATIONS` without loops or recursion).
 pub const MAX_COMPILED_EXPR_NODES: usize = 4_096;
 
-/// Maximum recursive-descent parser nesting depth (matches `rhai 1.27.0` debug
-/// `MAX_FUNCTION_EXPR_DEPTH`).
+/// Maximum recursive-descent parser nesting depth, matching `rhai 1.27.0`'s
+/// `default_limits::MAX_FUNCTION_EXPR_DEPTH` (`16` in debug builds, `32` in release builds).
+#[cfg(debug_assertions)]
 const MAX_PARSE_DEPTH: usize = 16;
+/// Maximum recursive-descent parser nesting depth, matching `rhai 1.27.0`'s
+/// `default_limits::MAX_FUNCTION_EXPR_DEPTH` (`16` in debug builds, `32` in release builds).
+#[cfg(not(debug_assertions))]
+const MAX_PARSE_DEPTH: usize = 32;
 
 /// Maximum Unicode scalar value representable in SMT-LIB 2.6 / `cvc5 1.4.2` string literals.
 const SMT_MAX_UNICODE_SCALAR: u32 = 0x2_FFFF;
@@ -183,6 +188,7 @@ pub fn compute_script_identity(
     h.write_u64(RHAI_MAX_STRING_SIZE as u64);
     h.write_u64(RHAI_MAX_ARRAY_SIZE as u64);
     h.write_u64(RHAI_MAX_MAP_SIZE as u64);
+    h.write_u64(u64::from(cfg!(debug_assertions)));
     h.write_u64(MAX_PARSE_DEPTH as u64);
     h.write_str(provider_name);
     h.write_str(script);
@@ -1699,12 +1705,13 @@ impl Parser {
                 return Err("block evaluates to unit `()`, which is not supported".to_string());
             }
 
-            // `let x = init; rest`
+            // `let x = init; rest` (`rhai 1.27.0`: `parse_stmt` + `parse_let` + `parse_expr`).
             if self.peek() == Some(&Token::Let) {
                 self.advance();
                 let name = self.expect_ident()?;
                 self.expect_token(&Token::Eq)?;
                 let init = self.with_saved_depth(|this| {
+                    this.enter()?;
                     this.enter()?;
                     this.parse_expr()
                 })?;
@@ -1741,8 +1748,12 @@ impl Parser {
             }
 
             // Statement-position `{ ... }` block (self-terminated in Rhai 1.27; never rewind past `}`).
+            // `rhai 1.27.0`: `parse_stmt` calls `level_up()` before entering `parse_block` (`level_up()`).
             if self.peek() == Some(&Token::LBrace) {
-                let (blk, blk_flow) = self.parse_block(allow_return)?;
+                let (blk, blk_flow) = self.with_saved_depth(|this| {
+                    this.enter()?;
+                    this.parse_block(allow_return)
+                })?;
                 let has_semi = if self.peek() == Some(&Token::Semi) {
                     self.advance();
                     true
@@ -1783,8 +1794,10 @@ impl Parser {
             }
 
             // `if cond { ... } [else ...]` inside a block (self-terminated in Rhai 1.27; never rewind past `}`).
+            // `rhai 1.27.0`: `parse_stmt` calls `level_up()` before entering `parse_if` (`level_up()`).
             if self.peek() == Some(&Token::If) {
                 let (cond, then_br, then_flow, else_opt) = self.with_saved_depth(|this| {
+                    this.enter()?;
                     this.enter()?;
                     this.advance();
                     let cond = this.parse_if_cond()?;
@@ -1879,10 +1892,14 @@ impl Parser {
             }
 
             // Plain expression (either mutable reassignment -> reject, expression statement, or tail).
+            // `rhai 1.27.0`: `parse_stmt` calls `level_up()` before entering `parse_expr_stmt` -> `parse_expr`.
             if matches!(self.peek(), Some(Token::Ident(_))) && self.peek_at(1) == Some(&Token::Eq) {
                 return Err("mutable variable assignment `=` is not supported".to_string());
             }
-            let expr = self.parse_expr()?;
+            let expr = self.with_saved_depth(|this| {
+                this.enter()?;
+                this.parse_expr()
+            })?;
             if self.peek() == Some(&Token::Eq) {
                 return Err("mutable assignment `=` is not supported".to_string());
             }
@@ -2083,9 +2100,9 @@ impl Parser {
                             self.pos.checked_sub(1).and_then(|p| self.tokens.get(p)),
                             Some(Token::RBrace | Token::RParen)
                         );
-                        if !adjacent_to_prev {
-                            self.with_saved_depth(Self::enter)?;
-                        }
+                        // Conservatively count `parse_unary`'s `level_up()` even when `-` is
+                        // adjacent to digits (matches `Token::UnaryMinus` in `rhai 1.27.0`).
+                        self.with_saved_depth(Self::enter)?;
                         let min_mag = (i64::MIN as i128).unsigned_abs();
                         if mag == min_mag {
                             if !adjacent_to_prev {
@@ -2141,17 +2158,22 @@ impl Parser {
                 self.advance();
                 let mut args = Vec::new();
                 if self.peek() != Some(&Token::RParen) {
-                    loop {
-                        args.push(self.parse_expr()?);
-                        if self.peek() == Some(&Token::Comma) {
-                            self.advance();
-                            if self.peek() == Some(&Token::RParen) {
+                    // `rhai 1.27.0`: `parse_fn_call` calls `level_up()` for non-empty argument lists.
+                    self.with_saved_depth(|this| {
+                        this.enter()?;
+                        loop {
+                            args.push(this.parse_expr()?);
+                            if this.peek() == Some(&Token::Comma) {
+                                this.advance();
+                                if this.peek() == Some(&Token::RParen) {
+                                    break;
+                                }
+                            } else {
                                 break;
                             }
-                        } else {
-                            break;
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
                 self.expect_token(&Token::RParen)?;
                 self.bump_node()?;
@@ -2215,10 +2237,16 @@ impl Parser {
                 Ok(inner)
             }
             Some(Token::LBrace) => {
-                let (blk, _) = self.parse_block(false)?;
+                // `rhai 1.27.0`: `parse_primary` calls `level_up()` before `parse_block` (`level_up()`).
+                let (blk, _) = self.with_saved_depth(|this| {
+                    this.enter()?;
+                    this.parse_block(false)
+                })?;
                 Ok(blk)
             }
             Some(Token::If) => self.with_saved_depth(|this| {
+                // `rhai 1.27.0`: `parse_primary` calls `level_up()` before `parse_if` (`level_up()`).
+                this.enter()?;
                 this.enter()?;
                 this.advance();
                 let cond = this.parse_if_cond()?;
@@ -2606,7 +2634,7 @@ pub fn try_emit_rhai_fn_bv64_smt(
             _ => return None,
         }
     }
-    let (val_smt, err_smt) = emit_bv64_expr(&compiled.body, &env, em, tag)?;
+    let (val_smt, err_smt) = emit_bv64_expr(&compiled.body, &mut env, em, tag)?;
     Some(CompiledRhaiSmt {
         val_smt,
         err_smt,
@@ -2614,9 +2642,20 @@ pub fn try_emit_rhai_fn_bv64_smt(
     })
 }
 
+fn restore_env_binding<V>(env: &mut BTreeMap<String, V>, name: &str, prev: Option<V>) {
+    match prev {
+        Some(old) => {
+            env.insert(name.to_string(), old);
+        }
+        None => {
+            env.remove(name);
+        }
+    }
+}
+
 fn emit_bv64_expr(
     expr: &RhaiExpr,
-    env: &BTreeMap<String, (String, RhaiTy)>,
+    env: &mut BTreeMap<String, (String, RhaiTy)>,
     em: &mut SmtEmitter,
     tag: &str,
 ) -> Option<(String, String)> {
@@ -2812,9 +2851,10 @@ fn emit_bv64_expr(
             name, init, body, ..
         } => {
             let (iv, ie) = emit_bv64_expr(init, env, em, tag)?;
-            let mut next_env = env.clone();
-            next_env.insert(name.clone(), (iv, init.ty()));
-            let (bv, be) = emit_bv64_expr(body, &next_env, em, tag)?;
+            let prev = env.insert(name.clone(), (iv, init.ty()));
+            let body_res = emit_bv64_expr(body, env, em, tag);
+            restore_env_binding(env, name, prev);
+            let (bv, be) = body_res?;
             let err = em.define_fun(&format!("{tag}_blerr"), "Bool", &smt_or_many(&[&ie, &be]));
             Some((bv, err))
         }
@@ -2853,7 +2893,7 @@ pub fn emit_rhai_fn_smt(
             err: "true".to_string(),
         }
     } else {
-        emit_expr_smt(&compiled.body, &env, em, tag)
+        emit_expr_smt(&compiled.body, &mut env, em, tag)
     };
 
     let err_smt = em.define_fun(&format!("{tag}_err"), "Bool", &pair.err);
@@ -2985,7 +3025,7 @@ fn ite_smt_arg(
 
 fn emit_expr_smt(
     expr: &RhaiExpr,
-    env: &BTreeMap<String, RhaiSmtArg>,
+    env: &mut BTreeMap<String, RhaiSmtArg>,
     em: &mut SmtEmitter,
     tag: &str,
 ) -> SmtPair {
@@ -3338,9 +3378,9 @@ fn emit_expr_smt(
             name, init, body, ..
         } => {
             let iv = emit_expr_smt(init, env, em, tag);
-            let mut next_env = env.clone();
-            next_env.insert(name.clone(), iv.val);
-            let bv = emit_expr_smt(body, &next_env, em, tag);
+            let prev = env.insert(name.clone(), iv.val);
+            let bv = emit_expr_smt(body, env, em, tag);
+            restore_env_binding(env, name, prev);
             let err = em.define_fun(
                 &format!("{tag}_lete"),
                 "Bool",
@@ -3487,7 +3527,7 @@ pub fn eval_rhai_ir_concrete(
         }
         env.insert(pname.clone(), val.clone());
     }
-    eval_expr_concrete(&compiled.body, &env)
+    eval_expr_concrete(&compiled.body, &mut env)
 }
 
 fn concrete_val_matches_ty(val: &RhaiConcreteVal, ty: &RhaiTy) -> bool {
@@ -3507,7 +3547,7 @@ fn concrete_val_matches_ty(val: &RhaiConcreteVal, ty: &RhaiTy) -> bool {
 
 fn eval_expr_concrete(
     expr: &RhaiExpr,
-    env: &BTreeMap<String, RhaiConcreteVal>,
+    env: &mut BTreeMap<String, RhaiConcreteVal>,
 ) -> std::result::Result<RhaiConcreteVal, String> {
     match expr {
         RhaiExpr::IntLit(n) => Ok(RhaiConcreteVal::Int(*n)),
@@ -3632,9 +3672,10 @@ fn eval_expr_concrete(
             name, init, body, ..
         } => {
             let iv = eval_expr_concrete(init, env)?;
-            let mut next = env.clone();
-            next.insert(name.clone(), iv);
-            eval_expr_concrete(body, &next)
+            let prev = env.insert(name.clone(), iv);
+            let res = eval_expr_concrete(body, env);
+            restore_env_binding(env, name, prev);
+            res
         }
         RhaiExpr::FieldAccess { base, field, .. } => match eval_expr_concrete(base, env)? {
             RhaiConcreteVal::Record(fields) => fields
@@ -3846,9 +3887,15 @@ mod tests {
 
         // 2. Conservative depth limit catches iterative binary/postfix chains (`level_up()`).
         let chain_16 = format!("fn evaluate(x) {{ x{} }}", " + 0".repeat(16));
+        #[cfg(debug_assertions)]
         assert!(matches!(
             compile_rhai_fn("P", &chain_16, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
             RhaiCompileOutcome::Fallback { .. }
+        ));
+        #[cfg(not(debug_assertions))]
+        assert!(matches!(
+            compile_rhai_fn("P", &chain_16, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
+            RhaiCompileOutcome::Compiled(_)
         ));
         let chain_32 = format!("fn evaluate(x) {{ x{} }}", " + 0".repeat(32));
         assert!(matches!(
@@ -3860,9 +3907,15 @@ mod tests {
             " * 1".repeat(8),
             " + 0".repeat(8)
         );
+        #[cfg(debug_assertions)]
         assert!(matches!(
             compile_rhai_fn("P", &mixed_chain, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
             RhaiCompileOutcome::Fallback { .. }
+        ));
+        #[cfg(not(debug_assertions))]
+        assert!(matches!(
+            compile_rhai_fn("P", &mixed_chain, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
+            RhaiCompileOutcome::Compiled(_)
         ));
         assert!(matches!(
             compile_rhai_fn(
@@ -3920,5 +3973,127 @@ mod tests {
             compile_rhai_fn("P", &huge_lets, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
             RhaiCompileOutcome::Fallback { .. }
         ));
+    }
+
+    #[test]
+    fn m1_depth_matches_rhai_127_and_let_env_restores_in_place() {
+        let chain_12 = format!("fn evaluate(x) {{ x{} }}", " + 0".repeat(12));
+        let chain_13 = format!("fn evaluate(x) {{ x{} }}", " + 0".repeat(13));
+        let chain_29 = format!("fn evaluate(x) {{ x{} }}", " + 0".repeat(29));
+        let if_4_arith = "fn evaluate(x) { if x > 0 { if x > 1 { if x > 2 { if x > 3 { x + 1 } else { 0 } } else { 0 } } else { 0 } } else { 0 } }";
+        let if_4_return_expr = "fn evaluate(x) { return if x > 0 { if x > 1 { if x > 2 { if x > 3 { 1 } else { 0 } } else { 0 } } else { 0 } } else { 0 }; }";
+        let if_4_let_expr = "fn evaluate(x) { let r = if x > 0 { if x > 1 { if x > 2 { if x > 3 { 1 } else { 0 } } else { 0 } } else { 0 } } else { 0 }; r }";
+        let if_5_lit = "fn evaluate(x) { if x > 0 { if x > 1 { if x > 2 { if x > 3 { if x > 4 { 1 } else { 0 } } else { 0 } } else { 0 } } else { 0 } } else { 0 } }";
+        let blocks_6 = format!("fn evaluate(x) {{ {}x{} }}", "{".repeat(6), "}".repeat(6));
+        let blocks_7 = format!("fn evaluate(x) {{ {}x{} }}", "{".repeat(7), "}".repeat(7));
+        let blocks_13 = format!("fn evaluate(x) {{ {}x{} }}", "{".repeat(13), "}".repeat(13));
+        let blocks_15 = format!("fn evaluate(x) {{ {}x{} }}", "{".repeat(15), "}".repeat(15));
+
+        assert!(matches!(
+            compile_rhai_fn("P", &chain_12, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
+            RhaiCompileOutcome::Compiled(_)
+        ));
+        assert!(matches!(
+            compile_rhai_fn("P", &blocks_6, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
+            RhaiCompileOutcome::Compiled(_)
+        ));
+        assert!(matches!(
+            compile_rhai_fn("P", &chain_29, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
+            RhaiCompileOutcome::Fallback { .. }
+        ));
+        assert!(matches!(
+            compile_rhai_fn("P", &blocks_15, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
+            RhaiCompileOutcome::Fallback { .. }
+        ));
+
+        #[cfg(debug_assertions)]
+        for rejected in [
+            chain_13.as_str(),
+            if_4_arith,
+            if_4_return_expr,
+            if_4_let_expr,
+            if_5_lit,
+            blocks_7.as_str(),
+            blocks_13.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    compile_rhai_fn("P", rejected, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
+                    RhaiCompileOutcome::Fallback { .. }
+                ),
+                "expected debug Fallback for `{rejected}`"
+            );
+        }
+
+        #[cfg(not(debug_assertions))]
+        for accepted in [
+            chain_13.as_str(),
+            if_4_arith,
+            if_4_return_expr,
+            if_4_let_expr,
+            if_5_lit,
+            blocks_7.as_str(),
+            blocks_13.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    compile_rhai_fn("P", accepted, "evaluate", &[RhaiTy::Int], &RhaiTy::Int),
+                    RhaiCompileOutcome::Compiled(_)
+                ),
+                "expected release Compiled for `{accepted}`"
+            );
+        }
+
+        // In-place `Let` env save/restore preserves shadowed outer bindings across concrete, Int SMT, and BV64 SMT.
+        let shadow_src = "fn evaluate(x) { let y = { let x = 100 / x; x }; x + y }";
+        let RhaiCompileOutcome::Compiled(shadow_fn) =
+            compile_rhai_fn("P", shadow_src, "evaluate", &[RhaiTy::Int], &RhaiTy::Int)
+        else {
+            panic!("expected shadow script to compile");
+        };
+        assert_eq!(
+            eval_rhai_ir_concrete(&shadow_fn, &[RhaiConcreteVal::Int(4)]),
+            Ok(RhaiConcreteVal::Int(29))
+        );
+        let mut em_int = SmtEmitter::new(31);
+        let _int_out = emit_rhai_fn_smt(
+            &shadow_fn,
+            &[RhaiSmtArg::Int("iv_x".to_string())],
+            &mut em_int,
+            "sh",
+        );
+        assert!(
+            em_int
+                .lines
+                .iter()
+                .any(|l| l.contains("(+ iv_x ") && !l.contains("(+ iv_x iv_x)"))
+        );
+        let mut em_bv = SmtEmitter::new(32);
+        let bv_out = try_emit_rhai_fn_bv64_smt(
+            &shadow_fn,
+            &[RhaiSmtArg::Int("bv_x".to_string())],
+            &mut em_bv,
+            "sbv",
+        );
+        assert!(bv_out.is_some());
+        assert!(em_bv.lines.iter().any(|l| {
+            l.contains("(bvadd ((_ sign_extend 1) bv_x) ")
+                && !l.contains("((_ sign_extend 1) bv_x) ((_ sign_extend 1) bv_x)")
+        }));
+
+        // Sequential `let` chain evaluates cleanly without cloning `env` at each node.
+        let seq_lets = format!(
+            "fn evaluate(x) {{ let v = x; {}v }}",
+            "let v = v + 1; ".repeat(200)
+        );
+        let RhaiCompileOutcome::Compiled(seq_fn) =
+            compile_rhai_fn("P", &seq_lets, "evaluate", &[RhaiTy::Int], &RhaiTy::Int)
+        else {
+            panic!("expected sequential let chain to compile");
+        };
+        assert_eq!(
+            eval_rhai_ir_concrete(&seq_fn, &[RhaiConcreteVal::Int(7)]),
+            Ok(RhaiConcreteVal::Int(207))
+        );
     }
 }

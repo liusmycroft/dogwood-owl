@@ -1,15 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use cedar_policy::{Effect, Policy, RequestEnv};
 use cedar_policy_core::ast::{
     EntityReference, Expr, ExprKind, Policy as CorePolicy, PrincipalOrResourceConstraint, Var,
 };
+use cedar_policy_core::validator::types::{Attributes, EntityKind, OpenTag, Type as ValType};
+use cedar_policy_core::validator::{ValidatorEntityTypeKind, ValidatorSchema};
 use cedar_policy_symcc::op::Op;
 use cedar_policy_symcc::term::{Term, TermVar};
 use cedar_policy_symcc::term_type::TermType;
 use cedar_policy_symcc::{always_denies_asserts, term_factory};
-use dogwood_language::{Arg as ProviderArg, Implementation, ProviderField, Value};
+use dogwood_language::{
+    Arg as ProviderArg, EventFieldType, EventPin, EventPinRoot, Implementation, ProviderField,
+    Value,
+};
 use smol_str::SmolStr;
 
 use crate::bundle::{CompiledDogwoodBundle, CompiledEnvBundle};
@@ -17,7 +23,10 @@ use crate::classifier::{
     BoundCertificate, LeafPolarity, all_leaves_bipolar, effective_symbolic_domain,
     scan_bundle_leaf_polarities,
 };
-use crate::config::{AnalysisConfig, Error, RequestEnvSummary, Result};
+use crate::config::{
+    AnalysisConfig, EngineMode, Error, MirrorMode, QueryDomain, RequestEnvSummary, Result,
+    Tier2Config,
+};
 use crate::encoder::bapa_distinct::{
     BapaDistinctPlan, BapaEncodedMeta, analyze_bapa_distinct_leaves, encode_bapa_distinct,
 };
@@ -34,10 +43,11 @@ use crate::encoder::tier2::{Tier2EncodedMeta, encode_tier2_flat_multiplicity};
 use crate::encoder::tier3::{Tier3EncodedMeta, encode_tier3_bounded};
 use crate::encoder::{
     CedarAnchorPlan, CedarBridge, EventSigInfo, EventUniverse, ProviderCallBinding, SmtEmitter,
-    TemporalSort, assert_provider_bindings_no_error, build_cedar_anchor_plan,
-    bundle_env_has_fallible_non_opt_provider, bundle_env_provider_tier,
-    emit_dual_side_cedar_bridge, emit_provider_constraints, emit_shared_entity_store_bridge,
-    smt_and_many, smt_or_many, smt_str, sym_dom_eq, sym_opt_dom_eq,
+    SymEventSlot, TemporalSort, assert_provider_bindings_no_error, build_cedar_anchor_plan,
+    bundle_env_has_fallible_non_opt_provider, bundle_env_provider_tier, declare_event_slot,
+    emit_dual_side_cedar_bridge, emit_provider_constraints, find_action_context_attrs,
+    lookup_action_context_valtype, mirror_eq_expr, side_event_ok, smt_and_many, smt_or_many,
+    smt_str, sym_dom_eq, sym_opt_dom_eq,
 };
 use crate::session::{
     CompiledBaseScript, CoreScopeKey, CoreValidity, EnvIncrementalSession, IncrementalCheckResult,
@@ -46,7 +56,7 @@ use crate::session::{
 };
 use crate::sexpr::{
     CedarScriptIndex, TopLevelItem, collect_literal_entities_from_items, entity_literal_smt,
-    index_cedar_items_with_schema, rename_cedar_block,
+    has_unsupported_smt_unicode, index_cedar_items_with_schema, rename_cedar_block,
 };
 use crate::solver::{
     Cvc5ProcessConfig, DOGWOOD_ANCHOR_PREFIX, JoinedProxySolver, ProxyCheckResult, SmtFrame,
@@ -60,11 +70,13 @@ use crate::tier::{
 use crate::witness::{
     DecisionKind, DecodedCedarState, DeploymentSchedule, MaterializedTrace, ProviderArgPath,
     ProviderModelTier, ReplaySideSpec, ReplayVerifier, TraceWitness, decode_cedar_state,
-    decode_smt_int, extract_monitor_leaf_hints, lookup_entity_attr_path, lookup_nested_path,
+    decode_smt_int, evaluate_bool_terms_on_concrete_env, extract_monitor_leaf_hints,
+    is_hoisted_context_attr, is_provider_eval_error, lookup_entity_attr_path, lookup_nested_path,
     make_over_budget_witness, materialize_bapa_to_events, materialize_clock_monitor_to_events,
-    materialize_pure_cedar_event, materialize_tier2_or_budget, materialize_tier3_trace,
-    normalize_provider_arg_path, terminal_letter_matches_cedar,
-    verify_target_terms_on_concrete_env,
+    materialize_pure_cedar_event, materialize_pure_cedar_event_with_slot,
+    materialize_tier2_or_budget, materialize_tier3_trace,
+    materialize_tier3_trace_with_isolated_hist_entities, normalize_provider_arg_path,
+    terminal_letter_matches_cedar_with_mirror, verify_target_terms_on_concrete_env,
 };
 
 /// 单调时钟监视器 CEGAR 叶赋值枚举上限，防止病态 `2^q` 组合爆炸；超限时安全回退 Tier-3 有界展开。
@@ -362,6 +374,7 @@ fn dual_effective_relation_assert(
     lhs_dec_smt: &str,
     rhs_dec_smt: &str,
     bindings: &[ProviderCallBinding],
+    terminal_event_ok: Option<(&str, &str)>,
 ) -> String {
     let side_err = |side: usize| -> String {
         let errs: Vec<&str> = bindings
@@ -374,21 +387,973 @@ fn dual_effective_relation_assert(
     };
     let lhs_err = side_err(0);
     let rhs_err = side_err(1);
-    let eff_lhs = if lhs_err == "false" {
-        lhs_dec_smt.to_string()
-    } else {
-        smt_and_many(&[lhs_dec_smt, &format!("(not {lhs_err})")])
-    };
-    let eff_rhs = if rhs_err == "false" {
-        rhs_dec_smt.to_string()
-    } else {
-        smt_and_many(&[rhs_dec_smt, &format!("(not {rhs_err})")])
-    };
+    let mut lhs_parts = vec![lhs_dec_smt.to_string()];
+    if lhs_err != "false" {
+        lhs_parts.push(format!("(not {lhs_err})"));
+    }
+    if let Some((lhs_ok, _)) = terminal_event_ok
+        && lhs_ok != "true"
+    {
+        lhs_parts.push(lhs_ok.to_string());
+    }
+    let mut rhs_parts = vec![rhs_dec_smt.to_string()];
+    if rhs_err != "false" {
+        rhs_parts.push(format!("(not {rhs_err})"));
+    }
+    if let Some((_, rhs_ok)) = terminal_event_ok
+        && rhs_ok != "true"
+    {
+        rhs_parts.push(rhs_ok.to_string());
+    }
+    let lhs_refs: Vec<&str> = lhs_parts.iter().map(String::as_str).collect();
+    let rhs_refs: Vec<&str> = rhs_parts.iter().map(String::as_str).collect();
+    let eff_lhs = smt_and_many(&lhs_refs);
+    let eff_rhs = smt_and_many(&rhs_refs);
     match kind {
         ComparisonKind::Implies => format!("(and {eff_lhs} (not {eff_rhs}))"),
         ComparisonKind::Equivalent => format!("(not (= {eff_lhs} {eff_rhs}))"),
         ComparisonKind::Disjoint => format!("(and {eff_lhs} {eff_rhs})"),
     }
+}
+
+fn pin_root_rank(root: EventPinRoot) -> u8 {
+    match root {
+        EventPinRoot::Scope => 0,
+        EventPinRoot::Context => 1,
+    }
+}
+
+fn temporal_sorts_equiv(a: &TemporalSort, b: &TemporalSort) -> bool {
+    match (a, b) {
+        (
+            TemporalSort::Entity { allowed_types: ta },
+            TemporalSort::Entity { allowed_types: tb },
+        ) => {
+            let sa: BTreeSet<&str> = ta.iter().map(String::as_str).collect();
+            let sb: BTreeSet<&str> = tb.iter().map(String::as_str).collect();
+            sa == sb
+        }
+        _ => a == b,
+    }
+}
+
+fn normalize_side_enums(
+    universe: &EventUniverse,
+    side_idx: usize,
+) -> BTreeMap<&str, BTreeSet<&str>> {
+    universe
+        .side_enum_entities
+        .get(&side_idx)
+        .into_iter()
+        .flat_map(|m| m.iter())
+        .map(|(k, v)| (k.as_str(), v.iter().map(String::as_str).collect()))
+        .collect()
+}
+
+fn differing_enum_entity_types(universe: &EventUniverse) -> BTreeSet<String> {
+    let e0 = normalize_side_enums(universe, 0);
+    let e1 = normalize_side_enums(universe, 1);
+    let mut keys: BTreeSet<&str> = BTreeSet::new();
+    keys.extend(e0.keys().copied());
+    keys.extend(e1.keys().copied());
+    keys.into_iter()
+        .filter(|k| e0.get(k) != e1.get(k))
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn find_bundle_sig(
+    bundle: &CompiledDogwoodBundle,
+    ns: &[String],
+    action: &str,
+    kind: &str,
+) -> Option<dogwood_language::EventSignature> {
+    bundle
+        .lowered()
+        .event_signatures()
+        .find(|s| s.namespace() == ns && s.action() == action && s.kind() == kind)
+}
+
+fn resolve_entity_type_in_schema(
+    raw: &str,
+    action_ns: &[String],
+    vs: &ValidatorSchema,
+) -> Option<String> {
+    // Matches `dogwood_language::conformance::resolve_entity_type`:
+    // check action home namespace first, then the raw name.
+    let home = &action_ns[..action_ns.len().saturating_sub(1)];
+    let qualified = if home.is_empty() {
+        raw.to_string()
+    } else {
+        format!("{}::{raw}", home.join("::"))
+    };
+    [qualified, raw.to_string()].into_iter().find(|candidate| {
+        vs.entity_types()
+            .any(|e| e.name().to_string() == *candidate)
+    })
+}
+
+fn attributes_equiv(aa: &Attributes, ab: &Attributes, skip_hoisted: bool) -> bool {
+    let count_a = aa
+        .iter()
+        .filter(|(k, _)| !skip_hoisted || !is_hoisted_context_attr(k.as_str()))
+        .count();
+    let count_b = ab
+        .iter()
+        .filter(|(k, _)| !skip_hoisted || !is_hoisted_context_attr(k.as_str()))
+        .count();
+    count_a == count_b
+        && aa
+            .iter()
+            .filter(|(k, _)| !skip_hoisted || !is_hoisted_context_attr(k.as_str()))
+            .all(|(k, attr_a)| {
+                ab.get_attr(k.as_str()).is_some_and(|attr_b| {
+                    attr_a.is_required() == attr_b.is_required()
+                        && valtypes_equiv(attr_a.attr_type.as_ref(), attr_b.attr_type.as_ref())
+                })
+            })
+}
+
+fn valtypes_equiv(a: &ValType, b: &ValType) -> bool {
+    match (a, b) {
+        (ValType::Never, ValType::Never)
+        | (ValType::Bool(_), ValType::Bool(_))
+        | (ValType::Long, ValType::Long)
+        | (ValType::String, ValType::String) => true,
+        (ValType::Set { element_type: ea }, ValType::Set { element_type: eb }) => match (ea, eb) {
+            (Some(ia), Some(ib)) => valtypes_equiv(ia.as_ref(), ib.as_ref()),
+            (None, None) => true,
+            _ => false,
+        },
+        (ValType::Entity(EntityKind::AnyEntity), ValType::Entity(EntityKind::AnyEntity)) => true,
+        (ValType::Entity(EntityKind::Entity(la)), ValType::Entity(EntityKind::Entity(lb))) => {
+            match (la.get_single_entity(), lb.get_single_entity()) {
+                (Some(ea), Some(eb)) => ea.to_string() == eb.to_string(),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        (
+            ValType::Record {
+                attrs: aa,
+                open_attributes: oa,
+            },
+            ValType::Record {
+                attrs: ab,
+                open_attributes: ob,
+            },
+        ) => {
+            (*oa == OpenTag::OpenAttributes) == (*ob == OpenTag::OpenAttributes)
+                && attributes_equiv(aa, ab, false)
+        }
+        (ValType::ExtensionType { name: na }, ValType::ExtensionType { name: nb }) => {
+            na.basename() == nb.basename()
+        }
+        _ => false,
+    }
+}
+
+fn valtype_mentions_any_entity(vt: &ValType, targets: &BTreeSet<String>) -> bool {
+    match vt {
+        ValType::Entity(EntityKind::AnyEntity) => !targets.is_empty(),
+        ValType::Entity(EntityKind::Entity(lub)) => match lub.get_single_entity() {
+            Some(ety) => targets.contains(&ety.to_string()),
+            None => !targets.is_empty(),
+        },
+        ValType::Set {
+            element_type: Some(inner),
+        } => valtype_mentions_any_entity(inner.as_ref(), targets),
+        ValType::Set { element_type: None } => !targets.is_empty(),
+        ValType::Record { attrs, .. } => attrs
+            .iter()
+            .any(|(_, a)| valtype_mentions_any_entity(a.attr_type.as_ref(), targets)),
+        _ => false,
+    }
+}
+
+fn is_action_context_path_required(
+    vs: &ValidatorSchema,
+    ns: &[String],
+    action: &str,
+    path: &[String],
+) -> bool {
+    let Some(mut attrs) = find_action_context_attrs(vs, ns, action) else {
+        return false;
+    };
+    let Some((last, init)) = path.split_last() else {
+        return false;
+    };
+    for seg in init {
+        let Some(a) = attrs.get_attr(seg) else {
+            return false;
+        };
+        if !a.is_required() {
+            return false;
+        }
+        match a.attr_type.as_ref() {
+            ValType::Record { attrs: inner, .. } => attrs = inner,
+            _ => return false,
+        }
+    }
+    attrs.get_attr(last).is_some_and(|a| a.is_required())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedConformanceType {
+    Bool,
+    Long,
+    String,
+    Decimal,
+    Extension(String),
+    Set(Box<ResolvedConformanceType>),
+    Record {
+        attrs: BTreeMap<String, (ResolvedConformanceType, bool)>,
+        open: bool,
+    },
+    Entity(BTreeSet<String>),
+    AnyEntity,
+    Any,
+    Never,
+}
+
+impl ResolvedConformanceType {
+    fn from_valtype(vt: &ValType) -> Self {
+        match vt {
+            ValType::Never => Self::Never,
+            ValType::Bool(_) => Self::Bool,
+            ValType::Long => Self::Long,
+            ValType::String => Self::String,
+            ValType::Set {
+                element_type: Some(inner),
+            } => Self::Set(Box::new(Self::from_valtype(inner.as_ref()))),
+            ValType::Set { element_type: None } => Self::Set(Box::new(Self::Any)),
+            ValType::Entity(EntityKind::AnyEntity) => Self::AnyEntity,
+            ValType::Entity(EntityKind::Entity(lub)) => match lub.get_single_entity() {
+                Some(ety) => Self::Entity(BTreeSet::from([ety.to_string()])),
+                None => Self::AnyEntity,
+            },
+            ValType::Record {
+                attrs,
+                open_attributes,
+            } => Self::Record {
+                attrs: attrs
+                    .iter()
+                    .map(|(k, a)| {
+                        (
+                            k.to_string(),
+                            (Self::from_valtype(a.attr_type.as_ref()), a.is_required()),
+                        )
+                    })
+                    .collect(),
+                open: *open_attributes == OpenTag::OpenAttributes,
+            },
+            ValType::ExtensionType { name } => match name.basename().as_ref() {
+                "decimal" => Self::Decimal,
+                other => Self::Extension(other.to_string()),
+            },
+        }
+    }
+
+    fn from_text(text: &str, ns: &[String], vs: &ValidatorSchema) -> Self {
+        let t = text.trim();
+        match t {
+            "String" => Self::String,
+            "Long" => Self::Long,
+            "Bool" | "Boolean" => Self::Bool,
+            "decimal" => Self::Decimal,
+            "ipaddr" | "datetime" | "duration" => Self::Extension(t.to_string()),
+            _ => {
+                if let Some(inner) = t
+                    .strip_prefix("Set")
+                    .map(str::trim)
+                    .and_then(|rest| rest.strip_prefix('<'))
+                    .and_then(|rest| rest.strip_suffix('>'))
+                {
+                    return Self::Set(Box::new(Self::from_text(inner, ns, vs)));
+                }
+                match resolve_entity_type_in_schema(t, ns, vs) {
+                    Some(name) => Self::Entity(BTreeSet::from([name])),
+                    None => Self::Any,
+                }
+            }
+        }
+    }
+
+    fn from_bundle_field(
+        bundle: &CompiledDogwoodBundle,
+        sig: &EventSigInfo,
+        path: &[String],
+    ) -> Option<(Self, bool)> {
+        let bsig = find_bundle_sig(bundle, &sig.namespace, &sig.action, &sig.kind)?;
+        let field = bsig.fields().find(|f| f.path() == path)?;
+        let vs = bundle.augmented_schema().as_ref();
+        let spliced = matches!(path.first().map(String::as_str), Some("input" | "output"));
+        if spliced
+            && let Some(vt) = lookup_action_context_valtype(vs, &sig.namespace, &sig.action, path)
+        {
+            let req = is_action_context_path_required(vs, &sig.namespace, &sig.action, path);
+            return Some((Self::from_valtype(vt), req));
+        }
+        let ty = match field.field_type() {
+            EventFieldType::Cedar(text) => Self::from_text(text, &sig.namespace, vs),
+            EventFieldType::EntityTypes(names) => Self::Entity(
+                names
+                    .iter()
+                    .filter_map(|n| resolve_entity_type_in_schema(n, &sig.namespace, vs))
+                    .collect(),
+            ),
+        };
+        Some((ty, false))
+    }
+}
+
+fn enum_choices_disjoint_in_schemas(
+    ety: &str,
+    lhs_vs: &ValidatorSchema,
+    rhs_vs: &ValidatorSchema,
+) -> bool {
+    let get_choices = |vs: &ValidatorSchema| -> Option<BTreeSet<String>> {
+        let ve = vs.entity_types().find(|e| e.name().to_string() == ety)?;
+        match &ve.kind {
+            ValidatorEntityTypeKind::Enum(choices) => {
+                let set: BTreeSet<String> = choices
+                    .iter()
+                    .map(|c| AsRef::<str>::as_ref(c).to_string())
+                    .collect();
+                (!set.is_empty()).then_some(set)
+            }
+            _ => None,
+        }
+    };
+    let (Some(c0), Some(c1)) = (get_choices(lhs_vs), get_choices(rhs_vs)) else {
+        return false;
+    };
+    c0.is_disjoint(&c1)
+}
+
+fn resolved_types_mutually_exclusive(
+    a: &ResolvedConformanceType,
+    b: &ResolvedConformanceType,
+    lhs_vs: &ValidatorSchema,
+    rhs_vs: &ValidatorSchema,
+) -> bool {
+    use ResolvedConformanceType as RCT;
+    match (a, b) {
+        (RCT::Any, _) | (_, RCT::Any) | (RCT::Never, _) | (_, RCT::Never) => false,
+        (RCT::Bool, RCT::Bool)
+        | (RCT::Long, RCT::Long)
+        | (RCT::String, RCT::String)
+        | (RCT::Decimal, RCT::Decimal)
+        | (RCT::Set(_), RCT::Set(_))
+        | (RCT::Record { .. }, RCT::Record { .. })
+        | (RCT::AnyEntity, RCT::AnyEntity)
+        | (RCT::AnyEntity, RCT::Entity(_))
+        | (RCT::Entity(_), RCT::AnyEntity)
+        | (RCT::Record { .. }, RCT::Extension(_))
+        | (RCT::Extension(_), RCT::Record { .. }) => false,
+        (RCT::Extension(ea), RCT::Extension(eb)) => ea != eb,
+        (RCT::Entity(sa), RCT::Entity(sb)) => {
+            if sa.is_empty() || sb.is_empty() {
+                return false;
+            }
+            let common: Vec<&str> = sa.intersection(sb).map(String::as_str).collect();
+            if common.is_empty() {
+                return true;
+            }
+            common
+                .iter()
+                .all(|ety| enum_choices_disjoint_in_schemas(ety, lhs_vs, rhs_vs))
+        }
+        _ => true,
+    }
+}
+
+fn shared_pins_for_dual_sig(sig: &EventSigInfo) -> Vec<&EventPin> {
+    let v0 = sig.side_valid.first().copied().unwrap_or(false);
+    let v1 = sig.side_valid.get(1).copied().unwrap_or(false);
+    if !v0 || !v1 {
+        return Vec::new();
+    }
+    let (Some(p0), Some(p1)) = (sig.side_pins.first(), sig.side_pins.get(1)) else {
+        return Vec::new();
+    };
+    p0.iter()
+        .filter(|a| {
+            p1.iter().any(|b| {
+                a.field_path() == b.field_path()
+                    && a.root() == b.root()
+                    && a.target_path() == b.target_path()
+            })
+        })
+        .collect()
+}
+
+fn shared_context_pin_target_differs(
+    lhs: &CompiledDogwoodBundle,
+    rhs: &CompiledDogwoodBundle,
+    sig: &EventSigInfo,
+    pin: &EventPin,
+) -> bool {
+    if pin.root() != EventPinRoot::Context {
+        return false;
+    }
+    let lvs = lhs.augmented_schema().as_ref();
+    let rvs = rhs.augmented_schema().as_ref();
+    let lvt = lookup_action_context_valtype(lvs, &sig.namespace, &sig.action, pin.target_path());
+    let rvt = lookup_action_context_valtype(rvs, &sig.namespace, &sig.action, pin.target_path());
+    match (lvt, rvt) {
+        (Some(la), Some(rb)) => {
+            !valtypes_equiv(la, rb)
+                || is_action_context_path_required(
+                    lvs,
+                    &sig.namespace,
+                    &sig.action,
+                    pin.target_path(),
+                ) != is_action_context_path_required(
+                    rvs,
+                    &sig.namespace,
+                    &sig.action,
+                    pin.target_path(),
+                )
+        }
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+    }
+}
+
+fn dual_divergent_shared_pin_reason(
+    lhs: &CompiledDogwoodBundle,
+    rhs: &CompiledDogwoodBundle,
+    universe: &EventUniverse,
+    mirror: MirrorMode,
+) -> Option<String> {
+    if mirror == MirrorMode::Unchecked {
+        return None;
+    }
+    let diff_enums = differing_enum_entity_types(universe);
+    let lvs = lhs.augmented_schema().as_ref();
+    let rvs = rhs.augmented_schema().as_ref();
+    for &sig_id in &universe.current_decision_sigs {
+        let Some(sig) = universe.signatures.get(sig_id) else {
+            continue;
+        };
+        for pin in shared_pins_for_dual_sig(sig) {
+            if pin.root() != EventPinRoot::Context {
+                continue;
+            }
+            if shared_context_pin_target_differs(lhs, rhs, sig, pin) {
+                return Some(format!(
+                    "共享对称 pin `{} = context.{}` 在双侧动作上下文 Schema 中存在缺失、必填性或类型差异",
+                    pin.field_path().join("."),
+                    pin.target_path().join("."),
+                ));
+            }
+            if !diff_enums.is_empty()
+                && (lookup_action_context_valtype(
+                    lvs,
+                    &sig.namespace,
+                    &sig.action,
+                    pin.target_path(),
+                )
+                .is_some_and(|vt| valtype_mentions_any_entity(vt, &diff_enums))
+                    || lookup_action_context_valtype(
+                        rvs,
+                        &sig.namespace,
+                        &sig.action,
+                        pin.target_path(),
+                    )
+                    .is_some_and(|vt| valtype_mentions_any_entity(vt, &diff_enums)))
+            {
+                return Some(format!(
+                    "共享对称 pin `{} = context.{}` 引用了双侧成员集合不同的枚举实体类型",
+                    pin.field_path().join("."),
+                    pin.target_path().join("."),
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn dynamic_field_differs_between_bundles(
+    lhs: &CompiledDogwoodBundle,
+    rhs: &CompiledDogwoodBundle,
+    sig: &EventSigInfo,
+    path: &[String],
+    enums_differ: bool,
+) -> bool {
+    if enums_differ {
+        return true;
+    }
+    let lvs = lhs.augmented_schema().as_ref();
+    let rvs = rhs.augmented_schema().as_ref();
+    if matches!(path.first().map(String::as_str), Some("input" | "output")) {
+        let lvt = lookup_action_context_valtype(lvs, &sig.namespace, &sig.action, path);
+        let rvt = lookup_action_context_valtype(rvs, &sig.namespace, &sig.action, path);
+        match (lvt, rvt) {
+            (Some(la), Some(rb)) => {
+                return !valtypes_equiv(la, rb)
+                    || is_action_context_path_required(lvs, &sig.namespace, &sig.action, path)
+                        != is_action_context_path_required(rvs, &sig.namespace, &sig.action, path);
+            }
+            (Some(_), None) | (None, Some(_)) => return true,
+            (None, None) => {}
+        }
+    }
+    for pin in shared_pins_for_dual_sig(sig) {
+        if pin.field_path() == path && shared_context_pin_target_differs(lhs, rhs, sig, pin) {
+            return true;
+        }
+    }
+    let lf = ResolvedConformanceType::from_bundle_field(lhs, sig, path);
+    let rf = ResolvedConformanceType::from_bundle_field(rhs, sig, path);
+    lf != rf
+}
+
+fn collect_cross_side_decision_diff_fields(
+    lhs: &CompiledDogwoodBundle,
+    rhs: &CompiledDogwoodBundle,
+    universe: &EventUniverse,
+    out: &mut BTreeSet<Vec<String>>,
+) {
+    let diff_enums = differing_enum_entity_types(universe);
+    let enums_differ = !diff_enums.is_empty();
+    for &sig_id in &universe.current_decision_sigs {
+        let Some(sig) = universe.signatures.get(sig_id) else {
+            continue;
+        };
+        let r0 = sig.side_required_fields.get(&0);
+        let r1 = sig.side_required_fields.get(&1);
+        for p in r0.into_iter().flat_map(|s| s.iter()) {
+            if !r1.is_some_and(|s| s.contains(p)) {
+                out.insert(p.clone());
+            }
+        }
+        for p in r1.into_iter().flat_map(|s| s.iter()) {
+            if !r0.is_some_and(|s| s.contains(p)) {
+                out.insert(p.clone());
+            }
+        }
+        let s0 = sig.side_field_sorts.get(&0);
+        let s1 = sig.side_field_sorts.get(&1);
+        let mut all_paths: BTreeSet<&Vec<String>> = BTreeSet::new();
+        all_paths.extend(s0.into_iter().flat_map(|m| m.keys()));
+        all_paths.extend(s1.into_iter().flat_map(|m| m.keys()));
+        for p in all_paths {
+            let differs = match (s0.and_then(|m| m.get(p)), s1.and_then(|m| m.get(p))) {
+                (Some(a), Some(b)) => !temporal_sorts_equiv(a, b),
+                (None, None) => false,
+                _ => true,
+            };
+            if differs
+                || (matches!(p.first().map(String::as_str), Some("input" | "output"))
+                    && dynamic_field_differs_between_bundles(lhs, rhs, sig, p, false))
+            {
+                out.insert(p.clone());
+            }
+        }
+        for pin in shared_pins_for_dual_sig(sig) {
+            if shared_context_pin_target_differs(lhs, rhs, sig, pin) {
+                out.insert(pin.field_path().to_vec());
+            }
+        }
+        for dyn_p in &sig.dynamic_any_fields {
+            if dynamic_field_differs_between_bundles(lhs, rhs, sig, dyn_p, enums_differ) {
+                out.insert(dyn_p.clone());
+            }
+        }
+        if enums_differ {
+            for (p, (sort, _)) in &sig.fields {
+                if let TemporalSort::Entity { allowed_types } = sort
+                    && (allowed_types.is_empty()
+                        || allowed_types.iter().any(|t| diff_enums.contains(t)))
+                {
+                    out.insert(p.clone());
+                }
+            }
+        }
+    }
+}
+
+fn dual_decision_event_conformance_differs(
+    lhs: Option<&CompiledDogwoodBundle>,
+    rhs: Option<&CompiledDogwoodBundle>,
+    universe: &EventUniverse,
+) -> bool {
+    let diff_enums = differing_enum_entity_types(universe);
+    let enums_differ = !diff_enums.is_empty();
+    for &sig_id in &universe.current_decision_sigs {
+        let Some(sig) = universe.signatures.get(sig_id) else {
+            continue;
+        };
+        let v0 = sig.side_valid.first().copied().unwrap_or(false);
+        let v1 = sig.side_valid.get(1).copied().unwrap_or(false);
+        if !v0 || !v1 {
+            return true;
+        }
+        let r0: BTreeSet<&Vec<String>> = sig
+            .side_required_fields
+            .get(&0)
+            .into_iter()
+            .flat_map(|s| s.iter())
+            .collect();
+        let r1: BTreeSet<&Vec<String>> = sig
+            .side_required_fields
+            .get(&1)
+            .into_iter()
+            .flat_map(|s| s.iter())
+            .collect();
+        if r0 != r1 {
+            return true;
+        }
+        let s0 = sig.side_field_sorts.get(&0);
+        let s1 = sig.side_field_sorts.get(&1);
+        let mut all_paths: BTreeSet<&Vec<String>> = BTreeSet::new();
+        all_paths.extend(s0.into_iter().flat_map(|m| m.keys()));
+        all_paths.extend(s1.into_iter().flat_map(|m| m.keys()));
+        for p in all_paths {
+            match (s0.and_then(|m| m.get(p)), s1.and_then(|m| m.get(p))) {
+                (Some(a), Some(b)) if temporal_sorts_equiv(a, b) => {}
+                (None, None) => {}
+                _ => return true,
+            }
+            if matches!(p.first().map(String::as_str), Some("input" | "output"))
+                && let (Some(lb), Some(rb)) = (lhs, rhs)
+                && dynamic_field_differs_between_bundles(lb, rb, sig, p, false)
+            {
+                return true;
+            }
+        }
+        let norm_pins = |idx: usize| -> BTreeSet<(&[String], u8, &[String])> {
+            sig.side_pins
+                .get(idx)
+                .into_iter()
+                .flat_map(|pins| pins.iter())
+                .map(|p| (p.field_path(), pin_root_rank(p.root()), p.target_path()))
+                .collect()
+        };
+        if norm_pins(0) != norm_pins(1) {
+            return true;
+        }
+        let shared_ctx_pins: Vec<&EventPin> = shared_pins_for_dual_sig(sig)
+            .into_iter()
+            .filter(|p| p.root() == EventPinRoot::Context)
+            .collect();
+        if !shared_ctx_pins.is_empty() {
+            match (lhs, rhs) {
+                (Some(lb), Some(rb)) => {
+                    if shared_ctx_pins
+                        .iter()
+                        .any(|pin| shared_context_pin_target_differs(lb, rb, sig, pin))
+                    {
+                        return true;
+                    }
+                }
+                _ => return true,
+            }
+        }
+        if !sig.dynamic_any_fields.is_empty() {
+            match (lhs, rhs) {
+                (Some(lb), Some(rb)) => {
+                    if sig.dynamic_any_fields.iter().any(|p| {
+                        dynamic_field_differs_between_bundles(lb, rb, sig, p, enums_differ)
+                    }) {
+                        return true;
+                    }
+                }
+                _ => return true,
+            }
+        }
+        if enums_differ {
+            let hits_diff_enum = |sort: &TemporalSort| {
+                matches!(
+                    sort,
+                    TemporalSort::Entity { allowed_types }
+                        if allowed_types.is_empty()
+                            || allowed_types.iter().any(|t| diff_enums.contains(t))
+                )
+            };
+            if sig.fields.values().any(|(sort, _)| hits_diff_enum(sort))
+                || sig
+                    .side_field_sorts
+                    .values()
+                    .any(|m| m.values().any(hits_diff_enum))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn entity_names_could_alias_in_ns(a0: &[String], a1: &[String], action_ns: &[String]) -> bool {
+    let home = &action_ns[..action_ns.len().saturating_sub(1)];
+    if home.is_empty() {
+        return false;
+    }
+    let prefix = format!("{}::", home.join("::"));
+    a0.iter().any(|x| {
+        a1.iter().any(|y| {
+            x.strip_prefix(&prefix).is_some_and(|rest| rest == y)
+                || y.strip_prefix(&prefix).is_some_and(|rest| rest == x)
+        })
+    })
+}
+
+fn sorts_mutually_exclusive(
+    s0: &TemporalSort,
+    s1: &TemporalSort,
+    action_ns: &[String],
+    universe: &EventUniverse,
+) -> bool {
+    if std::mem::discriminant(s0) != std::mem::discriminant(s1) {
+        return true;
+    }
+    if let (TemporalSort::Entity { allowed_types: a0 }, TemporalSort::Entity { allowed_types: a1 }) =
+        (s0, s1)
+        && !a0.is_empty()
+        && !a1.is_empty()
+    {
+        let common: Vec<&str> = a0
+            .iter()
+            .map(String::as_str)
+            .filter(|t| a1.iter().any(|u| u == t))
+            .collect();
+        if common.is_empty() {
+            return !entity_names_could_alias_in_ns(a0, a1, action_ns);
+        }
+        let e0 = universe.side_enum_entities.get(&0);
+        let e1 = universe.side_enum_entities.get(&1);
+        return common.iter().all(|ety| {
+            let Some(m0) = e0.and_then(|m| m.get(*ety)).filter(|v| !v.is_empty()) else {
+                return false;
+            };
+            let Some(m1) = e1.and_then(|m| m.get(*ety)).filter(|v| !v.is_empty()) else {
+                return false;
+            };
+            !m0.iter().any(|x| m1.contains(x))
+        });
+    }
+    false
+}
+
+fn sig_pair_mutually_exclusive_on_required_fields(
+    sig: &EventSigInfo,
+    universe: &EventUniverse,
+    mirror: MirrorMode,
+    lhs: Option<&CompiledDogwoodBundle>,
+    rhs: Option<&CompiledDogwoodBundle>,
+) -> bool {
+    let v0 = sig.side_valid.first().copied().unwrap_or(false);
+    let v1 = sig.side_valid.get(1).copied().unwrap_or(false);
+    if !v0 || !v1 {
+        return true;
+    }
+    let req_paths = |side_idx: usize| -> BTreeSet<&[String]> {
+        let mut set: BTreeSet<&[String]> = sig
+            .side_required_fields
+            .get(&side_idx)
+            .into_iter()
+            .flat_map(|s| s.iter().map(Vec::as_slice))
+            .collect();
+        if mirror != MirrorMode::Unchecked
+            && let Some(pins) = sig.side_pins.get(side_idx)
+        {
+            for pin in pins {
+                set.insert(pin.field_path());
+            }
+        }
+        set
+    };
+    let req0 = req_paths(0);
+    let req1 = req_paths(1);
+    for path in req0 {
+        if !req1.contains(&path) {
+            continue;
+        }
+        if let (Some(lb), Some(rb)) = (lhs, rhs) {
+            if let (Some((t0, _)), Some((t1, _))) = (
+                ResolvedConformanceType::from_bundle_field(lb, sig, path),
+                ResolvedConformanceType::from_bundle_field(rb, sig, path),
+            ) && resolved_types_mutually_exclusive(
+                &t0,
+                &t1,
+                lb.augmented_schema().as_ref(),
+                rb.augmented_schema().as_ref(),
+            ) {
+                return true;
+            }
+            continue;
+        }
+        if sig.dynamic_any_fields.iter().any(|d| d.as_slice() == path) {
+            continue;
+        }
+        let key = path.to_vec();
+        if let (Some(s0), Some(s1)) = (
+            sig.side_field_sorts.get(&0).and_then(|m| m.get(&key)),
+            sig.side_field_sorts.get(&1).and_then(|m| m.get(&key)),
+        ) && sorts_mutually_exclusive(s0, s1, &sig.namespace, universe)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn all_decision_sigs_mutually_exclusive(
+    universe: &EventUniverse,
+    mirror: MirrorMode,
+    lhs: Option<&CompiledDogwoodBundle>,
+    rhs: Option<&CompiledDogwoodBundle>,
+) -> bool {
+    universe.current_decision_sigs.iter().all(|&sig_id| {
+        universe.signatures.get(sig_id).is_some_and(|sig| {
+            sig_pair_mutually_exclusive_on_required_fields(sig, universe, mirror, lhs, rhs)
+        })
+    })
+}
+
+fn dual_sig_globally_mirrors_scope_field(sig: &EventSigInfo, field_path: &[String]) -> bool {
+    let valid_sides: Vec<usize> = sig
+        .side_valid
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &v)| v.then_some(i))
+        .collect();
+    !valid_sides.is_empty()
+        && valid_sides.contains(&0)
+        && valid_sides
+            .iter()
+            .all(|&s_idx| match sig.side_field_sorts.get(&s_idx) {
+                Some(m) => m.contains_key(field_path),
+                None => sig.fields.contains_key(field_path),
+            })
+        && !valid_sides.iter().any(|&s_idx| {
+            sig.side_pins
+                .get(s_idx)
+                .is_some_and(|pins| pins.iter().any(|p| p.field_path() == field_path))
+        })
+}
+
+fn declare_dual_terminal_slot(
+    em: &mut SmtEmitter,
+    ctx: &DualSideCtx<'_>,
+    tag: &str,
+    lhs_bridge: &CedarBridge,
+    mirror: MirrorMode,
+) -> (SymEventSlot, bool) {
+    let per_side_mirrors = dual_divergent_shared_pin_reason(ctx.lhs, ctx.rhs, ctx.universe, mirror)
+        .is_some()
+        || (mirror != MirrorMode::Unchecked
+            && !differing_enum_entity_types(ctx.universe).is_empty());
+    let slot = declare_event_slot(
+        em,
+        ctx.universe,
+        tag,
+        Some(&ctx.universe.current_decision_sigs),
+        !per_side_mirrors,
+        lhs_bridge,
+        mirror,
+        "true",
+    );
+    (slot, per_side_mirrors)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dual_terminal_event_ok(
+    slot: &SymEventSlot,
+    lhs_bridge: &CedarBridge,
+    rhs_bridge: &CedarBridge,
+    ctx: &DualSideCtx<'_>,
+    mirror: MirrorMode,
+    enforce_default_scope_mirrors: bool,
+    em: &mut SmtEmitter,
+) -> (String, String) {
+    let universe = ctx.universe;
+    let mut lhs_parts = vec![side_event_ok(
+        slot,
+        0,
+        universe,
+        mirror,
+        Some(lhs_bridge),
+        em,
+    )];
+    let mut rhs_parts = vec![side_event_ok(
+        slot,
+        1,
+        universe,
+        mirror,
+        Some(rhs_bridge),
+        em,
+    )];
+    if enforce_default_scope_mirrors && mirror != MirrorMode::Unchecked {
+        for &sig_id in &universe.current_decision_sigs {
+            let Some(sig) = universe.signatures.get(sig_id) else {
+                continue;
+            };
+            let is_sig = slot.matches_sig(sig_id);
+            if is_sig == "false" {
+                continue;
+            }
+            for (field_name, l_scope, r_scope) in [
+                (
+                    "callerPrincipal",
+                    &lhs_bridge.principal,
+                    &rhs_bridge.principal,
+                ),
+                ("callerResource", &lhs_bridge.resource, &rhs_bridge.resource),
+            ] {
+                let field_path = vec![field_name.to_string()];
+                if dual_sig_globally_mirrors_scope_field(sig, &field_path)
+                    && let Some(fv) = slot.fields.get(&field_path)
+                {
+                    let fsv = fv.as_sym_val();
+                    let l_eq = mirror_eq_expr(&fsv, l_scope, mirror);
+                    let r_eq = mirror_eq_expr(&fsv, r_scope, mirror);
+                    let guard = |eq: String| {
+                        if eq == "true" || is_sig == "true" {
+                            eq
+                        } else {
+                            format!("(=> {is_sig} {eq})")
+                        }
+                    };
+                    let lg = guard(l_eq);
+                    if lg != "true" {
+                        lhs_parts.push(lg);
+                    }
+                    let rg = guard(r_eq);
+                    if rg != "true" {
+                        rhs_parts.push(rg);
+                    }
+                }
+            }
+        }
+    }
+    let lhs_refs: Vec<&str> = lhs_parts.iter().map(String::as_str).collect();
+    let rhs_refs: Vec<&str> = rhs_parts.iter().map(String::as_str).collect();
+    let lhs_ok = smt_and_many(&lhs_refs);
+    let rhs_ok = smt_and_many(&rhs_refs);
+    for &sig_id in &universe.current_decision_sigs {
+        let Some(sig) = universe.signatures.get(sig_id) else {
+            continue;
+        };
+        if sig_pair_mutually_exclusive_on_required_fields(
+            sig,
+            universe,
+            mirror,
+            Some(ctx.lhs),
+            Some(ctx.rhs),
+        ) {
+            let is_sig = slot.matches_sig(sig_id);
+            if is_sig != "false" {
+                let both = smt_and_many(&[&lhs_ok, &rhs_ok]);
+                if both != "false" {
+                    emit_guarded_assert(em, &is_sig, &format!("(not {both})"));
+                }
+            }
+        }
+    }
+    (lhs_ok, rhs_ok)
 }
 
 fn is_response_sig(sig: &EventSigInfo) -> bool {
@@ -501,49 +1466,51 @@ fn build_universe_for_config(
     config: &AnalysisConfig,
 ) -> EventUniverse {
     let base = EventUniverse::build(bundles, req_env);
-    let contract = &config.tier2.platform_contract;
-    if !contract.is_any_enabled() {
-        return base;
-    }
-
-    let (req_sigs, resp_sigs, _, relevant_sigs) = collect_contract_relevant_sigs(&base, contract);
     let mut extra: BTreeSet<Vec<String>> = BTreeSet::new();
-
-    let pick_rk = |require_all: bool| -> Option<Vec<String>> {
-        CANDIDATE_REQ_KEY_PATHS.iter().find_map(|raw| {
-            let owned: Vec<String> = raw.iter().map(|s| (*s).to_string()).collect();
-            if !path_has_consistent_scalar_sort(&base, &owned) {
-                return None;
-            }
-            if require_all {
-                let all_have = relevant_sigs
-                    .iter()
-                    .all(|&sid| base.signatures[sid].fields.contains_key(&owned));
-                all_have.then_some(owned)
-            } else {
-                Some(owned)
-            }
-        })
-    };
-    if let Some(rk) = pick_rk(true).or_else(|| pick_rk(false)) {
-        extra.insert(rk);
+    if bundles.len() == 2 {
+        collect_cross_side_decision_diff_fields(bundles[0], bundles[1], &base, &mut extra);
     }
+    let contract = &config.tier2.platform_contract;
+    if contract.is_any_enabled() {
+        let (req_sigs, resp_sigs, _, relevant_sigs) =
+            collect_contract_relevant_sigs(&base, contract);
 
-    if contract.require_response_after_allowed_request {
-        for &ra in &req_sigs {
-            let sa = &base.signatures[ra];
-            let has_resp = resp_sigs.iter().any(|&rb| {
-                let sb = &base.signatures[rb];
-                sa.namespace == sb.namespace && sa.action == sb.action
-            });
-            if !has_resp {
-                continue;
-            }
-            for path in sa.fields.keys() {
-                if path.first().map(String::as_str) == Some("input")
-                    && path_has_consistent_scalar_sort(&base, path)
-                {
-                    extra.insert(path.clone());
+        let pick_rk = |require_all: bool| -> Option<Vec<String>> {
+            CANDIDATE_REQ_KEY_PATHS.iter().find_map(|raw| {
+                let owned: Vec<String> = raw.iter().map(|s| (*s).to_string()).collect();
+                if !path_has_consistent_scalar_sort(&base, &owned) {
+                    return None;
+                }
+                if require_all {
+                    let all_have = relevant_sigs
+                        .iter()
+                        .all(|&sid| base.signatures[sid].fields.contains_key(&owned));
+                    all_have.then_some(owned)
+                } else {
+                    Some(owned)
+                }
+            })
+        };
+        if let Some(rk) = pick_rk(true).or_else(|| pick_rk(false)) {
+            extra.insert(rk);
+        }
+
+        if contract.require_response_after_allowed_request {
+            for &ra in &req_sigs {
+                let sa = &base.signatures[ra];
+                let has_resp = resp_sigs.iter().any(|&rb| {
+                    let sb = &base.signatures[rb];
+                    sa.namespace == sb.namespace && sa.action == sb.action
+                });
+                if !has_resp {
+                    continue;
+                }
+                for path in sa.fields.keys() {
+                    if path.first().map(String::as_str) == Some("input")
+                        && path_has_consistent_scalar_sort(&base, path)
+                    {
+                        extra.insert(path.clone());
+                    }
                 }
             }
         }
@@ -917,100 +1884,6 @@ fn term_references_temporal_leaf(term: &Term, ctx_term: &Term, leaf_ids: &BTreeS
     }
 }
 
-fn extract_context_attr_path(term: &Term, ctx_term: &Term) -> Option<Vec<String>> {
-    if term == ctx_term {
-        return Some(Vec::new());
-    }
-    match term {
-        Term::App {
-            op: Op::RecordGet(attr),
-            args,
-            ..
-        } if args.len() == 1 => {
-            let mut prefix = extract_context_attr_path(&args[0], ctx_term)?;
-            prefix.push(attr.to_string());
-            Some(prefix)
-        }
-        Term::App {
-            op: Op::OptionGet,
-            args,
-            ..
-        } if args.len() == 1 => extract_context_attr_path(&args[0], ctx_term),
-        _ => None,
-    }
-}
-
-fn term_references_untracked_context_path(
-    term: &Term,
-    ctx_term: &Term,
-    sig: &EventSigInfo,
-    universe: &EventUniverse,
-) -> bool {
-    if let Some(path) = extract_context_attr_path(term, ctx_term) {
-        let Some(head) = path.first().map(String::as_str) else {
-            return true;
-        };
-        if head == "providers" || head.starts_with("__temporal_") {
-            return false;
-        }
-        let is_record = match term.type_of() {
-            TermType::Record { .. } => true,
-            TermType::Option { ty } => matches!(ty.as_ref(), TermType::Record { .. }),
-            _ => false,
-        };
-        if is_record {
-            return true;
-        }
-        return !(sig.fields.contains_key(&path) && universe.tracked_fields.contains_key(&path));
-    }
-    match term {
-        Term::App { args, .. } => args
-            .iter()
-            .any(|a| term_references_untracked_context_path(a, ctx_term, sig, universe)),
-        Term::Some(inner) => term_references_untracked_context_path(inner, ctx_term, sig, universe),
-        Term::Set { elts, .. } => elts
-            .iter()
-            .any(|e| term_references_untracked_context_path(e, ctx_term, sig, universe)),
-        Term::Record(rec) => rec
-            .values()
-            .any(|v| term_references_untracked_context_path(v, ctx_term, sig, universe)),
-        Term::Prim(_) | Term::Var(_) | Term::None(_) => false,
-    }
-}
-
-fn provider_args_reference_untracked_context(
-    bundle: &CompiledDogwoodBundle,
-    sig: &EventSigInfo,
-    universe: &EventUniverse,
-) -> bool {
-    for pf in bundle.lowered().provider_fields() {
-        for arg in pf
-            .invocation
-            .args
-            .iter()
-            .chain(pf.methods.iter().flat_map(|m| m.args.iter()))
-        {
-            if let ProviderArg::Field(raw) = arg
-                && let ProviderArgPath::Context {
-                    nested,
-                    fallback_top_key,
-                } = normalize_provider_arg_path(raw)
-            {
-                let nested_ok = sig.fields.contains_key(&nested)
-                    && universe.tracked_fields.contains_key(&nested);
-                let fallback_untracked = fallback_top_key.is_some_and(|k| {
-                    let top = vec![k];
-                    !(sig.fields.contains_key(&top) && universe.tracked_fields.contains_key(&top))
-                });
-                if !nested_ok || fallback_untracked {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 enum CapturedReqEnvDecision<'a> {
     ShortCircuitedFalse,
     Block {
@@ -1019,6 +1892,13 @@ enum CapturedReqEnvDecision<'a> {
         index: Box<CedarScriptIndex>,
         dec_id: String,
     },
+}
+
+struct PreparedSlotBranchSym {
+    slot_idx: usize,
+    sig_id: usize,
+    env_idx: usize,
+    allow_sym: String,
 }
 
 struct PreparedSinglePlatformContract<'a> {
@@ -1052,8 +1932,6 @@ async fn prepare_single_platform_contract_blocks<'a>(
         .iter()
         .map(|l| l.id.as_str())
         .collect();
-    let cp_path = vec!["callerPrincipal".to_string()];
-    let cr_path = vec!["callerResource".to_string()];
 
     let mut static_permit_envs: BTreeMap<usize, Vec<&'a CompiledEnvBundle>> = BTreeMap::new();
     let mut relaxed_req_sigs: BTreeSet<usize> = BTreeSet::new();
@@ -1071,12 +1949,7 @@ async fn prepare_single_platform_contract_blocks<'a>(
         if permit_envs.is_empty() {
             continue;
         }
-        let scope_logged = sig.fields.contains_key(&cp_path)
-            && ctx.universe.tracked_fields.contains_key(&cp_path)
-            && sig.fields.contains_key(&cr_path)
-            && ctx.universe.tracked_fields.contains_key(&cr_path);
-        let all_static_exact = scope_logged
-            && config.mirror == crate::config::MirrorMode::Strict
+        let all_static_exact = config.mirror == MirrorMode::Strict
             && permit_envs.iter().all(|env_b| {
                 let dec_term = env_b.decision_term(config.decision_mode);
                 let has_temp = term_references_temporal_leaf(
@@ -1090,18 +1963,6 @@ async fn prepare_single_platform_contract_blocks<'a>(
         if !all_static_exact {
             relaxed_req_sigs.insert(sig_id);
             continue;
-        }
-        let has_untracked_ctx =
-            permit_envs.iter().any(|env_b| {
-                term_references_untracked_context_path(
-                    env_b.decision_term(config.decision_mode),
-                    &env_b.symenv().request.context,
-                    sig,
-                    ctx.universe,
-                )
-            }) || provider_args_reference_untracked_context(ctx.bundle, sig, ctx.universe);
-        if has_untracked_ctx {
-            relaxed_req_sigs.insert(sig_id);
         }
         static_permit_envs.insert(sig_id, permit_envs);
     }
@@ -1128,49 +1989,78 @@ async fn prepare_single_platform_contract_blocks<'a>(
     let mut per_slot_blocks: Vec<BTreeMap<usize, Vec<CapturedReqEnvDecision<'a>>>> =
         (0..history_k).map(|_| BTreeMap::new()).collect();
 
-    if !all_responses_relaxed && !static_permit_envs.is_empty() {
-        let mut builtins = ctx.base_builtins.clone();
+    if history_k > 0 && !all_responses_relaxed && !static_permit_envs.is_empty() {
+        struct PlatEnvTemplate<'b> {
+            env_bundle: &'b CompiledEnvBundle,
+            plan: CedarAnchorPlan,
+            items: Vec<TopLevelItem>,
+            dec_id: String,
+        }
+
         let extra_ctx = collect_pin_context_paths(ctx.universe);
+        let mut templates: BTreeMap<usize, Vec<Option<PlatEnvTemplate<'a>>>> = BTreeMap::new();
+        for (&sig_id, envs) in &static_permit_envs {
+            let mut tpl_entries = Vec::with_capacity(envs.len());
+            for (env_idx, &req_env) in envs.iter().enumerate() {
+                let dec_term = req_env.decision_term(config.decision_mode);
+                if *dec_term == Term::from(false) {
+                    tpl_entries.push(None);
+                    continue;
+                }
+                let mut plan = build_cedar_anchor_plan(
+                    ctx.bundle,
+                    req_env,
+                    &extra_ctx,
+                    &BTreeSet::new(),
+                    true,
+                );
+                let dec_id = format!("{DOGWOOD_ANCHOR_PREFIX}platdec_{sig_id}_{env_idx}");
+                plan.asserts.push(term_factory::eq(
+                    Term::Var(TermVar {
+                        id: SmolStr::new(&dec_id),
+                        ty: TermType::Bool,
+                    }),
+                    dec_term.clone(),
+                ));
+                let cap = capture_cedar_block(
+                    req_env.build_query_asserts(plan.asserts.clone()),
+                    req_env.symenv(),
+                )
+                .await?;
+                if cap.short_circuited_unsat {
+                    tpl_entries.push(None);
+                    continue;
+                }
+                tpl_entries.push(Some(PlatEnvTemplate {
+                    env_bundle: req_env,
+                    plan,
+                    items: cap.items,
+                    dec_id,
+                }));
+            }
+            templates.insert(sig_id, tpl_entries);
+        }
+
+        let mut builtins = ctx.base_builtins.clone();
         let vs = ctx.bundle.augmented_schema().as_ref();
         for (slot_idx, slot_map) in per_slot_blocks.iter_mut().enumerate() {
-            for (&sig_id, envs) in &static_permit_envs {
-                let mut entries = Vec::with_capacity(envs.len());
-                for (env_idx, &req_env) in envs.iter().enumerate() {
-                    let mut plan = build_cedar_anchor_plan(
-                        ctx.bundle,
-                        req_env,
-                        &extra_ctx,
-                        &BTreeSet::new(),
-                        true,
-                    );
-                    let dec_id =
-                        format!("{DOGWOOD_ANCHOR_PREFIX}platdec_{slot_idx}_{sig_id}_{env_idx}");
-                    plan.asserts.push(term_factory::eq(
-                        Term::Var(TermVar {
-                            id: SmolStr::new(&dec_id),
-                            ty: TermType::Bool,
-                        }),
-                        req_env.decision_term(config.decision_mode).clone(),
-                    ));
-                    let cap = capture_cedar_block(
-                        req_env.build_query_asserts(plan.asserts.clone()),
-                        req_env.symenv(),
-                    )
-                    .await?;
-                    if cap.short_circuited_unsat {
+            for (&sig_id, tpl_entries) in &templates {
+                let mut entries = Vec::with_capacity(tpl_entries.len());
+                for (env_idx, tpl_opt) in tpl_entries.iter().enumerate() {
+                    let Some(tpl) = tpl_opt else {
                         entries.push(CapturedReqEnvDecision::ShortCircuitedFalse);
                         continue;
-                    }
+                    };
                     let prefix = format!("plat{slot_idx}_{sig_id}_{env_idx}_");
-                    let items = rename_cedar_block(&cap.items, &prefix, &mut builtins);
+                    let items = rename_cedar_block(&tpl.items, &prefix, &mut builtins);
                     let idx = index_cedar_items_with_schema(&items, vs);
                     all_literals.extend(collect_literal_entities_from_items(&items, &idx));
                     combined_prefix.push_str(&render_items(&items));
                     entries.push(CapturedReqEnvDecision::Block {
-                        env_bundle: req_env,
-                        plan: Box::new(plan),
+                        env_bundle: tpl.env_bundle,
+                        plan: Box::new(tpl.plan.clone()),
                         index: Box::new(idx),
-                        dec_id,
+                        dec_id: tpl.dec_id.clone(),
                     });
                 }
                 slot_map.insert(sig_id, entries);
@@ -1189,17 +2079,21 @@ async fn prepare_single_platform_contract_blocks<'a>(
 
 fn build_single_slot_allowed_terms(
     ctx: &SingleSideCtx<'_>,
-    cur_bridge: &CedarBridge,
     meta: &Tier3EncodedMeta,
     prepared: &PreparedSinglePlatformContract<'_>,
     config: &AnalysisConfig,
     em: &mut SmtEmitter,
-) -> (Option<Vec<String>>, BTreeSet<usize>) {
+) -> (
+    Option<Vec<String>>,
+    BTreeSet<usize>,
+    Vec<PreparedSlotBranchSym>,
+) {
     if prepared.all_responses_relaxed {
-        return (None, prepared.relaxed_req_sigs.clone());
+        return (None, prepared.relaxed_req_sigs.clone(), Vec::new());
     }
     let cp_path = vec!["callerPrincipal".to_string()];
     let cr_path = vec!["callerResource".to_string()];
+    let vs = ctx.bundle.augmented_schema().as_ref();
     let req_sigs: Vec<usize> = ctx
         .universe
         .signatures
@@ -1209,6 +2103,7 @@ fn build_single_slot_allowed_terms(
         .collect();
     let mut extra_relaxed = prepared.relaxed_req_sigs.clone();
     let mut slot_terms = Vec::with_capacity(meta.slots.len());
+    let mut branch_syms: Vec<PreparedSlotBranchSym> = Vec::new();
 
     for (j, sv) in meta.slots.iter().enumerate() {
         let Some(slot_map) = prepared.per_slot_blocks.get(j) else {
@@ -1228,10 +2123,11 @@ fn build_single_slot_allowed_terms(
             }
             if let Some(entries) = slot_map.get(&sig_id) {
                 let sig = &ctx.universe.signatures[sig_id];
+                let pins = sig.side_pins.first().map(Vec::as_slice).unwrap_or(&[]);
                 let mut branch_allows = Vec::new();
-                for entry in entries {
+                for (env_idx, entry) in entries.iter().enumerate() {
                     let CapturedReqEnvDecision::Block {
-                        env_bundle: req_env,
+                        env_bundle: _,
                         plan,
                         index,
                         dec_id,
@@ -1244,19 +2140,11 @@ fn build_single_slot_allowed_terms(
                         branch_allows.push("true".to_string());
                         continue;
                     };
+                    add_root_value_queries(plan, index, &prepared.all_literals, em);
                     let req_bridge = CedarBridge::build(plan, index, em);
-                    emit_shared_entity_store_bridge(
-                        ctx.env_bundle,
-                        ctx.plan,
-                        ctx.index,
-                        cur_bridge,
-                        req_env,
-                        plan,
-                        index,
-                        &req_bridge,
-                        &prepared.all_literals,
-                        em,
-                    );
+                    // Per `dogwood_language::api::decide_at`, each decision event supplies its own
+                    // independent entity store (`event.data().entities`), so attributes and parent
+                    // memberships may change across timepoints and must not be bridged globally.
                     let req_prov = emit_provider_constraints(
                         &[(ctx.bundle, &req_bridge, index)],
                         None,
@@ -1266,69 +2154,80 @@ fn build_single_slot_allowed_terms(
                     if req_prov.iter().any(|b| !b.compiled && !b.out_is_optional) {
                         extra_relaxed.insert(sig_id);
                     }
-                    let cp_ty_match = match cp_fv
-                        .and_then(|fv| fv.ty_var.as_ref().map(|tv| (&fv.pres_var, tv)))
-                    {
-                        Some((pres, tv)) => {
-                            let eq = format!("(= {tv} {})", smt_str(&plan.principal_ty));
-                            if pres == "true" {
-                                eq
-                            } else if pres == "false" {
-                                "true".to_string()
+
+                    // Strictly bridge only explicit symmetric `sig.side_pins` targets and default
+                    // unpinned `callerPrincipal` / `callerResource` mirrors under `MirrorMode::Strict`.
+                    // Asymmetric scope pins (e.g., `principal.delegate`) and unpinned `input.*` fields
+                    // stay free over schema-valid values and are decoded for native replay.
+                    let mut pinned_fields: BTreeSet<&[String]> = BTreeSet::new();
+                    let mut conds: Vec<String> = Vec::new();
+                    for pin in pins {
+                        let fpath = pin.field_path();
+                        pinned_fields.insert(fpath);
+                        let Some(fv) = slot.fields.get(fpath) else {
+                            continue;
+                        };
+                        conds.push(fv.pres_var.clone());
+                        match (pin.root(), pin.target_path()) {
+                            (EventPinRoot::Scope, [r]) if r == "principal" => {
+                                if let Some(tv) = &fv.ty_var {
+                                    conds.push(format!("(= {tv} {})", smt_str(&plan.principal_ty)));
+                                }
+                                conds.push(sym_dom_eq(&req_bridge.principal, &fv.as_sym_val()));
+                            }
+                            (EventPinRoot::Scope, [r]) if r == "resource" => {
+                                if let Some(tv) = &fv.ty_var {
+                                    conds.push(format!("(= {tv} {})", smt_str(&plan.resource_ty)));
+                                }
+                                conds.push(sym_dom_eq(&req_bridge.resource, &fv.as_sym_val()));
+                            }
+                            (EventPinRoot::Scope, _) => {}
+                            (EventPinRoot::Context, tpath) => {
+                                if plan.context_paths.contains_key(tpath) {
+                                    let req_val = req_bridge.resolve_context_path(tpath);
+                                    if req_val.unsupported_reason().is_none() {
+                                        if let crate::encoder::SymPayload::Int { smt, .. } =
+                                            &req_val.payload
+                                        {
+                                            em.prefer_int2bv_bridge(smt);
+                                        }
+                                        conds.push(sym_dom_eq(&req_val, &fv.as_sym_val()));
+                                    }
+                                } else if lookup_action_context_valtype(
+                                    vs,
+                                    &sig.namespace,
+                                    &sig.action,
+                                    tpath,
+                                )
+                                .is_none()
+                                {
+                                    conds.push("false".to_string());
+                                }
+                            }
+                        }
+                    }
+
+                    for (scope_path, scope_fv, scope_ty, scope_val) in [
+                        (&cp_path, cp_fv, &plan.principal_ty, &req_bridge.principal),
+                        (&cr_path, cr_fv, &plan.resource_ty, &req_bridge.resource),
+                    ] {
+                        if sig.fields.contains_key(scope_path)
+                            && !pinned_fields.contains(&scope_path.as_slice())
+                        {
+                            if let Some(fv) = scope_fv {
+                                // Decision events returning `Allow` always carry a scope entity, so
+                                // unpinned declared `callerPrincipal`/`callerResource` must be present
+                                // under `MirrorMode::Strict` rather than wildcard-matching via `not pres`.
+                                conds.push(fv.pres_var.clone());
+                                if let Some(tv) = &fv.ty_var {
+                                    conds.push(format!("(= {tv} {})", smt_str(scope_ty)));
+                                }
+                                conds.push(sym_dom_eq(scope_val, &fv.as_sym_val()));
                             } else {
-                                format!("(or (not {pres}) {eq})")
+                                extra_relaxed.insert(sig_id);
                             }
                         }
-                        None => {
-                            extra_relaxed.insert(sig_id);
-                            "true".to_string()
-                        }
-                    };
-                    let cr_ty_match = match cr_fv
-                        .and_then(|fv| fv.ty_var.as_ref().map(|tv| (&fv.pres_var, tv)))
-                    {
-                        Some((pres, tv)) => {
-                            let eq = format!("(= {tv} {})", smt_str(&plan.resource_ty));
-                            if pres == "true" {
-                                eq
-                            } else if pres == "false" {
-                                "true".to_string()
-                            } else {
-                                format!("(or (not {pres}) {eq})")
-                            }
-                        }
-                        None => {
-                            extra_relaxed.insert(sig_id);
-                            "true".to_string()
-                        }
-                    };
-                    let branch_guard = smt_and_many(&[&match_sig, &cp_ty_match, &cr_ty_match]);
-                    if let Some(fv) = cp_fv {
-                        emit_guarded_assert(
-                            em,
-                            &smt_and_many(&[&branch_guard, &fv.pres_var]),
-                            &sym_dom_eq(&req_bridge.principal, &slot.field_val(&cp_path)),
-                        );
                     }
-                    if let Some(fv) = cr_fv {
-                        emit_guarded_assert(
-                            em,
-                            &smt_and_many(&[&branch_guard, &fv.pres_var]),
-                            &sym_dom_eq(&req_bridge.resource, &slot.field_val(&cr_path)),
-                        );
-                    }
-                    let mut eqs = Vec::new();
-                    for path in plan.context_paths.keys() {
-                        if slot.fields.contains_key(path) && sig.fields.contains_key(path) {
-                            let req_val = req_bridge.resolve_context_path(path);
-                            if let crate::encoder::SymPayload::Int { smt, .. } = &req_val.payload {
-                                em.prefer_int2bv_bridge(smt);
-                            }
-                            eqs.push(sym_opt_dom_eq(Some(&req_val), Some(&slot.field_val(path))));
-                        }
-                    }
-                    let eq_refs: Vec<&str> = eqs.iter().map(String::as_str).collect();
-                    emit_guarded_assert(em, &branch_guard, &smt_and_many(&eq_refs));
 
                     let errs: Vec<&str> = req_prov
                         .iter()
@@ -1337,17 +2236,27 @@ fn build_single_slot_allowed_terms(
                         .filter(|&e| e != "false")
                         .collect();
                     let any_err = smt_or_many(&errs);
-                    let no_err = if any_err == "false" {
-                        "true".to_string()
-                    } else {
-                        format!("(not {any_err})")
-                    };
-                    branch_allows.push(smt_and_many(&[
-                        &cp_ty_match,
-                        &cr_ty_match,
-                        dec_smt,
-                        &no_err,
-                    ]));
+                    conds.push(dec_smt.to_string());
+                    if any_err != "false" {
+                        conds.push(format!("(not {any_err})"));
+                    }
+                    let cond_refs: Vec<&str> = conds.iter().map(String::as_str).collect();
+                    let raw_allow = smt_and_many(&cond_refs);
+                    let allow_sym = em.define_fun(
+                        &format!("plat_allow_{j}_{sig_id}_{env_idx}"),
+                        "Bool",
+                        &raw_allow,
+                    );
+                    if allow_sym != "true" && allow_sym != "false" {
+                        em.query_value(allow_sym.clone());
+                    }
+                    branch_syms.push(PreparedSlotBranchSym {
+                        slot_idx: j,
+                        sig_id,
+                        env_idx,
+                        allow_sym: allow_sym.clone(),
+                    });
+                    branch_allows.push(allow_sym);
                 }
                 let b_refs: Vec<&str> = branch_allows.iter().map(String::as_str).collect();
                 let sig_allow = smt_or_many(&b_refs);
@@ -1362,7 +2271,7 @@ fn build_single_slot_allowed_terms(
         slot_terms.push(smt_or_many(&s_refs));
     }
 
-    (Some(slot_terms), extra_relaxed)
+    (Some(slot_terms), extra_relaxed, branch_syms)
 }
 
 fn normalize_extracted_key(sort: &TemporalSort, raw: &str) -> String {
@@ -1492,7 +2401,7 @@ fn eval_provider_arg_concrete_smt(arg: &ProviderArg, cedar: &DecodedCedarState) 
     match arg {
         ProviderArg::Bool(b) => Some(b.to_string()),
         ProviderArg::Integer(n) => Some(format!("(_ bv{} 64)", *n as u64)),
-        ProviderArg::String(s) => Some(smt_str(s)),
+        ProviderArg::String(s) => (!has_unsupported_smt_unicode(s)).then(|| smt_str(s)),
         ProviderArg::Field(raw) => {
             let val = match normalize_provider_arg_path(raw) {
                 ProviderArgPath::Principal(tail) => {
@@ -1522,7 +2431,7 @@ fn eval_provider_arg_concrete_smt(arg: &ProviderArg, cedar: &DecodedCedarState) 
             match val {
                 Value::Bool(b) => Some(b.to_string()),
                 Value::Int(n) => Some(format!("(_ bv{} 64)", n as u64)),
-                Value::String(s) => Some(smt_str(&s)),
+                Value::String(s) => (!has_unsupported_smt_unicode(&s)).then(|| smt_str(&s)),
                 _ => None,
             }
         }
@@ -1533,7 +2442,10 @@ fn eval_provider_arg_concrete_smt(arg: &ProviderArg, cedar: &DecodedCedarState) 
 fn json_provider_out_to_smt(val: &serde_json::Value, out_ty: &TermType) -> Option<String> {
     match out_ty {
         TermType::Bool => val.as_bool().map(|b| b.to_string()),
-        TermType::String => val.as_str().map(smt_str),
+        TermType::String => val
+            .as_str()
+            .filter(|s| !has_unsupported_smt_unicode(s))
+            .map(smt_str),
         TermType::Bitvec { n } if n.get() == 64 => {
             val.as_i64().map(|n| format!("(_ bv{} 64)", n as u64))
         }
@@ -1558,6 +2470,9 @@ fn format_provider_error_block_premise(
             return None;
         }
         for (call_a, lit_a) in b.pointwise_arg_smts.iter().zip(arg_vals.iter()) {
+            if has_unsupported_smt_unicode(lit_a) {
+                return None;
+            }
             eqs.push(format!("(= {call_a} {lit_a})"));
         }
     }
@@ -1582,6 +2497,27 @@ fn emit_provider_error_blocks(
     }
 }
 
+fn error_matches_provider_key(msg: &str, key: &str) -> bool {
+    let check_after = |rest: &str| {
+        rest.strip_prefix(key)
+            .and_then(|after| after.strip_prefix('`'))
+            .is_some_and(|tail| {
+                tail.is_empty()
+                    || tail.starts_with(':')
+                    || tail.starts_with(' ')
+                    || tail.starts_with('.')
+                    || tail.starts_with('[')
+            })
+    };
+    msg.strip_prefix("provider `").is_some_and(check_after)
+        || msg
+            .strip_prefix("nonconforming provider output: the output of `")
+            .is_some_and(check_after)
+        || msg
+            .strip_prefix("nonconforming provider output: `")
+            .is_some_and(check_after)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_pointwise_observations(
     bundle: &CompiledDogwoodBundle,
@@ -1590,6 +2526,7 @@ fn record_pointwise_observations(
     prov_obs: &BTreeMap<String, serde_json::Value>,
     entered_cedar: bool,
     last_event_conformed: bool,
+    last_response_errors: &[String],
     allow_error_blocking: bool,
     cache: &mut PointwiseProviderCache,
     error_blocks: &mut Vec<ProviderErrorBlock>,
@@ -1647,11 +2584,16 @@ fn record_pointwise_observations(
         }
     }
 
-    // When replay failed closed before entering Cedar on a conforming event (`last_cedar_envs[0] == None`),
-    // record the failing deterministic Rhai input tuple so CEGAR blocks it instead of terminating on round 0.
+    // Only emit pointwise error-blocking lemmas when native replay failed before Cedar with an
+    // explicit provider evaluation or provider output conformance diagnostic (never on
+    // `build_entities`, `request_nonconformance`, `request_scope`, or temporal errors).
+    let has_provider_error = last_response_errors
+        .iter()
+        .any(|msg| is_provider_eval_error(msg));
     if !added
         && !entered_cedar
         && last_event_conformed
+        && has_provider_error
         && allow_error_blocking
         && total_used(cache, error_blocks) < max_rounds
     {
@@ -1659,18 +2601,32 @@ fn record_pointwise_observations(
             .iter()
             .filter(|b| !b.compiled && !b.out_is_optional)
             .collect();
-        let all_accounted_for = bundle.lowered().provider_fields().all(|pf| {
-            bindings.iter().any(|b| {
-                b.provider_id == pf.id
-                    && (b.compiled
-                        || b.out_is_optional
-                        || uncompiled_non_opt.iter().any(|u| u.provider_id == pf.id))
+        let matching_pfs: Vec<&ProviderField> = bundle
+            .lowered()
+            .provider_fields()
+            .filter(|pf| {
+                let key = pf.invocation.key();
+                last_response_errors
+                    .iter()
+                    .any(|msg| error_matches_provider_key(msg, &key))
             })
-        });
-        if all_accounted_for && !uncompiled_non_opt.is_empty() {
-            let mut tuple: ProviderErrorBlock = Vec::with_capacity(uncompiled_non_opt.len());
+            .collect();
+        let all_matching_uncompiled = !matching_pfs.is_empty()
+            && matching_pfs
+                .iter()
+                .all(|pf| uncompiled_non_opt.iter().any(|u| u.provider_id == pf.id));
+        let targets: Vec<&ProviderCallBinding> = if all_matching_uncompiled {
+            uncompiled_non_opt
+                .into_iter()
+                .filter(|b| matching_pfs.iter().any(|pf| pf.id == b.provider_id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !targets.is_empty() {
+            let mut tuple: ProviderErrorBlock = Vec::with_capacity(targets.len());
             let mut all_det_supported = true;
-            for b in &uncompiled_non_opt {
+            for b in &targets {
                 if !b.pointwise_args_supported {
                     all_det_supported = false;
                     break;
@@ -1710,10 +2666,8 @@ fn record_pointwise_observations(
                 tuple.push((b.provider_id.clone(), arg_smts));
             }
             if all_det_supported {
-                if uncompiled_non_opt.len() == 1
-                    && uncompiled_non_opt[0].pointwise_out_smt.is_some()
-                {
-                    let b = uncompiled_non_opt[0];
+                if targets.len() == 1 && targets[0].pointwise_out_smt.is_some() {
+                    let b = targets[0];
                     if let Some((_, arg_smts)) = tuple.into_iter().next()
                         && cache.record(PointwiseObservation {
                             impl_identity: b.identity.clone(),
@@ -1856,17 +2810,27 @@ enum RegisteredBoolLit {
 }
 
 #[derive(Debug)]
+struct ZeroHistoryBase {
+    k0_lit: String,
+    k0_meta: Tier3EncodedMeta,
+    k0_value_queries: Vec<String>,
+}
+
+#[derive(Debug)]
 struct ReadySessionBase {
     anchor_plan: CedarAnchorPlan,
     cedar_index: CedarScriptIndex,
     literal_entities: BTreeSet<(String, String)>,
     base_builtins: BTreeSet<String>,
     cedar_prefix: String,
+    compiled_cedar_base: CompiledBaseScript,
     root_value_queries: Vec<String>,
     registered_value_queries: Vec<String>,
     base_prov_bindings: Vec<ProviderCallBinding>,
     prov_ok_lit: Option<String>,
     base_unsupported: Option<String>,
+    zero_hist: Option<ZeroHistoryBase>,
+    zero_hist_unsupported: Option<String>,
     inc_session: EnvIncrementalSession,
 }
 
@@ -1894,7 +2858,10 @@ pub struct EnvCustomQuerySession {
     provider_tier: ProviderModelTier,
     has_leaves: bool,
     base_scope_key: CoreScopeKey,
+    base_tier2: Tier2Config,
     base_max_history_k: usize,
+    base_solver_timeout_ms: u64,
+    base_cvc5_path: Option<PathBuf>,
     proc_cfg: Cvc5ProcessConfig,
     registered_terms: Vec<Term>,
     registered_lits: Vec<RegisteredBoolLit>,
@@ -2006,7 +2973,10 @@ impl EnvCustomQuerySession {
                 provider_tier,
                 has_leaves,
                 base_scope_key,
+                base_tier2: config.tier2.clone(),
                 base_max_history_k: config.max_history_k,
+                base_solver_timeout_ms: config.solver_timeout_ms,
+                base_cvc5_path: config.cvc5_path.clone(),
                 fallback_proxy: JoinedProxySolver::new(proc_cfg.clone()),
                 proc_cfg,
                 registered_lits: make_const_or_missing(registered_bool_terms),
@@ -2070,7 +3040,10 @@ impl EnvCustomQuerySession {
                 provider_tier,
                 has_leaves,
                 base_scope_key,
+                base_tier2: config.tier2.clone(),
                 base_max_history_k: config.max_history_k,
+                base_solver_timeout_ms: config.solver_timeout_ms,
+                base_cvc5_path: config.cvc5_path.clone(),
                 fallback_proxy: JoinedProxySolver::new(proc_cfg.clone()),
                 proc_cfg,
                 registered_lits: make_const_or_missing(registered_bool_terms),
@@ -2181,7 +3154,53 @@ impl EnvCustomQuerySession {
                 base_em.unsupported_reasons.join("; ")
             )
         });
+        let (zero_hist, zero_hist_unsupported) =
+            if has_leaves && !config.tier2.platform_contract.is_any_enabled() {
+                let before_lines = base_em.lines.len();
+                let before_vq = base_em.value_queries.len();
+                let before_unsup = base_em.unsupported_reasons.len();
+                let k0_lit = base_em.declare_const("sess_zero_hist", "Bool");
+                let k0_assert_start = base_em.lines.len();
+                let k0_meta = encode_tier3_bounded(
+                    &[(bundle, &bridge)],
+                    &universe,
+                    0,
+                    schedule,
+                    config,
+                    &mut base_em,
+                );
+                let k0_value_queries = base_em.value_queries.split_off(before_vq);
+                if base_em.unsupported_reasons.len() > before_unsup {
+                    let msg = format!(
+                        "保守回退（存在暂不支持的符号类型或表达式）: {}",
+                        base_em.unsupported_reasons[before_unsup..].join("; ")
+                    );
+                    base_em.unsupported_reasons.truncate(before_unsup);
+                    base_em.lines.truncate(before_lines);
+                    (None, Some(msg))
+                } else {
+                    for line in &mut base_em.lines[k0_assert_start..] {
+                        if let Some(body) = line
+                            .strip_prefix("(assert ")
+                            .and_then(|s| s.strip_suffix(')'))
+                        {
+                            *line = format!("(assert (=> {k0_lit} {body}))");
+                        }
+                    }
+                    (
+                        Some(ZeroHistoryBase {
+                            k0_lit,
+                            k0_meta,
+                            k0_value_queries,
+                        }),
+                        None,
+                    )
+                }
+            } else {
+                (None, None)
+            };
 
+        let compiled_cedar_base = CompiledBaseScript::compile(&cedar_prefix)?;
         let mut inc_base_script =
             String::with_capacity(cedar_prefix.len() + base_em.lines.len() * 64);
         inc_base_script.push_str(&cedar_prefix);
@@ -2205,7 +3224,10 @@ impl EnvCustomQuerySession {
             provider_tier,
             has_leaves,
             base_scope_key,
+            base_tier2: config.tier2.clone(),
             base_max_history_k: config.max_history_k,
+            base_solver_timeout_ms: config.solver_timeout_ms,
+            base_cvc5_path: config.cvc5_path.clone(),
             fallback_proxy: JoinedProxySolver::new(proc_cfg.clone()),
             proc_cfg,
             registered_terms: registered_bool_terms.to_vec(),
@@ -2217,11 +3239,14 @@ impl EnvCustomQuerySession {
                 literal_entities,
                 base_builtins,
                 cedar_prefix,
+                compiled_cedar_base,
                 root_value_queries,
                 registered_value_queries,
                 base_prov_bindings,
                 prov_ok_lit,
                 base_unsupported,
+                zero_hist,
+                zero_hist_unsupported,
                 inc_session,
             })),
             pw_cache: PointwiseProviderCache::new(cache_cap),
@@ -2273,10 +3298,10 @@ impl EnvCustomQuerySession {
             && k.mirror == config.mirror
             && k.decision_mode == config.decision_mode
             && k.engine_mode == config.engine_mode
-            && k.max_phys_history == config.tier2.max_phys_history
-            && k.platform_contract == config.tier2.platform_contract
-            && k.compile_pure_rhai == config.tier2.compile_pure_rhai
+            && self.base_tier2 == config.tier2
             && self.base_max_history_k == config.max_history_k
+            && self.base_solver_timeout_ms == config.solver_timeout_ms
+            && self.base_cvc5_path == config.cvc5_path
     }
 
     fn sync_metrics(&mut self) {
@@ -2603,17 +3628,68 @@ fn extract_probed_bools(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compute_probed_bools(
+    provider_tier: ProviderModelTier,
+    registered_terms: &[Term],
+    registered_lits: &[RegisteredBoolLit],
+    map: &BTreeMap<String, String>,
+    concrete_env: Option<&(cedar_policy::Request, cedar_policy::Entities)>,
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    _has_provider_observations: bool,
+) -> Vec<Option<bool>> {
+    let allow_map_fallback = provider_tier != ProviderModelTier::UninterpretedCongruence;
+    match concrete_env {
+        Some((req, ents)) => {
+            let concrete = evaluate_bool_terms_on_concrete_env(
+                env_bundle,
+                bundle.augmented_schema(),
+                req,
+                ents,
+                registered_terms,
+            );
+            if !allow_map_fallback {
+                return concrete;
+            }
+            let smt = extract_probed_bools(registered_lits, map);
+            let len = registered_lits.len().max(concrete.len());
+            (0..len)
+                .map(|i| {
+                    concrete
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .or_else(|| smt.get(i).copied().flatten())
+                })
+                .collect()
+        }
+        None if !allow_map_fallback => vec![None; registered_lits.len()],
+        None => extract_probed_bools(registered_lits, map),
+    }
+}
+
 fn build_session_value_queries(
     root_queries: &[String],
+    extra_queries: &[String],
     reg_queries: &[String],
     probe_registered_bools: bool,
 ) -> Vec<String> {
-    if !probe_registered_bools || reg_queries.is_empty() {
+    if extra_queries.is_empty() && (!probe_registered_bools || reg_queries.is_empty()) {
         return root_queries.to_vec();
     }
-    let mut out = Vec::with_capacity(root_queries.len() + reg_queries.len());
+    let reg_iter: &[String] = if probe_registered_bools {
+        reg_queries
+    } else {
+        &[]
+    };
+    let mut out = Vec::with_capacity(root_queries.len() + extra_queries.len() + reg_iter.len());
     let mut seen = BTreeSet::new();
-    for q in root_queries.iter().chain(reg_queries.iter()) {
+    for q in root_queries
+        .iter()
+        .chain(extra_queries.iter())
+        .chain(reg_iter.iter())
+    {
         if seen.insert(q.clone()) {
             out.push(q.clone());
         }
@@ -2630,6 +3706,9 @@ async fn push_new_pointwise_global_lemmas(
     base_provider_tier: ProviderModelTier,
 ) -> Result<()> {
     for obs in &pw_cache.observations()[prev_obs_len..] {
+        if obs.arg_smts.iter().any(|s| has_unsupported_smt_unicode(s)) {
+            continue;
+        }
         for b in &ready.base_prov_bindings {
             if b.compiled
                 || !b.pointwise_args_supported
@@ -2648,6 +3727,9 @@ async fn push_new_pointwise_global_lemmas(
             let prem = smt_and_many(&refs);
             match &obs.result {
                 PointwiseResult::Value(v) => {
+                    if has_unsupported_smt_unicode(v) {
+                        continue;
+                    }
                     let Some(out_dom) = b.pointwise_out_smt.as_deref() else {
                         continue;
                     };
@@ -2888,6 +3970,7 @@ async fn solve_env_custom_query_oneshot_with_proxy(
         q
     };
 
+    let compiled_base = CompiledBaseScript::compile(&cedar_prefix)?;
     let sctx = SingleSideCtx {
         bundle,
         env_bundle,
@@ -2897,6 +3980,7 @@ async fn solve_env_custom_query_oneshot_with_proxy(
         literal_entities: &literal_entities,
         base_builtins: &builtins,
         cedar_prefix: &cedar_prefix,
+        compiled_base: &compiled_base,
         query: base_query,
         replay_query: &replay_query,
         assumptions: &indexed_assumptions,
@@ -2922,13 +4006,22 @@ async fn solve_env_custom_query_oneshot_with_proxy(
             Some(DecidableFragment::PropositionalClockMonitor { .. })
         )
     });
-    let (outcome, core_status, sat_map) =
+    let (outcome, core_status, sat_cap) =
         dispatch_single_side_ctx(proc_cfg, proxy, &sctx, cert_opt.as_ref(), false, config).await?;
     let probed_bools = if probe_registered_bools
         && matches!(outcome, CheckOutcome::Counterexample { .. })
-        && let Some(map) = sat_map.as_ref()
+        && let Some(cap) = sat_cap.as_ref()
     {
-        extract_probed_bools(&reg_lits, map)
+        compute_probed_bools(
+            provider_tier,
+            registered_terms,
+            &reg_lits,
+            &cap.extracted,
+            cap.concrete_env.as_ref(),
+            bundle,
+            env_bundle,
+            cap.has_provider_observations,
+        )
     } else {
         Vec::new()
     };
@@ -2980,21 +4073,46 @@ pub async fn solve_env_custom_query_with_session(
 
     if !session.matches_config(config) {
         let proc_cfg = Cvc5ProcessConfig::from_analysis_config(config)?;
-        let (out, spawned_mon) = solve_env_custom_query_oneshot_with_proxy(
-            &proc_cfg,
-            &mut session.fallback_proxy,
-            bundle,
-            env_bundle,
-            base_query,
-            assumption_terms,
-            &session.registered_terms,
-            probe_registered_bools,
-            &session.polarities,
-            config,
-        )
-        .await?;
+        let proc_changed = session.base_solver_timeout_ms != config.solver_timeout_ms
+            || session.base_cvc5_path != config.cvc5_path;
+        let (out, spawned_mon, extra_spawns) = if proc_changed {
+            let mut temp_proxy = JoinedProxySolver::new(proc_cfg.clone());
+            let res = solve_env_custom_query_oneshot_with_proxy(
+                &proc_cfg,
+                &mut temp_proxy,
+                bundle,
+                env_bundle,
+                base_query,
+                assumption_terms,
+                &session.registered_terms,
+                probe_registered_bools,
+                &session.polarities,
+                config,
+            )
+            .await;
+            let spawns = temp_proxy.process_spawns();
+            temp_proxy.clean_up().await;
+            let (out, spawned_mon) = res?;
+            (out, spawned_mon, spawns)
+        } else {
+            let (out, spawned_mon) = solve_env_custom_query_oneshot_with_proxy(
+                &proc_cfg,
+                &mut session.fallback_proxy,
+                bundle,
+                env_bundle,
+                base_query,
+                assumption_terms,
+                &session.registered_terms,
+                probe_registered_bools,
+                &session.polarities,
+                config,
+            )
+            .await?;
+            (out, spawned_mon, 0)
+        };
         session.extra_user_probes += 1;
         session.extra_check_sat_calls += 1;
+        session.extra_process_spawns = session.extra_process_spawns.saturating_add(extra_spawns);
         if matches!(out.outcome, CheckOutcome::Counterexample { .. }) {
             session.extra_replays += 1;
         }
@@ -3071,91 +4189,96 @@ pub async fn solve_env_custom_query_with_session(
         frame_id,
     );
 
-    let (frame_assertions, assumptions, lit_to_caller, exact_target_exprs, exact_assumptions) =
-        match compiled_probe {
-            CompiledIncrementalProbe::TargetAlwaysFalse => {
-                let (tier, bcert) = match base_query.mode {
-                    EnvQueryMode::OverApproxTier1 if session.has_leaves => {
-                        (TierLevel::Tier1AbstractOver, None)
-                    }
-                    _ => (
-                        TierLevel::Tier0ZeroHistory,
-                        Some(BoundCertificate::ZeroHistory),
-                    ),
-                };
-                session.extra_user_probes += 1;
-                session.sync_metrics();
-                return Ok(CustomQuerySessionOutput {
-                    outcome: CheckOutcome::Proved {
-                        scope: make_scope(config, session.provider_tier, tier, schedule, bcert),
-                    },
-                    core_status: if has_caller_assumptions {
-                        UnsatCoreStatus::ConfirmedEmpty
-                    } else {
-                        unavailable_core("no assumptions supplied")
-                    },
-                    probed_bools: Vec::new(),
-                });
-            }
-            CompiledIncrementalProbe::AssumptionAlwaysFalse(name) => {
-                let (tier, bcert) = match base_query.mode {
-                    EnvQueryMode::OverApproxTier1 if session.has_leaves => {
-                        (TierLevel::Tier1AbstractOver, None)
-                    }
-                    _ => (
-                        TierLevel::Tier0ZeroHistory,
-                        Some(BoundCertificate::ZeroHistory),
-                    ),
-                };
-                session.extra_user_probes += 1;
-                session.sync_metrics();
-                return Ok(CustomQuerySessionOutput {
-                    outcome: CheckOutcome::Proved {
-                        scope: make_scope(config, session.provider_tier, tier, schedule, bcert),
-                    },
-                    core_status: UnsatCoreStatus::Assumptions(vec![name]),
-                    probed_bools: Vec::new(),
-                });
-            }
-            CompiledIncrementalProbe::NeedsFreshCapture => {
-                let (out, spawned_mon) = solve_env_custom_query_oneshot_with_proxy(
-                    &session.proc_cfg,
-                    &mut session.fallback_proxy,
-                    bundle,
-                    env_bundle,
-                    base_query,
-                    assumption_terms,
-                    &session.registered_terms,
-                    probe_registered_bools,
-                    &session.polarities,
-                    config,
-                )
-                .await?;
-                session.extra_user_probes += 1;
-                session.extra_check_sat_calls += 1;
-                if matches!(out.outcome, CheckOutcome::Counterexample { .. }) {
-                    session.extra_replays += 1;
+    let (
+        frame_assertions,
+        mut assumptions,
+        mut lit_to_caller,
+        exact_target_exprs,
+        exact_assumptions,
+    ) = match compiled_probe {
+        CompiledIncrementalProbe::TargetAlwaysFalse => {
+            let (tier, bcert) = match base_query.mode {
+                EnvQueryMode::OverApproxTier1 if session.has_leaves => {
+                    (TierLevel::Tier1AbstractOver, None)
                 }
-                if spawned_mon {
-                    session.extra_process_spawns += 1;
+                _ => (
+                    TierLevel::Tier0ZeroHistory,
+                    Some(BoundCertificate::ZeroHistory),
+                ),
+            };
+            session.extra_user_probes += 1;
+            session.sync_metrics();
+            return Ok(CustomQuerySessionOutput {
+                outcome: CheckOutcome::Proved {
+                    scope: make_scope(config, session.provider_tier, tier, schedule, bcert),
+                },
+                core_status: if has_caller_assumptions {
+                    UnsatCoreStatus::ConfirmedEmpty
+                } else {
+                    unavailable_core("no assumptions supplied")
+                },
+                probed_bools: Vec::new(),
+            });
+        }
+        CompiledIncrementalProbe::AssumptionAlwaysFalse(name) => {
+            let (tier, bcert) = match base_query.mode {
+                EnvQueryMode::OverApproxTier1 if session.has_leaves => {
+                    (TierLevel::Tier1AbstractOver, None)
                 }
-                session.sync_metrics();
-                return Ok(out);
+                _ => (
+                    TierLevel::Tier0ZeroHistory,
+                    Some(BoundCertificate::ZeroHistory),
+                ),
+            };
+            session.extra_user_probes += 1;
+            session.sync_metrics();
+            return Ok(CustomQuerySessionOutput {
+                outcome: CheckOutcome::Proved {
+                    scope: make_scope(config, session.provider_tier, tier, schedule, bcert),
+                },
+                core_status: UnsatCoreStatus::Assumptions(vec![name]),
+                probed_bools: Vec::new(),
+            });
+        }
+        CompiledIncrementalProbe::NeedsFreshCapture => {
+            let (out, spawned_mon) = solve_env_custom_query_oneshot_with_proxy(
+                &session.proc_cfg,
+                &mut session.fallback_proxy,
+                bundle,
+                env_bundle,
+                base_query,
+                assumption_terms,
+                &session.registered_terms,
+                probe_registered_bools,
+                &session.polarities,
+                config,
+            )
+            .await?;
+            session.extra_user_probes += 1;
+            session.extra_check_sat_calls += 1;
+            if matches!(out.outcome, CheckOutcome::Counterexample { .. }) {
+                session.extra_replays += 1;
             }
-            CompiledIncrementalProbe::Ready {
-                frame_assertions,
-                assumptions,
-                lit_to_caller,
-                exact_target_exprs,
-                exact_assumptions,
-            } => (
-                frame_assertions,
-                assumptions,
-                lit_to_caller,
-                exact_target_exprs,
-                exact_assumptions,
-            ),
-        };
+            if spawned_mon {
+                session.extra_process_spawns += 1;
+            }
+            session.sync_metrics();
+            return Ok(out);
+        }
+        CompiledIncrementalProbe::Ready {
+            frame_assertions,
+            assumptions,
+            lit_to_caller,
+            exact_target_exprs,
+            exact_assumptions,
+        } => (
+            frame_assertions,
+            assumptions,
+            lit_to_caller,
+            exact_target_exprs,
+            exact_assumptions,
+        ),
+    };
 
     let replay_query = if assumption_terms.is_empty() {
         base_query.clone()
@@ -3166,9 +4289,49 @@ pub async fn solve_env_custom_query_with_session(
         q
     };
 
-    // Fast path 1: pure-static env (`!has_leaves`) handles all modes directly on the persistent
-    // incremental `cvc5` process with pointwise deterministic Rhai global lemmas and core caching.
-    if !session.has_leaves {
+    // Fast path 1: pure-static env (`!has_leaves`, validity `Unbounded`) and stateful
+    // `EnvQueryMode::ZeroHistory` (`has_leaves == true`, validity `BoundedK(0)`, isolated from
+    // `Unbounded` and `BoundedK(k >= 1)` via `CoreValidity::applies_to` and gated by `sess_zero_hist`)
+    // run directly on the persistent incremental `cvc5` process with pointwise global lemmas and core caching.
+    let use_inc_zero_hist = session.has_leaves
+        && matches!(base_query.mode, EnvQueryMode::ZeroHistory)
+        && matches!(
+            &session.state,
+            SessionBaseState::Ready(ready)
+                if ready.zero_hist.is_some() || ready.zero_hist_unsupported.is_some()
+        );
+    if !session.has_leaves || use_inc_zero_hist {
+        if use_inc_zero_hist {
+            let SessionBaseState::Ready(ready) = &session.state else {
+                return Err(Error::Serialization(
+                    "session state unexpectedly empty".into(),
+                ));
+            };
+            if let Some(reason) = ready.zero_hist_unsupported.clone() {
+                session.sync_metrics();
+                return Ok(CustomQuerySessionOutput {
+                    outcome: CheckOutcome::Unknown { reason },
+                    core_status: unavailable_core("query was not proved unsat"),
+                    probed_bools: Vec::new(),
+                });
+            }
+            if let Some(zh) = &ready.zero_hist
+                && !lit_to_caller.contains_key(&zh.k0_lit)
+            {
+                lit_to_caller.insert(zh.k0_lit.clone(), None);
+                assumptions.push(zh.k0_lit.clone());
+            }
+        }
+        let validity = if use_inc_zero_hist {
+            CoreValidity::BoundedK(0)
+        } else {
+            CoreValidity::Unbounded
+        };
+        let bcert = if use_inc_zero_hist {
+            Some(BoundCertificate::BoundedFallback { max_history_k: 0 })
+        } else {
+            Some(BoundCertificate::ZeroHistory)
+        };
         let max_probe_rounds = config.tier2.provider_cegar_max_rounds;
         let mut probe_rounds_used = 0usize;
         let out = loop {
@@ -3187,8 +4350,18 @@ pub async fn solve_env_custom_query_with_session(
                         probed_bools: Vec::new(),
                     };
                 }
+                let k0_vq: &[String] = if use_inc_zero_hist {
+                    ready
+                        .zero_hist
+                        .as_ref()
+                        .map(|zh| zh.k0_value_queries.as_slice())
+                        .unwrap_or(&[])
+                } else {
+                    &[]
+                };
                 let value_queries = build_session_value_queries(
                     &ready.root_value_queries,
+                    k0_vq,
                     &ready.registered_value_queries,
                     probe_registered_bools,
                 );
@@ -3204,7 +4377,7 @@ pub async fn solve_env_custom_query_with_session(
                     .check_scoped_frame_or_fallback(
                         &frame,
                         true,
-                        CoreValidity::Unbounded,
+                        validity,
                         Some(&mut session.core_cache),
                         &mut session.fallback_proxy,
                     )
@@ -3228,7 +4401,7 @@ pub async fn solve_env_custom_query_with_session(
                                 eff_tier,
                                 TierLevel::Tier0ZeroHistory,
                                 schedule,
-                                Some(BoundCertificate::ZeroHistory),
+                                bcert,
                             ),
                         },
                         core_status: mapped,
@@ -3265,9 +4438,29 @@ pub async fn solve_env_custom_query_with_session(
                         )?
                     };
                     let vs = bundle.augmented_schema().as_ref();
-                    let events =
-                        materialize_pure_cedar_event(&cedar, &session.universe, vs, config.mirror)?;
-                    let (replay_res, prov_obs, entered_cedar, _) = replay_single_side_capturing(
+                    let events = if use_inc_zero_hist {
+                        let SessionBaseState::Ready(ready) = &session.state else {
+                            return Err(Error::Serialization(
+                                "session state unexpectedly empty".into(),
+                            ));
+                        };
+                        let Some(zh) = &ready.zero_hist else {
+                            return Err(Error::Serialization(
+                                "zero-history base unexpectedly absent".into(),
+                            ));
+                        };
+                        materialize_tier3_trace(
+                            &zh.k0_meta,
+                            &map,
+                            &cedar,
+                            &session.universe,
+                            vs,
+                            config.mirror,
+                        )?
+                    } else {
+                        materialize_pure_cedar_event(&cedar, &session.universe, vs, config.mirror)?
+                    };
+                    let replay = replay_single_side_capturing(
                         bundle,
                         env_bundle,
                         &replay_query,
@@ -3278,10 +4471,19 @@ pub async fn solve_env_custom_query_with_session(
                     if let SessionBaseState::Ready(ready) = &mut session.state {
                         ready.inc_session.record_replay();
                     }
-                    match replay_res {
+                    match replay.result {
                         Ok(witness) => {
                             let probed_bools = if probe_registered_bools {
-                                extract_probed_bools(&session.registered_lits, &map)
+                                compute_probed_bools(
+                                    session.provider_tier,
+                                    &session.registered_terms,
+                                    &session.registered_lits,
+                                    &map,
+                                    replay.last_cedar_env.as_ref(),
+                                    bundle,
+                                    env_bundle,
+                                    !replay.prov_obs.is_empty(),
+                                )
                             } else {
                                 Vec::new()
                             };
@@ -3313,9 +4515,10 @@ pub async fn solve_env_custom_query_with_session(
                                     bundle,
                                     &ready.base_prov_bindings,
                                     &cedar,
-                                    &prov_obs,
-                                    entered_cedar,
+                                    &replay.prov_obs,
+                                    replay.entered_cedar,
                                     last_conformed,
+                                    &replay.last_response_errors,
                                     guard_prov_err,
                                     &mut session.pw_cache,
                                     &mut session.error_blocks,
@@ -3398,6 +4601,12 @@ pub async fn solve_env_custom_query_with_session(
 
         match t1_res {
             IncrementalCheckResult::Unsat { core } => {
+                let total_rounds = session
+                    .pw_cache
+                    .rounds_used()
+                    .saturating_add(session.error_blocks.len());
+                let eff_tier =
+                    effective_provider_tier_after_cache(session.provider_tier, total_rounds);
                 let mapped = map_session_core_status(core, &lit_to_caller, has_caller_assumptions);
                 let bcert = if matches!(base_query.mode, EnvQueryMode::ExactOrBounded)
                     && session.tier_cert.tier == TierLevel::Tier2ExactDecidable
@@ -3411,7 +4620,7 @@ pub async fn solve_env_custom_query_with_session(
                     outcome: CheckOutcome::Proved {
                         scope: make_scope(
                             config,
-                            session.provider_tier,
+                            eff_tier,
                             TierLevel::Tier1AbstractOver,
                             schedule,
                             bcert,
@@ -3470,6 +4679,7 @@ pub async fn solve_env_custom_query_with_session(
             literal_entities: &ready.literal_entities,
             base_builtins: &ready.base_builtins,
             cedar_prefix: &ready.cedar_prefix,
+            compiled_base: &ready.compiled_cedar_base,
             query: base_query,
             replay_query: &replay_query,
             assumptions: &exact_assumptions,
@@ -3506,9 +4716,18 @@ pub async fn solve_env_custom_query_with_session(
     }
     let probed_bools = if probe_registered_bools
         && matches!(outcome, CheckOutcome::Counterexample { .. })
-        && let Some(map) = sat_map.as_ref()
+        && let Some(cap) = sat_map.as_ref()
     {
-        extract_probed_bools(&session.registered_lits, map)
+        compute_probed_bools(
+            session.provider_tier,
+            &session.registered_terms,
+            &session.registered_lits,
+            &cap.extracted,
+            cap.concrete_env.as_ref(),
+            bundle,
+            env_bundle,
+            cap.has_provider_observations,
+        )
     } else {
         Vec::new()
     };
@@ -3521,7 +4740,14 @@ pub async fn solve_env_custom_query_with_session(
 }
 
 type ExtractedValueMap = BTreeMap<String, String>;
-type SingleSolveOutput = (CheckOutcome, UnsatCoreStatus, Option<ExtractedValueMap>);
+
+struct SatModelCapture {
+    extracted: ExtractedValueMap,
+    concrete_env: Option<(cedar_policy::Request, cedar_policy::Entities)>,
+    has_provider_observations: bool,
+}
+
+type SingleSolveOutput = (CheckOutcome, UnsatCoreStatus, Option<SatModelCapture>);
 
 fn append_unique_value_queries(extra: &[String], em: &mut SmtEmitter) {
     if extra.is_empty() {
@@ -3552,6 +4778,7 @@ struct SingleSideCtx<'a> {
     literal_entities: &'a BTreeSet<(String, String)>,
     base_builtins: &'a BTreeSet<String>,
     cedar_prefix: &'a str,
+    compiled_base: &'a CompiledBaseScript,
     query: &'a CustomEnvQuery,
     replay_query: &'a CustomEnvQuery,
     assumptions: &'a [IndexedAssumption],
@@ -3713,6 +4940,7 @@ async fn solve_env_custom_query_internal(
         q
     };
 
+    let compiled_base = CompiledBaseScript::compile(&cedar_prefix)?;
     let sctx = SingleSideCtx {
         bundle,
         env_bundle,
@@ -3722,6 +4950,7 @@ async fn solve_env_custom_query_internal(
         literal_entities: &literal_entities,
         base_builtins: &builtins,
         cedar_prefix: &cedar_prefix,
+        compiled_base: &compiled_base,
         query: base_query,
         replay_query: &replay_query,
         assumptions: &indexed_assumptions,
@@ -3780,7 +5009,7 @@ async fn dispatch_single_side_ctx(
                 if has_leaves { Some(0) } else { None },
                 TierLevel::Tier0ZeroHistory,
                 bcert,
-                !has_leaves,
+                true,
                 config,
             )
             .await
@@ -4093,9 +5322,11 @@ async fn run_single_tier1(
     }
     let (act_lits, act_map) = emit_assumption_activations(ctx.assumptions, &mut em);
     frame.extension_script = em.lines;
-    frame.value_queries = em.value_queries;
+    frame.value_queries = Vec::new();
     frame.assumptions = act_lits;
-    let res = proxy.execute_raw_frame(ctx.cedar_prefix, &frame).await?;
+    let res = proxy
+        .execute_compiled_frame_with_model_opt(ctx.compiled_base, &frame, false)
+        .await?;
     Ok((res, act_map))
 }
 
@@ -4240,21 +5471,24 @@ async fn solve_single_tier2_widening(
                             ));
                         }
                         MaterializedTrace::Events(events) => {
-                            let (replay_res, prov_obs, entered_cedar, _) =
-                                replay_single_side_capturing(
-                                    ctx.bundle,
-                                    ctx.env_bundle,
-                                    ctx.replay_query,
-                                    ctx.allow_pre_cedar_fail_closed,
-                                    &events,
-                                    config,
-                                );
-                            match replay_res {
+                            let replay = replay_single_side_capturing(
+                                ctx.bundle,
+                                ctx.env_bundle,
+                                ctx.replay_query,
+                                ctx.allow_pre_cedar_fail_closed,
+                                &events,
+                                config,
+                            );
+                            match replay.result {
                                 Ok(witness) => {
                                     return Ok((
                                         CheckOutcome::Counterexample { witness },
                                         unavailable_core("query was not proved unsat"),
-                                        Some(map),
+                                        Some(SatModelCapture {
+                                            extracted: map,
+                                            concrete_env: replay.last_cedar_env,
+                                            has_provider_observations: !replay.prov_obs.is_empty(),
+                                        }),
                                     ));
                                 }
                                 Err(Error::ReplayMismatch { detail, .. })
@@ -4274,9 +5508,10 @@ async fn solve_single_tier2_widening(
                                         ctx.bundle,
                                         &used_bindings,
                                         &cedar,
-                                        &prov_obs,
-                                        entered_cedar,
+                                        &replay.prov_obs,
+                                        replay.entered_cedar,
                                         last_conformed,
+                                        &replay.last_response_errors,
                                         allow_error_blocking,
                                         &mut pw_cache,
                                         &mut error_blocks,
@@ -4381,7 +5616,9 @@ async fn run_single_tier2_stage(
     frame.extension_script = em.lines;
     frame.value_queries = em.value_queries;
     frame.assumptions = act_lits;
-    let res = proxy.execute_raw_frame(ctx.cedar_prefix, &frame).await?;
+    let res = proxy
+        .execute_compiled_frame(ctx.compiled_base, &frame)
+        .await?;
     Ok((res, meta, bindings, act_map))
 }
 
@@ -4540,7 +5777,7 @@ async fn solve_single_bapa_distinct(
                         ));
                     }
                     MaterializedTrace::Events(events) => {
-                        let (replay_res, prov_obs, entered_cedar, _) = replay_single_side_capturing(
+                        let replay = replay_single_side_capturing(
                             ctx.bundle,
                             ctx.env_bundle,
                             ctx.replay_query,
@@ -4548,12 +5785,16 @@ async fn solve_single_bapa_distinct(
                             &events,
                             config,
                         );
-                        match replay_res {
+                        match replay.result {
                             Ok(witness) => {
                                 return Ok((
                                     CheckOutcome::Counterexample { witness },
                                     unavailable_core("query was not proved unsat"),
-                                    Some(map),
+                                    Some(SatModelCapture {
+                                        extracted: map,
+                                        concrete_env: replay.last_cedar_env,
+                                        has_provider_observations: !replay.prov_obs.is_empty(),
+                                    }),
                                 ));
                             }
                             Err(Error::ReplayMismatch { detail, .. })
@@ -4570,9 +5811,10 @@ async fn solve_single_bapa_distinct(
                                     ctx.bundle,
                                     &used_bindings,
                                     &cedar,
-                                    &prov_obs,
-                                    entered_cedar,
+                                    &replay.prov_obs,
+                                    replay.entered_cedar,
                                     last_conformed,
+                                    &replay.last_response_errors,
                                     allow_error_blocking,
                                     &mut pw_cache,
                                     &mut error_blocks,
@@ -4659,7 +5901,9 @@ async fn run_single_bapa_stage(
     frame.extension_script = em.lines;
     frame.value_queries = em.value_queries;
     frame.assumptions = act_lits;
-    let res = proxy.execute_raw_frame(ctx.cedar_prefix, &frame).await?;
+    let res = proxy
+        .execute_compiled_frame(ctx.compiled_base, &frame)
+        .await?;
     Ok((res, meta, bindings, act_map))
 }
 
@@ -4719,20 +5963,32 @@ fn run_monitor_terminal_check(
     }
 }
 
+fn bundle_monitor_has_pks(
+    bundle: &CompiledDogwoodBundle,
+    universe: &EventUniverse,
+    side: usize,
+    config: &AnalysisConfig,
+) -> bool {
+    let localized_pks = !bundle.lowered().partition_keys().is_empty()
+        && (bundle.engine_mode() == EngineMode::Partitioned
+            || (config.mirror == MirrorMode::Strict
+                && config.clock != crate::ClockDiscipline::Arrival));
+    localized_pks
+        || universe
+            .side_partition_keys
+            .get(side)
+            .is_some_and(|p| !p.is_empty())
+}
+
 async fn solve_single_clock_monitor(
     proc_cfg: &Cvc5ProcessConfig,
     ctx: &SingleSideCtx<'_>,
     bound_cert: Option<BoundCertificate>,
     config: &AnalysisConfig,
-) -> Result<Option<(CheckOutcome, Option<ExtractedValueMap>)>> {
+) -> Result<Option<(CheckOutcome, Option<SatModelCapture>)>> {
     let schedule = DeploymentSchedule::ColdStart;
     let mon_leaves = localized_monitor_leaves(ctx.bundle, config);
-    let has_pks = !ctx.bundle.lowered().partition_keys().is_empty()
-        || ctx
-            .universe
-            .side_partition_keys
-            .first()
-            .is_some_and(|p| !p.is_empty());
+    let has_pks = bundle_monitor_has_pks(ctx.bundle, ctx.universe, 0, config);
     let Ok(compiled) = compile_conditions_to_monitor_with_partition_keys(
         &[mon_leaves.as_slice()],
         ctx.universe,
@@ -4915,13 +6171,14 @@ async fn solve_single_clock_monitor(
                         is_valid_terminal_letter(&compiled, ctx.universe, 1, letter_id, vis_mask)
                             && monitor_outputs_match(&cand_assign, vals)
                             && compiled.alphabet.get(letter_id).is_some_and(|l| {
-                                terminal_letter_matches_cedar(
+                                terminal_letter_matches_cedar_with_mirror(
                                     l,
                                     &compiled,
                                     &leaf_hints,
                                     &cedar,
                                     ctx.universe,
                                     vs,
+                                    config.mirror,
                                 )
                             })
                     },
@@ -5047,7 +6304,7 @@ async fn solve_single_clock_monitor(
                             return Ok(None);
                         };
                         session.record_replay();
-                        let (replay_res, _, _, _) = replay_single_side_capturing(
+                        let replay = replay_single_side_capturing(
                             ctx.bundle,
                             ctx.env_bundle,
                             ctx.replay_query,
@@ -5056,11 +6313,15 @@ async fn solve_single_clock_monitor(
                             config,
                         );
                         session.close().await;
-                        match replay_res {
+                        match replay.result {
                             Ok(witness) => {
                                 return Ok(Some((
                                     CheckOutcome::Counterexample { witness },
-                                    Some(map),
+                                    Some(SatModelCapture {
+                                        extracted: map,
+                                        concrete_env: replay.last_cedar_env,
+                                        has_provider_observations: !replay.prov_obs.is_empty(),
+                                    }),
                                 )));
                             }
                             Err(Error::ReplayMismatch { detail, .. })
@@ -5122,10 +6383,11 @@ async fn solve_single_tier3_or_pure(
         Some(k) => prepare_single_platform_contract_blocks(ctx, k, config).await?,
         None => None,
     };
-    let prefix_to_use = prepared_contract
-        .as_ref()
-        .map(|p| p.combined_prefix.as_str())
-        .unwrap_or(ctx.cedar_prefix);
+    let contract_compiled_base = match &prepared_contract {
+        Some(p) => Some(CompiledBaseScript::compile(&p.combined_prefix)?),
+        None => None,
+    };
+    let base_to_use = contract_compiled_base.as_ref().unwrap_or(ctx.compiled_base);
     let literals_to_use = prepared_contract
         .as_ref()
         .map(|p| &p.all_literals)
@@ -5147,11 +6409,13 @@ async fn solve_single_tier3_or_pure(
             )
         });
         let mut relaxed_req_sigs = BTreeSet::new();
+        let mut slot_branch_syms: Vec<PreparedSlotBranchSym> = Vec::new();
         if let Some(meta) = &tier3_meta {
             let slot_allowed = if let Some(prepared) = &prepared_contract {
-                let (terms, relaxed) =
-                    build_single_slot_allowed_terms(ctx, &bridge, meta, prepared, config, &mut em);
+                let (terms, relaxed, syms) =
+                    build_single_slot_allowed_terms(ctx, meta, prepared, config, &mut em);
                 relaxed_req_sigs = relaxed;
+                slot_branch_syms = syms;
                 terms
             } else {
                 None
@@ -5199,7 +6463,7 @@ async fn solve_single_tier3_or_pure(
         frame.value_queries = em.value_queries;
         frame.assumptions = act_lits;
 
-        match proxy.execute_raw_frame(prefix_to_use, &frame).await? {
+        match proxy.execute_compiled_frame(base_to_use, &frame).await? {
             ProxyCheckResult::Unsat { core_status, .. } => {
                 let eff_tier = effective_provider_tier_after_cache(
                     ctx.provider_tier,
@@ -5209,10 +6473,6 @@ async fn solve_single_tier3_or_pure(
                     unavailable_core("no assumptions supplied")
                 } else if emit_core_on_unsat {
                     map_core_status(core_status, &act_map)
-                } else if tier_used == TierLevel::Tier0ZeroHistory {
-                    unavailable_core(
-                        "bounded zero-history (K=0) UNSAT does not establish an unbounded core",
-                    )
                 } else {
                     unavailable_core("bounded Tier-3 UNSAT does not establish an unbounded core")
                 };
@@ -5245,28 +6505,85 @@ async fn solve_single_tier3_or_pure(
                     ctx.bundle,
                     ctx.env_bundle,
                 )?;
+                let mut hist_cedars: BTreeMap<usize, DecodedCedarState> = BTreeMap::new();
+                if let (Some(meta), Some(prepared)) = (&tier3_meta, &prepared_contract) {
+                    let last_idx = meta.slots.len().saturating_sub(1);
+                    for (j, sv) in meta.slots.iter().enumerate().take(last_idx) {
+                        let active = map.get(&sv.active_var).is_some_and(|s| s.trim() == "true");
+                        if !active {
+                            continue;
+                        }
+                        let sig_id = match sv.event_slot.fixed_sig {
+                            Some(id) => id,
+                            None => map
+                                .get(&sv.event_slot.sig_var)
+                                .and_then(|s| decode_smt_int(s))
+                                .map(|v| v.max(0) as usize)
+                                .unwrap_or(0),
+                        };
+                        let Some(entries) =
+                            prepared.per_slot_blocks.get(j).and_then(|m| m.get(&sig_id))
+                        else {
+                            continue;
+                        };
+                        let winning_env_idx = slot_branch_syms
+                            .iter()
+                            .find(|bs| {
+                                bs.slot_idx == j
+                                    && bs.sig_id == sig_id
+                                    && (bs.allow_sym == "true"
+                                        || map
+                                            .get(&bs.allow_sym)
+                                            .is_some_and(|s| s.trim() == "true"))
+                            })
+                            .map(|bs| bs.env_idx);
+                        let Some(env_idx) = winning_env_idx else {
+                            continue;
+                        };
+                        let Some(CapturedReqEnvDecision::Block {
+                            env_bundle: req_env,
+                            plan,
+                            index,
+                            ..
+                        }) = entries.get(env_idx)
+                        else {
+                            continue;
+                        };
+                        if let Ok(req_cedar) = decode_cedar_state(
+                            raw_model,
+                            &map,
+                            plan,
+                            index,
+                            literals_to_use,
+                            ctx.bundle,
+                            req_env,
+                        ) {
+                            hist_cedars.insert(j, req_cedar);
+                        }
+                    }
+                }
                 let vs = ctx.bundle.augmented_schema().as_ref();
                 let events = match &tier3_meta {
-                    Some(meta) => materialize_tier3_trace(
+                    Some(meta) => materialize_tier3_trace_with_isolated_hist_entities(
                         meta,
                         &map,
                         &cedar,
+                        &hist_cedars,
                         ctx.universe,
                         vs,
                         config.mirror,
                     )?,
                     None => materialize_pure_cedar_event(&cedar, ctx.universe, vs, config.mirror)?,
                 };
-                let (replay_res, prov_obs, entered_cedar, step_decisions) =
-                    replay_single_side_capturing(
-                        ctx.bundle,
-                        ctx.env_bundle,
-                        ctx.replay_query,
-                        ctx.allow_pre_cedar_fail_closed,
-                        &events,
-                        config,
-                    );
-                match replay_res {
+                let replay = replay_single_side_capturing(
+                    ctx.bundle,
+                    ctx.env_bundle,
+                    ctx.replay_query,
+                    ctx.allow_pre_cedar_fail_closed,
+                    &events,
+                    config,
+                );
+                match replay.result {
                     Ok(witness) => {
                         if let Some(meta) = &tier3_meta
                             && !verify_concrete_platform_contract_responses(
@@ -5274,7 +6591,7 @@ async fn solve_single_tier3_or_pure(
                                 &map,
                                 ctx.universe,
                                 &relaxed_req_sigs,
-                                &step_decisions,
+                                &replay.step_decisions,
                                 config,
                             )
                         {
@@ -5289,7 +6606,11 @@ async fn solve_single_tier3_or_pure(
                         return Ok((
                             CheckOutcome::Counterexample { witness },
                             unavailable_core("query was not proved unsat"),
-                            Some(map),
+                            Some(SatModelCapture {
+                                extracted: map,
+                                concrete_env: replay.last_cedar_env,
+                                has_provider_observations: !replay.prov_obs.is_empty(),
+                            }),
                         ));
                     }
                     Err(Error::ReplayMismatch { detail, .. })
@@ -5305,9 +6626,10 @@ async fn solve_single_tier3_or_pure(
                             ctx.bundle,
                             &bindings,
                             &cedar,
-                            &prov_obs,
-                            entered_cedar,
+                            &replay.prov_obs,
+                            replay.entered_cedar,
                             last_conformed,
+                            &replay.last_response_errors,
                             allow_error_blocking,
                             &mut pw_cache,
                             &mut error_blocks,
@@ -5332,6 +6654,15 @@ async fn solve_single_tier3_or_pure(
     }
 }
 
+struct SingleReplayCapture {
+    result: Result<TraceWitness>,
+    prov_obs: BTreeMap<String, serde_json::Value>,
+    entered_cedar: bool,
+    last_response_errors: Vec<String>,
+    step_decisions: Vec<Option<DecisionKind>>,
+    last_cedar_env: Option<(cedar_policy::Request, cedar_policy::Entities)>,
+}
+
 fn replay_single_side_capturing(
     bundle: &CompiledDogwoodBundle,
     env_bundle: &CompiledEnvBundle,
@@ -5339,12 +6670,7 @@ fn replay_single_side_capturing(
     allow_pre_cedar_fail_closed: bool,
     events: &[dogwood_language::Event],
     config: &AnalysisConfig,
-) -> (
-    Result<TraceWitness>,
-    BTreeMap<String, serde_json::Value>,
-    bool,
-    Vec<Option<DecisionKind>>,
-) {
+) -> SingleReplayCapture {
     let verifier = ReplayVerifier::new(config.clone());
     let spec = ReplaySideSpec {
         label: "policy",
@@ -5356,13 +6682,20 @@ fn replay_single_side_capturing(
     };
     let attempt = verifier.verify_sides_capturing(&[spec], DeploymentSchedule::ColdStart, events);
     let entered_cedar = attempt.entered_cedar.first().copied().unwrap_or(false);
+    let last_response_errors = attempt
+        .last_response_errors
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     let prov_obs = attempt.provider_observations;
     let mut step_decisions = Vec::new();
+    let mut last_cedar_env = None;
     let check_res = attempt.result.and_then(|run| {
         step_decisions = run.step_decisions.first().cloned().unwrap_or_default();
+        let captured_last = run.last_cedar_envs.into_iter().next().flatten();
         if !query.target_terms.is_empty() {
             let step = events.len().saturating_sub(1);
-            match run.last_cedar_envs.first().and_then(Option::as_ref) {
+            match captured_last.as_ref() {
                 Some((concrete_req, concrete_ents)) => {
                     verify_target_terms_on_concrete_env(
                         env_bundle,
@@ -5391,9 +6724,17 @@ fn replay_single_side_capturing(
                 }
             }
         }
+        last_cedar_env = captured_last;
         Ok(run.witness)
     });
-    (check_res, prov_obs, entered_cedar, step_decisions)
+    SingleReplayCapture {
+        result: check_res,
+        prov_obs,
+        entered_cedar,
+        last_response_errors,
+        step_decisions,
+        last_cedar_env,
+    }
 }
 
 /// 单独核查静态编译的非可选纯 Rhai Provider 是否存在可触发 `err_smt`（溢出/除零/缺失字段）的输入，
@@ -5471,7 +6812,8 @@ async fn check_provider_error_reachable(
     frame.extension_script = em.lines;
     frame.value_queries = em.value_queries;
 
-    let res = proxy.execute_raw_frame(&cedar_prefix, &frame).await?;
+    let compiled_base = CompiledBaseScript::compile(&cedar_prefix)?;
+    let res = proxy.execute_compiled_frame(&compiled_base, &frame).await?;
     let outcome = match res {
         ProxyCheckResult::Unsat { .. } => has_uncompiled_non_opt.then(uncompiled_unknown),
         ProxyCheckResult::Unknown { reason } => Some(CheckOutcome::Unknown { reason }),
@@ -5498,9 +6840,9 @@ async fn check_provider_error_reachable(
                 expect_error,
                 expected_leaves: BTreeMap::new(),
             };
-            let (replay_res, _, _, _) =
+            let replay =
                 replay_single_side_capturing(bundle, env_bundle, &err_query, true, &events, config);
-            match replay_res {
+            match replay.result {
                 Ok(witness) => Some(CheckOutcome::Counterexample { witness }),
                 Err(Error::ReplayMismatch { detail, .. }) => Some(CheckOutcome::Unknown {
                     reason: format!(
@@ -5534,6 +6876,36 @@ pub(crate) fn tier2_total_history(
         .fold(0u128, u128::saturating_add)
 }
 
+fn live_update_partition_keys_changed(
+    lhs: &CompiledDogwoodBundle,
+    rhs: &CompiledDogwoodBundle,
+    schedule: DeploymentSchedule,
+    config: &AnalysisConfig,
+) -> Option<String> {
+    if !matches!(schedule, DeploymentSchedule::LiveUpdate { .. }) {
+        return None;
+    }
+    let partition_requested = config.engine_mode == EngineMode::Partitioned
+        || lhs.engine_mode() == EngineMode::Partitioned
+        || rhs.engine_mode() == EngineMode::Partitioned;
+    if !partition_requested {
+        return None;
+    }
+    let old_keys = rhs.lowered().partition_keys();
+    let new_keys = lhs.lowered().partition_keys();
+    if old_keys == new_keys {
+        return None;
+    }
+    let fmt_keys = |ks: &[dogwood_language::PartitionKey]| -> Vec<String> {
+        ks.iter().map(|pk| pk.field_path.join(".")).collect()
+    };
+    Some(format!(
+        "LiveUpdate rejected by Authorizer::update_policies (PartitionKeysChanged): pre-update rhs partition keys {:?} differ from post-update lhs partition keys {:?}",
+        fmt_keys(old_keys),
+        fmt_keys(new_keys),
+    ))
+}
+
 /// 在两侧 `RequestEnv` 并集上执行双策略关系验证（`Implies` / `Equivalent` / `Disjoint`）。
 pub async fn compare_bundles(
     lhs: &CompiledDogwoodBundle,
@@ -5549,6 +6921,19 @@ pub async fn compare_bundles(
     }
     for e in rhs.envs() {
         union_envs.insert(e.env_summary().clone());
+    }
+
+    if let Some(reason) = live_update_partition_keys_changed(lhs, rhs, schedule, config) {
+        let outcomes = union_envs
+            .into_iter()
+            .map(|env| EnvComparisonOutcome {
+                env,
+                outcome: CheckOutcome::Unknown {
+                    reason: reason.clone(),
+                },
+            })
+            .collect();
+        return Ok(ComparisonReport::from_env_outcomes(kind, outcomes));
     }
 
     let mut outcomes = Vec::with_capacity(union_envs.len());
@@ -5651,6 +7036,7 @@ struct DualSideCtx<'a> {
     rhs_index: &'a CedarScriptIndex,
     literal_entities: &'a BTreeSet<(String, String)>,
     combined_prefix: &'a str,
+    compiled_base: &'a CompiledBaseScript,
     lhs_dec_smt: &'a str,
     rhs_dec_smt: &'a str,
     kind: ComparisonKind,
@@ -5672,7 +7058,10 @@ async fn compare_shared_env(
     );
 
     let universe = build_universe_for_config(&[lhs, rhs], lhs_env.env(), config);
-    if !universe.has_decision_sig() {
+    if !universe.has_decision_sig()
+        || (kind == ComparisonKind::Disjoint
+            && all_decision_sigs_mutually_exclusive(&universe, config.mirror, Some(lhs), Some(rhs)))
+    {
         return Ok(CheckOutcome::Proved {
             scope: make_scope(
                 config,
@@ -5738,6 +7127,7 @@ async fn compare_shared_env(
     literal_entities.extend(collect_literal_entities_from_items(&rhs_items, &rhs_index));
 
     let combined_prefix = format!("{}{}", render_items(&lhs_items), render_items(&rhs_items));
+    let compiled_base = CompiledBaseScript::compile(&combined_prefix)?;
     let lhs_dec_smt = lhs_index
         .var_smt(&lhs_dec_id)
         .map(|(s, _)| s.to_string())
@@ -5759,6 +7149,7 @@ async fn compare_shared_env(
         rhs_index: &rhs_index,
         literal_entities: &literal_entities,
         combined_prefix: &combined_prefix,
+        compiled_base: &compiled_base,
         lhs_dec_smt: &lhs_dec_smt,
         rhs_dec_smt: &rhs_dec_smt,
         kind,
@@ -5939,6 +7330,163 @@ async fn compare_shared_env(
     ))
 }
 
+fn action_ns_and_name(env_bundle: &CompiledEnvBundle) -> (Vec<String>, String) {
+    let act = env_bundle.env().action();
+    let ns = act
+        .type_name()
+        .to_string()
+        .split("::")
+        .map(ToString::to_string)
+        .collect();
+    let name = AsRef::<str>::as_ref(act.id()).to_string();
+    (ns, name)
+}
+
+fn entity_kind_equiv(a: &ValidatorEntityTypeKind, b: &ValidatorEntityTypeKind) -> bool {
+    match (a, b) {
+        (ValidatorEntityTypeKind::Enum(ca), ValidatorEntityTypeKind::Enum(cb)) => {
+            let sa: BTreeSet<&str> = ca.iter().map(AsRef::<str>::as_ref).collect();
+            let sb: BTreeSet<&str> = cb.iter().map(AsRef::<str>::as_ref).collect();
+            sa == sb
+        }
+        (ValidatorEntityTypeKind::Standard(_), ValidatorEntityTypeKind::Standard(_))
+        | (ValidatorEntityTypeKind::External, ValidatorEntityTypeKind::External) => true,
+        _ => false,
+    }
+}
+
+fn dual_request_schemas_differ(ctx: &DualSideCtx<'_>) -> bool {
+    let lvs = ctx.lhs.augmented_schema().as_ref();
+    let rvs = ctx.rhs.augmented_schema().as_ref();
+    let (ns, act_name) = action_ns_and_name(ctx.lhs_env);
+    let lattrs = find_action_context_attrs(lvs, &ns, &act_name);
+    let rattrs = find_action_context_attrs(rvs, &ns, &act_name);
+    match (lattrs, rattrs) {
+        (Some(la), Some(rb)) => {
+            if !attributes_equiv(la, rb, true) {
+                return true;
+            }
+        }
+        (None, None) => {}
+        _ => return true,
+    }
+    let l_ents: BTreeMap<String, _> = lvs
+        .entity_types()
+        .map(|ve| (ve.name().to_string(), ve))
+        .collect();
+    let r_ents: BTreeMap<String, _> = rvs
+        .entity_types()
+        .map(|ve| (ve.name().to_string(), ve))
+        .collect();
+    if l_ents.len() != r_ents.len() {
+        return true;
+    }
+    for (name, lve) in &l_ents {
+        let Some(rve) = r_ents.get(name) else {
+            return true;
+        };
+        if !entity_kind_equiv(&lve.kind, &rve.kind)
+            || !attributes_equiv(lve.attributes(), rve.attributes(), false)
+        {
+            return true;
+        }
+        let ld: BTreeSet<String> = lve.descendants.iter().map(ToString::to_string).collect();
+        let rd: BTreeSet<String> = rve.descendants.iter().map(ToString::to_string).collect();
+        if ld != rd {
+            return true;
+        }
+    }
+    false
+}
+
+fn query_dual_evok_vars(
+    terminal_ok: Option<&(String, String)>,
+    em: &mut SmtEmitter,
+) -> Option<(String, String)> {
+    let (lhs_ok, rhs_ok) = terminal_ok?;
+    let bind = |tag: &str, expr: &str, em: &mut SmtEmitter| -> String {
+        if expr == "true" || expr == "false" {
+            expr.to_string()
+        } else {
+            let v = em.declare_const(tag, "Bool");
+            em.assert(format!("(= {v} {expr})"));
+            em.query_value(v.clone());
+            v
+        }
+    };
+    let v0 = bind("evok_s0", lhs_ok, em);
+    let v1 = bind("evok_s1", rhs_ok, em);
+    Some((v0, v1))
+}
+
+fn eval_bool_sym(sym: &str, map: &BTreeMap<String, String>) -> Option<bool> {
+    match sym.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        other => match map.get(other).map(|s| s.trim()) {
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            _ => None,
+        },
+    }
+}
+
+fn should_prefer_rhs_witness(
+    ctx: &DualSideCtx<'_>,
+    evok_vars: Option<&(String, String)>,
+    map: &BTreeMap<String, String>,
+) -> bool {
+    let (lhs_ok, rhs_ok) = match evok_vars {
+        Some((l, r)) => (
+            eval_bool_sym(l, map).unwrap_or(true),
+            eval_bool_sym(r, map).unwrap_or(true),
+        ),
+        None => (true, true),
+    };
+    if !lhs_ok && rhs_ok {
+        return true;
+    }
+    if lhs_ok && !rhs_ok {
+        return false;
+    }
+    let lhs_dec = eval_bool_sym(ctx.lhs_dec_smt, map).unwrap_or(true);
+    let rhs_dec = eval_bool_sym(ctx.rhs_dec_smt, map).unwrap_or(false);
+    let lhs_eff = lhs_ok && lhs_dec;
+    let rhs_eff = rhs_ok && rhs_dec;
+    !lhs_eff && rhs_eff
+}
+
+fn decode_side_cedar_state<'a>(
+    ctx: &DualSideCtx<'a>,
+    use_rhs: bool,
+    raw_model: &str,
+    map: &BTreeMap<String, String>,
+) -> Result<(DecodedCedarState, &'a ValidatorSchema)> {
+    if use_rhs {
+        let cedar = decode_cedar_state(
+            raw_model,
+            map,
+            ctx.rhs_plan,
+            ctx.rhs_index,
+            ctx.literal_entities,
+            ctx.rhs,
+            ctx.rhs_env,
+        )?;
+        Ok((cedar, ctx.rhs.augmented_schema().as_ref()))
+    } else {
+        let cedar = decode_cedar_state(
+            raw_model,
+            map,
+            ctx.lhs_plan,
+            ctx.lhs_index,
+            ctx.literal_entities,
+            ctx.lhs,
+            ctx.lhs_env,
+        )?;
+        Ok((cedar, ctx.lhs.augmented_schema().as_ref()))
+    }
+}
+
 async fn run_dual_tier1(
     proxy: &mut JoinedProxySolver,
     ctx: &DualSideCtx<'_>,
@@ -5977,12 +7525,35 @@ async fn run_dual_tier1(
         config,
         &mut em,
     );
+    let terminal_ok = if config.domain == QueryDomain::SubmitDomain
+        || dual_decision_event_conformance_differs(Some(ctx.lhs), Some(ctx.rhs), ctx.universe)
+    {
+        let (term_slot, per_side_mirrors) =
+            declare_dual_terminal_slot(&mut em, ctx, "t1_cur", &lhs_bridge, config.mirror);
+        Some(dual_terminal_event_ok(
+            &term_slot,
+            &lhs_bridge,
+            &rhs_bridge,
+            ctx,
+            config.mirror,
+            per_side_mirrors,
+            &mut em,
+        ))
+    } else {
+        None
+    };
     em.assert(dual_effective_relation_assert(
         ctx.kind,
         ctx.lhs_dec_smt,
         ctx.rhs_dec_smt,
         &bindings,
+        terminal_ok.as_ref().map(|(l, r)| (l.as_str(), r.as_str())),
     ));
+    if dual_request_schemas_differ(ctx) && em.unsupported_reasons.is_empty() {
+        em.note_unsupported(
+            "双侧策略 Cedar schema（实体层级/枚举/属性/上下文）存在差异，无法无损桥接全部实体存储",
+        );
+    }
     if !em.unsupported_reasons.is_empty() {
         return Ok(ProxyCheckResult::Unknown {
             reason: format!(
@@ -5992,8 +7563,10 @@ async fn run_dual_tier1(
         });
     }
     frame.extension_script = em.lines;
-    frame.value_queries = em.value_queries;
-    proxy.execute_raw_frame(ctx.combined_prefix, &frame).await
+    frame.value_queries = Vec::new();
+    proxy
+        .execute_compiled_frame_with_model_opt(ctx.compiled_base, &frame, false)
+        .await
 }
 
 async fn solve_dual_clock_monitor(
@@ -6004,20 +7577,13 @@ async fn solve_dual_clock_monitor(
     provider_tier: ProviderModelTier,
     config: &AnalysisConfig,
 ) -> Result<Option<CheckOutcome>> {
+    if dual_decision_event_conformance_differs(Some(ctx.lhs), Some(ctx.rhs), ctx.universe) {
+        return Ok(None);
+    }
     let lhs_mon = localized_monitor_leaves(ctx.lhs, config);
     let rhs_mon = localized_monitor_leaves(ctx.rhs, config);
-    let lhs_has_pks = !ctx.lhs.lowered().partition_keys().is_empty()
-        || ctx
-            .universe
-            .side_partition_keys
-            .first()
-            .is_some_and(|p| !p.is_empty());
-    let rhs_has_pks = !ctx.rhs.lowered().partition_keys().is_empty()
-        || ctx
-            .universe
-            .side_partition_keys
-            .get(1)
-            .is_some_and(|p| !p.is_empty());
+    let lhs_has_pks = bundle_monitor_has_pks(ctx.lhs, ctx.universe, 0, config);
+    let rhs_has_pks = bundle_monitor_has_pks(ctx.rhs, ctx.universe, 1, config);
     let Ok(compiled) = compile_conditions_to_monitor_with_partition_keys(
         &[lhs_mon.as_slice(), rhs_mon.as_slice()],
         ctx.universe,
@@ -6027,6 +7593,7 @@ async fn solve_dual_clock_monitor(
         return Ok(None);
     };
 
+    let schemas_differ = dual_request_schemas_differ(ctx);
     let mut base_em = SmtEmitter::new(0);
     add_root_value_queries(
         ctx.lhs_plan,
@@ -6034,6 +7601,14 @@ async fn solve_dual_clock_monitor(
         ctx.literal_entities,
         &mut base_em,
     );
+    if schemas_differ {
+        add_root_value_queries(
+            ctx.rhs_plan,
+            ctx.rhs_index,
+            ctx.literal_entities,
+            &mut base_em,
+        );
+    }
     let lhs_bridge = CedarBridge::build(ctx.lhs_plan, ctx.lhs_index, &mut base_em);
     let rhs_bridge = CedarBridge::build(ctx.rhs_plan, ctx.rhs_index, &mut base_em);
     emit_dual_side_cedar_bridge(
@@ -6069,7 +7644,13 @@ async fn solve_dual_clock_monitor(
         ctx.lhs_dec_smt,
         ctx.rhs_dec_smt,
         &bindings,
+        None,
     ));
+    if schemas_differ && base_em.unsupported_reasons.is_empty() {
+        base_em.note_unsupported(
+            "双侧策略 Cedar schema（实体层级/枚举/属性/上下文）存在差异，无法无损桥接全部实体存储",
+        );
+    }
     if !base_em.unsupported_reasons.is_empty() {
         return Ok(Some(CheckOutcome::Unknown {
             reason: format!(
@@ -6080,6 +7661,13 @@ async fn solve_dual_clock_monitor(
     }
 
     let mut seen_queries: BTreeSet<String> = base_em.value_queries.iter().cloned().collect();
+    if schemas_differ {
+        for dec_sym in [ctx.lhs_dec_smt, ctx.rhs_dec_smt] {
+            if seen_queries.insert(dec_sym.to_string()) {
+                base_em.query_value(dec_sym.to_string());
+            }
+        }
+    }
     let mut leaf_bindings: Vec<(String, usize)> = Vec::new();
     for (side_idx, bridge) in [&lhs_bridge, &rhs_bridge].into_iter().enumerate() {
         if let Some(node_map) = compiled.leaf_node_map.get(side_idx) {
@@ -6130,7 +7718,6 @@ async fn solve_dual_clock_monitor(
     let zone_graph =
         MonitorZoneGraph::build(&compiled.program, &compiled.alphabet, &search_cfg).ok();
     let value_queries = base_em.value_queries;
-    let vs = ctx.lhs.augmented_schema().as_ref();
 
     for _ in 0..CLOCK_MONITOR_CEGAR_MAX_ITERS {
         let step_res = session
@@ -6191,15 +7778,8 @@ async fn solve_dual_clock_monitor(
                     return Ok(None);
                 }
 
-                let cedar = decode_cedar_state(
-                    &raw_model,
-                    &map,
-                    ctx.lhs_plan,
-                    ctx.lhs_index,
-                    ctx.literal_entities,
-                    ctx.lhs,
-                    ctx.lhs_env,
-                )?;
+                let prefer_rhs = schemas_differ && should_prefer_rhs_witness(ctx, None, &map);
+                let (cedar, vs) = decode_side_cedar_state(ctx, prefer_rhs, &raw_model, &map)?;
 
                 let pref_res = run_monitor_terminal_check(
                     zone_graph.as_ref(),
@@ -6208,13 +7788,14 @@ async fn solve_dual_clock_monitor(
                         is_valid_terminal_letter(&compiled, ctx.universe, 2, letter_id, vis_mask)
                             && monitor_outputs_match(&cand_assign, vals)
                             && compiled.alphabet.get(letter_id).is_some_and(|l| {
-                                terminal_letter_matches_cedar(
+                                terminal_letter_matches_cedar_with_mirror(
                                     l,
                                     &compiled,
                                     &leaf_hints,
                                     &cedar,
                                     ctx.universe,
                                     vs,
+                                    config.mirror,
                                 )
                             })
                     },
@@ -6365,8 +7946,10 @@ async fn solve_dual_tier2_widening(
     provider_tier: ProviderModelTier,
     config: &AnalysisConfig,
 ) -> Result<CheckOutcome> {
+    let schemas_differ = dual_request_schemas_differ(ctx);
     for &num_slots in stages {
-        let (res, meta) = run_dual_tier2_stage(proxy, ctx, num_slots, None, config).await?;
+        let (res, meta, evok_vars) =
+            run_dual_tier2_stage(proxy, ctx, num_slots, None, schemas_differ, config).await?;
         match res {
             ProxyCheckResult::Unsat { .. } => continue,
             ProxyCheckResult::Unknown { reason } => return Ok(CheckOutcome::Unknown { reason }),
@@ -6376,13 +7959,21 @@ async fn solve_dual_tier2_widening(
                 let mut map = values_to_map(&extracted_values);
                 let mut raw_model = proxy.last_raw_model().unwrap_or("").to_string();
                 let mut used_meta = meta;
+                let mut used_evok = evok_vars;
 
                 if tier2_total_history(&used_meta, &map)
                     > config.replay_budget.max_replay_events as u128
                 {
                     let cap = config.replay_budget.max_replay_events as u64;
-                    let (small_res, small_meta) =
-                        run_dual_tier2_stage(proxy, ctx, num_slots, Some(cap), config).await?;
+                    let (small_res, small_meta, small_evok) = run_dual_tier2_stage(
+                        proxy,
+                        ctx,
+                        num_slots,
+                        Some(cap),
+                        schemas_differ,
+                        config,
+                    )
+                    .await?;
                     if let ProxyCheckResult::Sat {
                         extracted_values: sv,
                         ..
@@ -6391,19 +7982,13 @@ async fn solve_dual_tier2_widening(
                         map = values_to_map(&sv);
                         raw_model = proxy.last_raw_model().unwrap_or("").to_string();
                         used_meta = small_meta;
+                        used_evok = small_evok;
                     }
                 }
 
-                let cedar = decode_cedar_state(
-                    &raw_model,
-                    &map,
-                    ctx.lhs_plan,
-                    ctx.lhs_index,
-                    ctx.literal_entities,
-                    ctx.lhs,
-                    ctx.lhs_env,
-                )?;
-                let vs = ctx.lhs.augmented_schema().as_ref();
+                let prefer_rhs =
+                    schemas_differ && should_prefer_rhs_witness(ctx, used_evok.as_ref(), &map);
+                let (cedar, vs) = decode_side_cedar_state(ctx, prefer_rhs, &raw_model, &map)?;
                 match materialize_tier2_or_budget(
                     &used_meta,
                     &map,
@@ -6442,7 +8027,7 @@ async fn solve_dual_tier2_widening(
                         });
                     }
                     MaterializedTrace::Events(events) => {
-                        return replay_dual_side(
+                        let primary = replay_dual_side(
                             ctx.lhs,
                             ctx.rhs,
                             ctx.kind,
@@ -6451,6 +8036,33 @@ async fn solve_dual_tier2_widening(
                             &events,
                             config,
                         );
+                        if let Err(Error::ReplayMismatch { .. }) = &primary
+                            && schemas_differ
+                            && let Ok((alt_cedar, alt_vs)) =
+                                decode_side_cedar_state(ctx, !prefer_rhs, &raw_model, &map)
+                            && let Ok(MaterializedTrace::Events(alt_events)) =
+                                materialize_tier2_or_budget(
+                                    &used_meta,
+                                    &map,
+                                    &alt_cedar,
+                                    ctx.universe,
+                                    alt_vs,
+                                    schedule,
+                                    config,
+                                )
+                            && let Ok(outcome) = replay_dual_side(
+                                ctx.lhs,
+                                ctx.rhs,
+                                ctx.kind,
+                                schedule,
+                                provider_tier,
+                                &alt_events,
+                                config,
+                            )
+                        {
+                            return Ok(outcome);
+                        }
+                        return primary;
                     }
                 }
             }
@@ -6472,11 +8084,17 @@ async fn run_dual_tier2_stage(
     ctx: &DualSideCtx<'_>,
     num_slots: usize,
     max_hist_override: Option<u64>,
+    schemas_differ: bool,
     config: &AnalysisConfig,
-) -> Result<(ProxyCheckResult, Tier2EncodedMeta)> {
+) -> Result<(ProxyCheckResult, Tier2EncodedMeta, Option<(String, String)>)> {
     let mut frame = proxy.begin_frame();
     let mut em = SmtEmitter::new(frame.frame_id);
     add_root_value_queries(ctx.lhs_plan, ctx.lhs_index, ctx.literal_entities, &mut em);
+    if schemas_differ {
+        add_root_value_queries(ctx.rhs_plan, ctx.rhs_index, ctx.literal_entities, &mut em);
+        em.query_value(ctx.lhs_dec_smt.to_string());
+        em.query_value(ctx.rhs_dec_smt.to_string());
+    }
     let lhs_bridge = CedarBridge::build(ctx.lhs_plan, ctx.lhs_index, &mut em);
     let rhs_bridge = CedarBridge::build(ctx.rhs_plan, ctx.rhs_index, &mut em);
     emit_dual_side_cedar_bridge(
@@ -6491,6 +8109,11 @@ async fn run_dual_tier2_stage(
         ctx.literal_entities,
         &mut em,
     );
+    if let Some(reason) =
+        dual_divergent_shared_pin_reason(ctx.lhs, ctx.rhs, ctx.universe, config.mirror)
+    {
+        em.note_unsupported(reason);
+    }
     let meta = encode_tier2_flat_multiplicity(
         &[(ctx.lhs, &lhs_bridge), (ctx.rhs, &rhs_bridge)],
         ctx.universe,
@@ -6508,12 +8131,31 @@ async fn run_dual_tier2_stage(
         config,
         &mut em,
     );
+    let (lhs_evok, rhs_evok) = dual_terminal_event_ok(
+        &meta.current_slot,
+        &lhs_bridge,
+        &rhs_bridge,
+        ctx,
+        config.mirror,
+        false,
+        &mut em,
+    );
+    let evok_pair = (lhs_evok, rhs_evok);
+    let evok_vars = schemas_differ
+        .then(|| query_dual_evok_vars(Some(&evok_pair), &mut em))
+        .flatten();
     em.assert(dual_effective_relation_assert(
         ctx.kind,
         ctx.lhs_dec_smt,
         ctx.rhs_dec_smt,
         &bindings,
+        Some((evok_pair.0.as_str(), evok_pair.1.as_str())),
     ));
+    if dual_request_schemas_differ(ctx) && em.unsupported_reasons.is_empty() {
+        em.note_unsupported(
+            "双侧策略 Cedar schema（实体层级/枚举/属性/上下文）存在差异，无法无损桥接全部实体存储",
+        );
+    }
     if !em.unsupported_reasons.is_empty() {
         return Ok((
             ProxyCheckResult::Unknown {
@@ -6523,12 +8165,15 @@ async fn run_dual_tier2_stage(
                 ),
             },
             meta,
+            evok_vars,
         ));
     }
     frame.extension_script = em.lines;
     frame.value_queries = em.value_queries;
-    let res = proxy.execute_raw_frame(ctx.combined_prefix, &frame).await?;
-    Ok((res, meta))
+    let res = proxy
+        .execute_compiled_frame(ctx.compiled_base, &frame)
+        .await?;
+    Ok((res, meta, evok_vars))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6542,9 +8187,15 @@ async fn solve_dual_tier3_or_pure(
     provider_tier: ProviderModelTier,
     config: &AnalysisConfig,
 ) -> Result<CheckOutcome> {
+    let schemas_differ = dual_request_schemas_differ(ctx);
     let mut frame = proxy.begin_frame();
     let mut em = SmtEmitter::new(frame.frame_id);
     add_root_value_queries(ctx.lhs_plan, ctx.lhs_index, ctx.literal_entities, &mut em);
+    if schemas_differ {
+        add_root_value_queries(ctx.rhs_plan, ctx.rhs_index, ctx.literal_entities, &mut em);
+        em.query_value(ctx.lhs_dec_smt.to_string());
+        em.query_value(ctx.rhs_dec_smt.to_string());
+    }
     let lhs_bridge = CedarBridge::build(ctx.lhs_plan, ctx.lhs_index, &mut em);
     let rhs_bridge = CedarBridge::build(ctx.rhs_plan, ctx.rhs_index, &mut em);
     emit_dual_side_cedar_bridge(
@@ -6559,6 +8210,17 @@ async fn solve_dual_tier3_or_pure(
         ctx.literal_entities,
         &mut em,
     );
+    if schemas_differ && em.unsupported_reasons.is_empty() {
+        em.note_unsupported(
+            "双侧策略 Cedar schema（实体层级/枚举/属性/上下文）存在差异，无法无损桥接全部实体存储",
+        );
+    }
+    if history_k.is_some()
+        && let Some(reason) =
+            dual_divergent_shared_pin_reason(ctx.lhs, ctx.rhs, ctx.universe, config.mirror)
+    {
+        em.note_unsupported(reason);
+    }
     let meta = history_k.map(|k| {
         encode_tier3_bounded(
             &[(ctx.lhs, &lhs_bridge), (ctx.rhs, &rhs_bridge)],
@@ -6585,6 +8247,34 @@ async fn solve_dual_tier3_or_pure(
             &mut em,
         );
     }
+    let (pure_terminal_slot, per_side_mirrors) = if meta.is_none()
+        && (config.domain == QueryDomain::SubmitDomain
+            || dual_decision_event_conformance_differs(Some(ctx.lhs), Some(ctx.rhs), ctx.universe))
+    {
+        let (slot, per_side) =
+            declare_dual_terminal_slot(&mut em, ctx, "t0_cur", &lhs_bridge, config.mirror);
+        (Some(slot), per_side)
+    } else {
+        (None, false)
+    };
+    let terminal_ok = meta
+        .as_ref()
+        .and_then(|m| m.slots.last().map(|s| &s.event_slot))
+        .or(pure_terminal_slot.as_ref())
+        .map(|slot| {
+            dual_terminal_event_ok(
+                slot,
+                &lhs_bridge,
+                &rhs_bridge,
+                ctx,
+                config.mirror,
+                meta.is_none() && per_side_mirrors,
+                &mut em,
+            )
+        });
+    let evok_vars = schemas_differ
+        .then(|| query_dual_evok_vars(terminal_ok.as_ref(), &mut em))
+        .flatten();
     let bindings = emit_provider_constraints(
         &[
             (ctx.lhs, &lhs_bridge, ctx.lhs_index),
@@ -6599,53 +8289,116 @@ async fn solve_dual_tier3_or_pure(
         ctx.lhs_dec_smt,
         ctx.rhs_dec_smt,
         &bindings,
+        terminal_ok.as_ref().map(|(l, r)| (l.as_str(), r.as_str())),
     ));
-    if !em.unsupported_reasons.is_empty() {
+    let unsupported_reason = if em.unsupported_reasons.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "保守回退（存在暂不支持的符号类型或表达式）: {}",
+            em.unsupported_reasons.join("; ")
+        ))
+    };
+    let has_unsupported_unicode = em
+        .unsupported_reasons
+        .iter()
+        .any(|r| r.contains("0x2FFFF") || r.contains("Unicode"));
+    if let Some(reason) = &unsupported_reason
+        && (!schemas_differ || has_unsupported_unicode)
+    {
         return Ok(CheckOutcome::Unknown {
-            reason: format!(
-                "保守回退（存在暂不支持的符号类型或表达式）: {}",
-                em.unsupported_reasons.join("; ")
-            ),
+            reason: reason.clone(),
         });
     }
     frame.extension_script = em.lines;
     frame.value_queries = em.value_queries;
 
-    match proxy.execute_raw_frame(ctx.combined_prefix, &frame).await? {
-        ProxyCheckResult::Unsat { .. } => Ok(CheckOutcome::Proved {
-            scope: make_scope(config, provider_tier, tier_used, schedule, bound_cert),
+    let check_res = match proxy
+        .execute_compiled_frame(ctx.compiled_base, &frame)
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some(reason) = unsupported_reason {
+                return Ok(CheckOutcome::Unknown { reason });
+            }
+            return Err(err);
+        }
+    };
+    match check_res {
+        ProxyCheckResult::Unsat { .. } => {
+            if let Some(reason) = unsupported_reason {
+                Ok(CheckOutcome::Unknown { reason })
+            } else {
+                Ok(CheckOutcome::Proved {
+                    scope: make_scope(config, provider_tier, tier_used, schedule, bound_cert),
+                })
+            }
+        }
+        ProxyCheckResult::Unknown { reason } => Ok(CheckOutcome::Unknown {
+            reason: unsupported_reason.unwrap_or(reason),
         }),
-        ProxyCheckResult::Unknown { reason } => Ok(CheckOutcome::Unknown { reason }),
         ProxyCheckResult::Sat {
             extracted_values, ..
         } => {
             let map = values_to_map(&extracted_values);
             let raw_model = proxy.last_raw_model().unwrap_or("");
-            let cedar = decode_cedar_state(
-                raw_model,
-                &map,
-                ctx.lhs_plan,
-                ctx.lhs_index,
-                ctx.literal_entities,
-                ctx.lhs,
-                ctx.lhs_env,
-            )?;
-            let vs = ctx.lhs.augmented_schema().as_ref();
-            let events = match &meta {
-                Some(m) => {
-                    materialize_tier3_trace(m, &map, &cedar, ctx.universe, vs, config.mirror)?
+            let prefer_rhs =
+                schemas_differ && should_prefer_rhs_witness(ctx, evok_vars.as_ref(), &map);
+            let materialize_for_side = |use_rhs: bool| -> Result<Vec<dogwood_language::Event>> {
+                let (cedar, vs) = decode_side_cedar_state(ctx, use_rhs, raw_model, &map)?;
+                match &meta {
+                    Some(m) => {
+                        materialize_tier3_trace(m, &map, &cedar, ctx.universe, vs, config.mirror)
+                    }
+                    None => materialize_pure_cedar_event_with_slot(
+                        pure_terminal_slot.as_ref().map(|slot| (slot, &map)),
+                        &cedar,
+                        ctx.universe,
+                        vs,
+                        config.mirror,
+                    ),
                 }
-                None => materialize_pure_cedar_event(&cedar, ctx.universe, vs, config.mirror)?,
             };
-            replay_dual_side(
-                ctx.lhs,
-                ctx.rhs,
-                ctx.kind,
-                schedule,
-                provider_tier,
-                &events,
-                config,
-            )
+            let primary = materialize_for_side(prefer_rhs).and_then(|events| {
+                replay_dual_side(
+                    ctx.lhs,
+                    ctx.rhs,
+                    ctx.kind,
+                    schedule,
+                    provider_tier,
+                    &events,
+                    config,
+                )
+            });
+            let resolved = if let Err(Error::ReplayMismatch { .. }) = &primary
+                && schemas_differ
+                && let Ok(alt_events) = materialize_for_side(!prefer_rhs)
+                && let Ok(outcome) = replay_dual_side(
+                    ctx.lhs,
+                    ctx.rhs,
+                    ctx.kind,
+                    schedule,
+                    provider_tier,
+                    &alt_events,
+                    config,
+                ) {
+                Ok(outcome)
+            } else {
+                primary
+            };
+            if let Some(reason) = unsupported_reason {
+                match resolved {
+                    Ok(CheckOutcome::Counterexample { witness })
+                        if witness.status == crate::WitnessStatus::VerifiedReplay =>
+                    {
+                        Ok(CheckOutcome::Counterexample { witness })
+                    }
+                    _ => Ok(CheckOutcome::Unknown { reason }),
+                }
+            } else {
+                resolved
+            }
         }
     }
 }
@@ -7128,9 +8881,10 @@ fn expr_references_leaf(expr: &Expr, leaf_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoder::SymFieldVar;
     use crate::encoder::tier3::Tier3SlotVars;
-    use crate::encoder::{SymEventSlot, SymFieldVar};
     use crate::session::PlatformContractConfig;
+    use crate::witness::WitnessStatus;
     use dogwood_language::{PolicySchema, ProviderDeclarations, ServiceSchema};
 
     const TEST_SCHEMA: &str = r#"
@@ -7230,7 +8984,24 @@ mod tests {
             ..AnalysisConfig::default()
         };
         cfg.tier2.platform_contract = PlatformContractConfig::all_enabled();
-        let svc = ServiceSchema::defaults();
+        let events_src = r#"
+            decision event <A>::request {
+                input: { pin amount: Long = context.input.amount },
+                pin callerPrincipal: principalType(A) = principal,
+                callerResource: resourceType(A),
+                requestId: String,
+            }
+            event <A>::response {
+                input: { amount: Long },
+                pin callerPrincipal: principalType(A) = principal,
+                callerResource: resourceType(A),
+                requestId: String,
+            }
+        "#;
+        let svc = ServiceSchema::builder()
+            .event_schema_str(events_src)
+            .build()
+            .expect("pinned service schema");
         let pol = PolicySchema::from_cedarschema_str(TEST_SCHEMA).expect("schema parse");
         let bundle = CompiledDogwoodBundle::from_source(
             r#"
@@ -7709,12 +9480,26 @@ mod tests {
         .await
         .expect("solve");
         assert!(
-            matches!(outcome, CheckOutcome::Proved { .. }),
-            "expected K=0 Proved, got {outcome:?}"
+            matches!(
+                outcome,
+                CheckOutcome::Proved {
+                    scope: ProofScope {
+                        tier_used: TierLevel::Tier0ZeroHistory,
+                        bound_certificate: Some(BoundCertificate::BoundedFallback {
+                            max_history_k: 0
+                        }),
+                        ..
+                    }
+                }
+            ),
+            "expected K=0 Proved with BoundedFallback(0), got {outcome:?}"
         );
         assert!(
-            matches!(core, UnsatCoreStatus::Unavailable { .. }),
-            "ZeroHistory with temporal leaves must not leak a K=0 unsat core, got {core:?}"
+            matches!(
+                core,
+                UnsatCoreStatus::ConfirmedEmpty | UnsatCoreStatus::Assumptions(_)
+            ),
+            "M4: explicit ZeroHistory query should return K=0 UNSAT core, got {core:?}"
         );
     }
 
@@ -8024,5 +9809,1253 @@ mod tests {
             out2.outcome
         );
         session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn c1_terminal_side_event_ok_optional_vs_required_and_disjoint_sort_conflict() {
+        let assert_eq = dual_effective_relation_assert(
+            ComparisonKind::Implies,
+            "l",
+            "r",
+            &[],
+            Some(("ev0", "ev1")),
+        );
+        assert_eq!(assert_eq, "(and (and l ev0) (not (and r ev1)))");
+
+        let svc = ServiceSchema::defaults();
+        let pol_src = r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account);"#;
+        let lhs_schema = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { note?: String } },
+                };
+            }
+            "#,
+        )
+        .expect("lhs schema");
+        let rhs_schema = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { note: String } },
+                };
+            }
+            "#,
+        )
+        .expect("rhs schema");
+        let cfg = AnalysisConfig {
+            domain: QueryDomain::SubmitDomain,
+            ..AnalysisConfig::default()
+        };
+        let lhs = CompiledDogwoodBundle::from_source(pol_src, &svc, &lhs_schema, &cfg)
+            .expect("lhs compile");
+        let rhs = CompiledDogwoodBundle::from_source(pol_src, &svc, &rhs_schema, &cfg)
+            .expect("rhs compile");
+        let rep = compare_bundles(
+            &lhs,
+            &rhs,
+            ComparisonKind::Equivalent,
+            DeploymentSchedule::ColdStart,
+            &cfg,
+        )
+        .await
+        .expect("compare Equivalent");
+        assert!(
+            !rep.passed,
+            "optional vs required note must not be proved equivalent"
+        );
+        match &rep.env_outcomes[0].outcome {
+            CheckOutcome::Counterexample { witness } => {
+                assert_eq!(witness.status, WitnessStatus::VerifiedReplay);
+                assert_eq!(witness.verdicts[0].decision, DecisionKind::Allow);
+                assert_eq!(witness.verdicts[1].decision, DecisionKind::Deny);
+            }
+            other => panic!("expected VerifiedReplay (Allow, Deny) counterexample, got {other:?}"),
+        }
+
+        let long_schema = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { x: Long } },
+                };
+            }
+            "#,
+        )
+        .expect("long schema");
+        let str_schema = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { x: String } },
+                };
+            }
+            "#,
+        )
+        .expect("str schema");
+        let b_long = CompiledDogwoodBundle::from_source(pol_src, &svc, &long_schema, &cfg)
+            .expect("long compile");
+        let b_str = CompiledDogwoodBundle::from_source(pol_src, &svc, &str_schema, &cfg)
+            .expect("str compile");
+        let disj = compare_bundles(
+            &b_long,
+            &b_str,
+            ComparisonKind::Disjoint,
+            DeploymentSchedule::ColdStart,
+            &cfg,
+        )
+        .await
+        .expect("Disjoint must not raise ReplayMismatch");
+        assert!(
+            disj.passed,
+            "incompatible required x: Long vs x: String must prove Disjoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn c5_platform_contract_unpinned_input_and_asymmetric_scope_pin() {
+        let mut cfg = AnalysisConfig {
+            max_history_k: 3,
+            ..AnalysisConfig::default()
+        };
+        cfg.tier2.platform_contract = PlatformContractConfig::all_enabled();
+        let svc = ServiceSchema::defaults();
+        let pol = PolicySchema::from_cedarschema_str(TEST_SCHEMA).expect("schema parse");
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Call", resource is Demo::Account)
+            when { context.input.amount <= 10 };
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { temporal { formerly within 10m Demo::Action::"Call"::response{ input.amount: 50 } } };
+            "#,
+            &svc,
+            &pol,
+            &cfg,
+        )
+        .expect("bundle compile");
+        let transfer_env = bundle
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .expect("Transfer env");
+        let q = CustomEnvQuery {
+            target_terms: vec![transfer_env.decision_term(cfg.decision_mode).clone()],
+            mode: EnvQueryMode::ExactOrBounded,
+            expected_decision: Some(DecisionKind::Allow),
+            expect_error: false,
+            expected_leaves: BTreeMap::new(),
+        };
+        let outcome = solve_env_custom_query(&bundle, transfer_env, &q, &cfg)
+            .await
+            .expect("solve unpinned input");
+        assert!(
+            matches!(
+                outcome,
+                CheckOutcome::Counterexample { ref witness }
+                    if witness.status == WitnessStatus::VerifiedReplay
+            ),
+            "unpinned input.amount under ServiceSchema::defaults() must yield VerifiedReplay counterexample, got {outcome:?}"
+        );
+
+        let asym_schema = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity User = {
+                    is_admin: Bool,
+                    delegate: User,
+                };
+                entity Account;
+                action "Call" appliesTo { principal: [User], resource: [Account] };
+                action "Transfer" appliesTo { principal: [User], resource: [Account] };
+            }
+            "#,
+        )
+        .expect("asym schema");
+        let asym_events = r#"
+            decision event <A>::request {
+                pin callerPrincipal: principalType(A) = principal.delegate,
+                callerResource: resourceType(A),
+                requestId: String,
+            }
+            event <A>::response {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+                requestId: String,
+            }
+        "#;
+        let asym_svc = ServiceSchema::builder()
+            .event_schema_str(asym_events)
+            .build()
+            .expect("asym svc");
+        let mut asym_cfg = AnalysisConfig {
+            max_history_k: 2,
+            ..AnalysisConfig::default()
+        };
+        asym_cfg.tier2.platform_contract = PlatformContractConfig::all_enabled();
+        let asym_bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::User, action == Demo::Action::"Call", resource is Demo::Account)
+            when { principal.is_admin && principal != Demo::User::"intern1" };
+            permit(principal is Demo::User, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when {
+                temporal {
+                    formerly within 10m Demo::Action::"Call"::response{}
+                    && formerly within 10m Demo::Action::"Call"::request{ callerPrincipal: Demo::User::"intern1" }
+                }
+            };
+            "#,
+            &asym_svc,
+            &asym_schema,
+            &asym_cfg,
+        )
+        .expect("asym bundle");
+        let asym_transfer = asym_bundle
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .expect("Transfer env");
+        let asym_q = CustomEnvQuery {
+            target_terms: vec![asym_transfer.decision_term(asym_cfg.decision_mode).clone()],
+            mode: EnvQueryMode::ExactOrBounded,
+            expected_decision: Some(DecisionKind::Allow),
+            expect_error: false,
+            expected_leaves: BTreeMap::new(),
+        };
+        let asym_out = solve_env_custom_query(&asym_bundle, asym_transfer, &asym_q, &asym_cfg)
+            .await
+            .expect("solve asymmetric pin");
+        assert!(
+            matches!(
+                asym_out,
+                CheckOutcome::Counterexample { ref witness }
+                    if witness.status == WitnessStatus::VerifiedReplay
+            ),
+            "asymmetric callerPrincipal = principal.delegate must not falsely prove unreachable, got {asym_out:?}"
+        );
+    }
+
+    #[test]
+    fn c6_pointwise_provider_cache_rejects_unicode_above_2ffff() {
+        let cedar = DecodedCedarState {
+            principal: ("Demo::Agent".to_string(), "a".to_string()),
+            resource: ("Demo::Account".to_string(), "r".to_string()),
+            request_context: BTreeMap::from([
+                (
+                    "bad".to_string(),
+                    Value::String("prefix\u{30000}".to_string()),
+                ),
+                (
+                    "ok".to_string(),
+                    Value::String("plane2\u{2ffff}".to_string()),
+                ),
+            ]),
+            entities: BTreeMap::new(),
+        };
+        assert_eq!(
+            eval_provider_arg_concrete_smt(&ProviderArg::String("\u{30000}".to_string()), &cedar),
+            None
+        );
+        assert!(
+            eval_provider_arg_concrete_smt(&ProviderArg::String("\u{2ffff}".to_string()), &cedar)
+                .is_some()
+        );
+        assert_eq!(
+            eval_provider_arg_concrete_smt(
+                &ProviderArg::Field(vec!["context".to_string(), "bad".to_string()]),
+                &cedar,
+            ),
+            None
+        );
+        assert!(
+            eval_provider_arg_concrete_smt(
+                &ProviderArg::Field(vec!["context".to_string(), "ok".to_string()]),
+                &cedar,
+            )
+            .is_some()
+        );
+        assert_eq!(
+            json_provider_out_to_smt(&serde_json::json!("\u{30000}"), &TermType::String),
+            None
+        );
+        assert!(json_provider_out_to_smt(&serde_json::json!("safe"), &TermType::String).is_some());
+    }
+
+    #[tokio::test]
+    async fn c9_live_update_partition_keys_changed_returns_unknown_not_proved() {
+        let pol_schema = PolicySchema::from_cedarschema_str(TEST_SCHEMA).expect("schema");
+        let old_svc = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    ...inputs(A),
+                    pin actor: principalType(A) = principal,
+                    callerResource: resourceType(A),
+                }
+                "#,
+            )
+            .build()
+            .expect("old svc");
+        let new_svc = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    ...inputs(A),
+                    pin actor: principalType(A) = principal,
+                    pin target: resourceType(A) = resource,
+                }
+                "#,
+            )
+            .build()
+            .expect("new svc");
+        let cfg = AnalysisConfig {
+            engine_mode: EngineMode::Partitioned,
+            ..AnalysisConfig::default()
+        };
+        let pol_src = r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account);"#;
+        let rhs_old =
+            CompiledDogwoodBundle::from_source(pol_src, &old_svc, &pol_schema, &cfg).expect("old");
+        let lhs_new =
+            CompiledDogwoodBundle::from_source(pol_src, &new_svc, &pol_schema, &cfg).expect("new");
+        let rep = compare_bundles(
+            &lhs_new,
+            &rhs_old,
+            ComparisonKind::Equivalent,
+            DeploymentSchedule::LiveUpdate { switch_at: 1 },
+            &cfg,
+        )
+        .await
+        .expect("compare LiveUpdate");
+        assert!(!rep.passed, "PartitionKeysChanged must not pass as Proved");
+        assert!(rep.env_outcomes.iter().all(|e| matches!(
+            &e.outcome,
+            CheckOutcome::Unknown { reason } if reason.contains("PartitionKeysChanged")
+        )));
+    }
+
+    #[tokio::test]
+    async fn m4_zero_history_session_reuses_incremental_process_and_isolates_k0_core() {
+        let cfg = AnalysisConfig::default();
+        let svc = ServiceSchema::defaults();
+        let pol = PolicySchema::from_cedarschema_str(TEST_SCHEMA).expect("pol");
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { temporal { formerly within 10m Demo::Action::"Call"::request{} } };
+            "#,
+            &svc,
+            &pol,
+            &cfg,
+        )
+        .expect("bundle");
+        let transfer_env = bundle
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .expect("Transfer env");
+        let p_pos = Policy::parse(
+            None,
+            r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account) when { context.input.amount >= 1 };"#,
+        )
+        .expect("p_pos");
+        let p_big = Policy::parse(
+            None,
+            r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account) when { context.input.amount >= 10 };"#,
+        )
+        .expect("p_big");
+        let t_pos = bundle
+            .compile_policy_match_term(&p_pos, transfer_env.env())
+            .expect("t_pos");
+        let t_big = bundle
+            .compile_policy_match_term(&p_big, transfer_env.env())
+            .expect("t_big");
+
+        let mut session = EnvCustomQuerySession::new(
+            &bundle,
+            transfer_env,
+            &[t_pos.clone(), t_big.clone()],
+            &cfg,
+        )
+        .await
+        .expect("session");
+        let zero_q = CustomEnvQuery {
+            target_terms: vec![transfer_env.decision_term(cfg.decision_mode).clone()],
+            mode: EnvQueryMode::ZeroHistory,
+            expected_decision: Some(DecisionKind::Allow),
+            expect_error: false,
+            expected_leaves: BTreeMap::new(),
+        };
+        let out1 = solve_env_custom_query_with_session(
+            &mut session,
+            &bundle,
+            transfer_env,
+            &zero_q,
+            &[("dim_pos".to_string(), t_pos.clone())],
+            false,
+            &cfg,
+        )
+        .await
+        .expect("probe 1");
+        assert!(matches!(
+            out1.outcome,
+            CheckOutcome::Proved {
+                scope: ProofScope {
+                    tier_used: TierLevel::Tier0ZeroHistory,
+                    bound_certificate: Some(BoundCertificate::BoundedFallback { max_history_k: 0 }),
+                    ..
+                }
+            }
+        ));
+        assert!(matches!(
+            out1.core_status,
+            UnsatCoreStatus::ConfirmedEmpty | UnsatCoreStatus::Assumptions(_)
+        ));
+        assert_eq!(session.metrics().process_spawns, 1);
+
+        let out2 = solve_env_custom_query_with_session(
+            &mut session,
+            &bundle,
+            transfer_env,
+            &zero_q,
+            &[
+                ("dim_pos".to_string(), t_pos.clone()),
+                ("dim_big".to_string(), t_big),
+            ],
+            false,
+            &cfg,
+        )
+        .await
+        .expect("probe 2");
+        assert!(matches!(out2.outcome, CheckOutcome::Proved { .. }));
+        assert!(
+            session.metrics().core_cache_hits >= 1,
+            "second ZeroHistory probe should hit BoundedK(0) core cache"
+        );
+        assert_eq!(session.metrics().process_spawns, 1);
+
+        // Isolation: OverApproxTier1 (`Unbounded`) on the SAME session must NOT reuse the K=0 core.
+        let t1_q = CustomEnvQuery {
+            target_terms: vec![transfer_env.decision_term(cfg.decision_mode).clone()],
+            mode: EnvQueryMode::OverApproxTier1,
+            expected_decision: Some(DecisionKind::Allow),
+            expect_error: false,
+            expected_leaves: BTreeMap::new(),
+        };
+        let out_t1 = solve_env_custom_query_with_session(
+            &mut session,
+            &bundle,
+            transfer_env,
+            &t1_q,
+            &[("dim_pos".to_string(), t_pos)],
+            false,
+            &cfg,
+        )
+        .await
+        .expect("tier1 probe");
+        assert!(
+            matches!(out_t1.outcome, CheckOutcome::Unknown { .. }),
+            "BoundedK(0) core must never leak into OverApproxTier1, got {:?}",
+            out_t1.outcome
+        );
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn m9_session_matches_config_and_concrete_probed_bools() {
+        let decls = ProviderDeclarations::from_json(
+            r#"{
+                "availableProviders": {
+                    "Risk::Tag": {
+                        "argumentTypes": [{ "paramType": "integer" }],
+                        "outputType": { "paramType": "integer" },
+                        "implementation": { "kind": "rhai", "script": "fn evaluate(x) { if x == 999999 { throw \"boom\"; } else { 42 } }" }
+                    }
+                }
+            }"#,
+        )
+        .expect("decls");
+        let svc = ServiceSchema::builder()
+            .providers(decls)
+            .build()
+            .expect("svc");
+        let pol = PolicySchema::from_cedarschema_str(TEST_SCHEMA).expect("pol");
+        let cfg = AnalysisConfig::default();
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { context.input.amount == 1 && Risk::Tag(context.input.amount) >= 0 };
+            "#,
+            &svc,
+            &pol,
+            &cfg,
+        )
+        .expect("bundle");
+        let env_b = bundle
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .expect("Transfer env");
+        let pf_id = bundle
+            .lowered()
+            .provider_fields()
+            .next()
+            .expect("provider field")
+            .id
+            .clone();
+        let p42 = Policy::parse(
+            None,
+            format!(
+                r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account) when {{ context.providers["{pf_id}"] == 42 }};"#
+            ),
+        )
+        .expect("p42");
+        let p99 = Policy::parse(
+            None,
+            format!(
+                r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account) when {{ context.providers["{pf_id}"] == 99 }};"#
+            ),
+        )
+        .expect("p99");
+        let t42 = bundle
+            .compile_policy_match_term(&p42, env_b.env())
+            .expect("t42");
+        let t99 = bundle
+            .compile_policy_match_term(&p99, env_b.env())
+            .expect("t99");
+
+        let mut session = EnvCustomQuerySession::new(&bundle, env_b, &[t42, t99], &cfg)
+            .await
+            .expect("session");
+        assert!(session.matches_config(&cfg));
+
+        let mut diff_timeout = cfg.clone();
+        diff_timeout.solver_timeout_ms += 1_000;
+        assert!(!session.matches_config(&diff_timeout));
+
+        let mut diff_path = cfg.clone();
+        diff_path.cvc5_path = Some(PathBuf::from("/nonexistent/cvc5"));
+        assert!(!session.matches_config(&diff_path));
+
+        let mut diff_widen = cfg.clone();
+        diff_widen.tier2.lazy_slot_widening = !cfg.tier2.lazy_slot_widening;
+        assert!(!session.matches_config(&diff_widen));
+
+        let mut diff_rounds = cfg.clone();
+        diff_rounds.tier2.provider_cegar_max_rounds += 1;
+        assert!(!session.matches_config(&diff_rounds));
+
+        let mut diff_mon = cfg.clone();
+        diff_mon.tier2.enable_clock_monitor = !cfg.tier2.enable_clock_monitor;
+        assert!(!session.matches_config(&diff_mon));
+
+        let q = CustomEnvQuery {
+            target_terms: vec![env_b.decision_term(cfg.decision_mode).clone()],
+            mode: EnvQueryMode::ZeroHistory,
+            expected_decision: Some(DecisionKind::Allow),
+            expect_error: false,
+            expected_leaves: BTreeMap::new(),
+        };
+        let out =
+            solve_env_custom_query_with_session(&mut session, &bundle, env_b, &q, &[], true, &cfg)
+                .await
+                .expect("probe");
+        assert!(matches!(out.outcome, CheckOutcome::Counterexample { .. }));
+        assert_eq!(out.probed_bools, vec![Some(true), Some(false)]);
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn r2_item1_common_type_alias_and_rhs_dual_witness_decoding() {
+        let svc = ServiceSchema::defaults();
+        let pol_src = r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account);"#;
+        let cfg = AnalysisConfig {
+            domain: QueryDomain::SubmitDomain,
+            ..AnalysisConfig::default()
+        };
+
+        // 1. Common-type alias `type Alias = Long` vs `type Alias = String` on `context.input.extra?: Alias`.
+        let alias_long = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                type Alias = Long;
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { extra?: Alias } },
+                };
+            }
+            "#,
+        )
+        .expect("alias long schema");
+        let alias_str = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                type Alias = String;
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { extra?: Alias } },
+                };
+            }
+            "#,
+        )
+        .expect("alias str schema");
+        let b_al =
+            CompiledDogwoodBundle::from_source(pol_src, &svc, &alias_long, &cfg).expect("al");
+        let b_as = CompiledDogwoodBundle::from_source(pol_src, &svc, &alias_str, &cfg).expect("as");
+        let alias_u = build_universe_for_config(&[&b_al, &b_as], b_al.envs()[0].env(), &cfg);
+        let sig = &alias_u.signatures[alias_u.current_decision_sigs[0]];
+        let extra_path = vec!["input".to_string(), "extra".to_string()];
+        assert!(dynamic_field_differs_between_bundles(
+            &b_al,
+            &b_as,
+            sig,
+            &extra_path,
+            false
+        ));
+        assert!(dual_decision_event_conformance_differs(
+            Some(&b_al),
+            Some(&b_as),
+            &alias_u
+        ));
+
+        // 2. `lhs` requires `context.input.note: String` while `rhs` has closed `context.input: {}`.
+        //    Decoding `rhs_plan` avoids inserting `lhs`-only `note` into a witness where `rhs` allows.
+        let lhs_req = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { note: String } },
+                };
+            }
+            "#,
+        )
+        .expect("lhs req schema");
+        let rhs_empty = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: {} },
+                };
+            }
+            "#,
+        )
+        .expect("rhs empty schema");
+        let b_lhs = CompiledDogwoodBundle::from_source(pol_src, &svc, &lhs_req, &cfg).expect("lhs");
+        let b_rhs =
+            CompiledDogwoodBundle::from_source(pol_src, &svc, &rhs_empty, &cfg).expect("rhs");
+        let rep = compare_bundles(
+            &b_lhs,
+            &b_rhs,
+            ComparisonKind::Equivalent,
+            DeploymentSchedule::ColdStart,
+            &cfg,
+        )
+        .await
+        .expect("dual comparison must not fail with ReplayMismatch");
+        assert!(!rep.passed);
+        if let CheckOutcome::Counterexample { witness } = &rep.env_outcomes[0].outcome {
+            assert_eq!(witness.status, WitnessStatus::VerifiedReplay);
+            assert_ne!(witness.verdicts[0].decision, witness.verdicts[1].decision);
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_item2_namespace_entity_disjoint_and_one_sided_shared_pin() {
+        // 1. Namespace-first entity lookup prevents unsound fast Disjoint when rhs adds `Sub::Role`
+        //    alongside `Demo::Sub::Role` (matching `conformance::resolve_entity_type` order).
+        let role_events = r#"
+            decision event <A>::request {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+                pin role: Sub::Role = context.role,
+            }
+        "#;
+        let role_svc = ServiceSchema::builder()
+            .event_schema_str(role_events)
+            .build()
+            .expect("role svc");
+        let lhs_role = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo::Sub {
+                entity Role;
+            }
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { role: Demo::Sub::Role },
+                };
+            }
+            "#,
+        )
+        .expect("lhs role schema");
+        let rhs_role = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Sub {
+                entity Role;
+            }
+            namespace Demo::Sub {
+                entity Role;
+            }
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { role: Demo::Sub::Role },
+                };
+            }
+            "#,
+        )
+        .expect("rhs role schema");
+        let pol_src = r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account);"#;
+        let cfg = AnalysisConfig::default();
+        let bl = CompiledDogwoodBundle::from_source(pol_src, &role_svc, &lhs_role, &cfg)
+            .expect("lhs role bundle");
+        let br = CompiledDogwoodBundle::from_source(pol_src, &role_svc, &rhs_role, &cfg)
+            .expect("rhs role bundle");
+        let role_u = build_universe_for_config(&[&bl, &br], bl.envs()[0].env(), &cfg);
+        assert!(
+            !all_decision_sigs_mutually_exclusive(
+                &role_u,
+                MirrorMode::Strict,
+                Some(&bl),
+                Some(&br)
+            ),
+            "Demo::Role vs Demo::Role (+ unrelated root Role) must NOT be treated as disjoint"
+        );
+
+        // 2. Shared symmetric pin `pin x: Long = context.x` missing on lhs (`context: {}`) and present on rhs.
+        let pin_events = r#"
+            decision event <A>::request {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+                pin x: Long = context.x,
+            }
+        "#;
+        let pin_svc = ServiceSchema::builder()
+            .event_schema_str(pin_events)
+            .build()
+            .expect("pin svc");
+        let no_x = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: {},
+                };
+            }
+            "#,
+        )
+        .expect("no_x schema");
+        let with_x = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { x: Long },
+                };
+            }
+            "#,
+        )
+        .expect("with_x schema");
+        for domain in [QueryDomain::TypedImageDomain, QueryDomain::SubmitDomain] {
+            let dcfg = AnalysisConfig {
+                domain,
+                ..AnalysisConfig::default()
+            };
+            let b0 =
+                CompiledDogwoodBundle::from_source(pol_src, &pin_svc, &no_x, &dcfg).expect("b0");
+            let b1 =
+                CompiledDogwoodBundle::from_source(pol_src, &pin_svc, &with_x, &dcfg).expect("b1");
+            let u = build_universe_for_config(&[&b0, &b1], b0.envs()[0].env(), &dcfg);
+            assert!(
+                dual_decision_event_conformance_differs(Some(&b0), Some(&b1), &u),
+                "one-sided shared pin target must trigger conformance diff under {domain:?}"
+            );
+            let rep = compare_bundles(
+                &b0,
+                &b1,
+                ComparisonKind::Equivalent,
+                DeploymentSchedule::ColdStart,
+                &dcfg,
+            )
+            .await
+            .expect("compare Equivalent must not error");
+            assert!(
+                !rep.passed,
+                "one-sided shared pin target must not return false Proved under {domain:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_item6_cross_timepoint_mutable_entity_attr_under_platform_contract() {
+        let mut cfg = AnalysisConfig {
+            max_history_k: 3,
+            ..AnalysisConfig::default()
+        };
+        cfg.tier2.platform_contract = PlatformContractConfig::all_enabled();
+        let schema = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity Agent = {
+                    is_active: Bool,
+                };
+                entity Account;
+                action "Call" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                };
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                };
+            }
+            "#,
+        )
+        .expect("schema");
+        let svc = ServiceSchema::defaults();
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Call", resource is Demo::Account)
+            when { principal == Demo::Agent::"alice" && principal.is_active };
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { principal == Demo::Agent::"alice" && !principal.is_active && temporal { formerly within 10m Demo::Action::"Call"::response{} } };
+            "#,
+            &svc,
+            &schema,
+            &cfg,
+        )
+        .expect("bundle");
+        let transfer_env = bundle
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .expect("Transfer env");
+        let q = CustomEnvQuery {
+            target_terms: vec![transfer_env.decision_term(cfg.decision_mode).clone()],
+            mode: EnvQueryMode::ExactOrBounded,
+            expected_decision: Some(DecisionKind::Allow),
+            expect_error: false,
+            expected_leaves: BTreeMap::new(),
+        };
+        let out = solve_env_custom_query(&bundle, transfer_env, &q, &cfg)
+            .await
+            .expect("solve");
+        assert!(
+            matches!(
+                out,
+                CheckOutcome::Counterexample { ref witness }
+                    if witness.status == WitnessStatus::VerifiedReplay
+            ),
+            "mutable principal.is_active flipping true -> false across timepoints must yield VerifiedReplay counterexample, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn r2_item6_non_provider_pre_cedar_errors_do_not_poison_pointwise_cache() {
+        let decls = ProviderDeclarations::from_json(
+            r#"{
+                "availableProviders": {
+                    "Risk::Tag": {
+                        "argumentTypes": [{ "paramType": "integer" }],
+                        "outputType": { "paramType": "integer" },
+                        "implementation": { "kind": "rhai", "script": "fn evaluate(x) { if x == 7 { throw \"boom\"; } else { x } }" }
+                    }
+                }
+            }"#,
+        )
+        .expect("decls");
+        let svc = ServiceSchema::builder()
+            .providers(decls)
+            .build()
+            .expect("svc");
+        let pol = PolicySchema::from_cedarschema_str(TEST_SCHEMA).expect("pol");
+        let cfg = AnalysisConfig::default();
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { Risk::Tag(context.input.amount) > 0 };
+            "#,
+            &svc,
+            &pol,
+            &cfg,
+        )
+        .expect("bundle");
+        let pf = bundle
+            .lowered()
+            .provider_fields()
+            .next()
+            .expect("provider field");
+        let binding = ProviderCallBinding {
+            side_idx: 0,
+            provider_id: pf.id.clone(),
+            identity: "Risk::Tag".to_string(),
+            compiled: false,
+            out_err_smt: None,
+            out_is_optional: false,
+            pointwise_args_supported: true,
+            pointwise_arg_smts: vec!["arg0".to_string()],
+            pointwise_out_smt: Some("out0".to_string()),
+            out_ty: Term::from(0i64).type_of(),
+        };
+        let cedar = DecodedCedarState {
+            principal: ("Demo::Agent".to_string(), "a".to_string()),
+            resource: ("Demo::Account".to_string(), "r".to_string()),
+            request_context: BTreeMap::from([(
+                "input".to_string(),
+                Value::Object(BTreeMap::from([("amount".to_string(), Value::Int(7))])),
+            )]),
+            entities: BTreeMap::new(),
+        };
+        let empty_obs = BTreeMap::new();
+        let mut cache = PointwiseProviderCache::new(8);
+        let mut error_blocks = Vec::new();
+
+        for non_prov_err in [
+            "entity conformance: cycle in entity hierarchy",
+            "nonconforming request: missing required attribute",
+            "decision event has no principal in scope",
+            "temporal evaluation: engine error",
+            "provider `Other::Unrelated(1)`: script error calling `evaluate`: oops",
+        ] {
+            let errs = vec![non_prov_err.to_string()];
+            assert!(
+                !record_pointwise_observations(
+                    &bundle,
+                    std::slice::from_ref(&binding),
+                    &cedar,
+                    &empty_obs,
+                    false,
+                    true,
+                    &errs,
+                    true,
+                    &mut cache,
+                    &mut error_blocks,
+                ),
+                "non-matching error `{non_prov_err}` must not poison pointwise cache"
+            );
+        }
+        assert!(cache.observations().is_empty());
+        assert!(error_blocks.is_empty());
+
+        let key = pf.invocation.key();
+        let real_err = vec![format!(
+            "provider `{key}`: script error calling `evaluate`: boom"
+        )];
+        assert!(record_pointwise_observations(
+            &bundle,
+            std::slice::from_ref(&binding),
+            &cedar,
+            &empty_obs,
+            false,
+            true,
+            &real_err,
+            true,
+            &mut cache,
+            &mut error_blocks,
+        ));
+        assert_eq!(cache.observations().len(), 1);
+        assert_eq!(cache.observations()[0].result, PointwiseResult::Error);
+    }
+
+    #[tokio::test]
+    async fn r2_item8_live_update_lhs_partitioned_rhs_global_config_global() {
+        let pol_schema = PolicySchema::from_cedarschema_str(TEST_SCHEMA).expect("schema");
+        let old_svc = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    ...inputs(A),
+                    callerPrincipal: principalType(A),
+                    callerResource: resourceType(A),
+                }
+                "#,
+            )
+            .build()
+            .expect("old svc");
+        let new_svc = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    ...inputs(A),
+                    pin actor: principalType(A) = principal,
+                    callerResource: resourceType(A),
+                }
+                "#,
+            )
+            .build()
+            .expect("new svc");
+        let part_cfg = AnalysisConfig {
+            engine_mode: EngineMode::Partitioned,
+            ..AnalysisConfig::default()
+        };
+        let pol_src = r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account);"#;
+        let rhs_old = CompiledDogwoodBundle::from_source(pol_src, &old_svc, &pol_schema, &part_cfg)
+            .expect("rhs old");
+        let lhs_new = CompiledDogwoodBundle::from_source(pol_src, &new_svc, &pol_schema, &part_cfg)
+            .expect("lhs new");
+        assert_eq!(rhs_old.engine_mode(), EngineMode::Global);
+        assert_eq!(lhs_new.engine_mode(), EngineMode::Partitioned);
+
+        let global_cfg = AnalysisConfig::default();
+        let rep = compare_bundles(
+            &lhs_new,
+            &rhs_old,
+            ComparisonKind::Equivalent,
+            DeploymentSchedule::LiveUpdate { switch_at: 0 },
+            &global_cfg,
+        )
+        .await
+        .expect("compare LiveUpdate");
+        assert!(!rep.passed);
+        assert!(rep.env_outcomes.iter().all(|e| matches!(
+            &e.outcome,
+            CheckOutcome::Unknown { reason } if reason.contains("PartitionKeysChanged")
+        )));
+    }
+
+    #[test]
+    fn r2_item13_compute_probed_bools_prefers_concrete_env_under_tier_none() {
+        let svc = ServiceSchema::defaults();
+        let pol = PolicySchema::from_cedarschema_str(TEST_SCHEMA).expect("pol");
+        let cfg = AnalysisConfig::default();
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { context.input.amount >= 0 };
+            "#,
+            &svc,
+            &pol,
+            &cfg,
+        )
+        .expect("bundle");
+        let env_b = bundle
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .expect("Transfer env");
+        let p_gt10 = Policy::parse(
+            None,
+            r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account) when { context.input.amount > 10 };"#,
+        )
+        .expect("p_gt10");
+        let p_eq1 = Policy::parse(
+            None,
+            r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account) when { context.input.amount == 1 };"#,
+        )
+        .expect("p_eq1");
+        let t_gt10 = bundle
+            .compile_policy_match_term(&p_gt10, env_b.env())
+            .expect("t_gt10");
+        let t_eq1 = bundle
+            .compile_policy_match_term(&p_eq1, env_b.env())
+            .expect("t_eq1");
+
+        let ev = dogwood_language::Event::builder_for(&["Demo", "Action"], "Transfer", "request")
+            .timestamp(0)
+            .principal_for("Demo::Agent", "a")
+            .resource_for("Demo::Account", "r")
+            .request_context_field(
+                "input",
+                Value::Object(BTreeMap::from([("amount".to_string(), Value::Int(1))])),
+            )
+            .logged_field(
+                "input",
+                Value::Object(BTreeMap::from([("amount".to_string(), Value::Int(1))])),
+            )
+            .build();
+        let empty = BTreeMap::new();
+        let spec = ReplaySideSpec {
+            label: "policy",
+            lowered: bundle.lowered(),
+            engine_mode: bundle.engine_mode(),
+            expected_decision: Some(DecisionKind::Allow),
+            expect_error: false,
+            expected_leaves: &empty,
+        };
+        let run = ReplayVerifier::new(cfg)
+            .verify_sides(&[spec], DeploymentSchedule::ColdStart, &[ev])
+            .expect("replay");
+        let concrete_env = run
+            .last_cedar_envs
+            .into_iter()
+            .next()
+            .flatten()
+            .expect("captured concrete env");
+
+        // Stale SMT map disagrees with the replayed concrete_env (`amount == 1`).
+        let stale_map = BTreeMap::from([
+            ("p0".to_string(), "true".to_string()),
+            ("p1".to_string(), "false".to_string()),
+            ("p2".to_string(), "true".to_string()),
+        ]);
+        let lits = vec![
+            RegisteredBoolLit::Smt("p0".to_string()),
+            RegisteredBoolLit::Smt("p1".to_string()),
+            RegisteredBoolLit::Smt("p2".to_string()),
+        ];
+        // Concrete env overrides p0 (false) and p1 (true); missing probe p2 falls back to SMT map (true).
+        let probed = compute_probed_bools(
+            ProviderModelTier::None,
+            &[t_gt10, t_eq1],
+            &lits,
+            &stale_map,
+            Some(&concrete_env),
+            &bundle,
+            env_b,
+            false,
+        );
+        assert_eq!(probed, vec![Some(false), Some(true), Some(true)]);
+    }
+
+    #[tokio::test]
+    async fn r3_finding1_entity_hierarchy_and_non_scope_enum_diff_no_false_proved_or_replay_mismatch()
+     {
+        let cfg = AnalysisConfig::default();
+        let svc = ServiceSchema::defaults();
+        let lhs_hier = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace H {
+                entity Group;
+                entity User in [Group];
+                entity Doc;
+                action "Read" appliesTo { principal: [User], resource: [Doc] };
+            }
+            "#,
+        )
+        .expect("lhs hier schema");
+        let rhs_hier = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace H {
+                entity Group;
+                entity User;
+                entity Doc;
+                action "Read" appliesTo { principal: [User], resource: [Doc] };
+            }
+            "#,
+        )
+        .expect("rhs hier schema");
+        let pol_in = r#"
+            permit(principal, action == H::Action::"Read", resource)
+            when { principal in H::Group::"g1" };
+        "#;
+        let pol_all = r#"permit(principal, action == H::Action::"Read", resource);"#;
+        let b_lhs_in =
+            CompiledDogwoodBundle::from_source(pol_in, &svc, &lhs_hier, &cfg).expect("lhs in");
+        let b_rhs_all =
+            CompiledDogwoodBundle::from_source(pol_all, &svc, &rhs_hier, &cfg).expect("rhs all");
+        let disj = compare_bundles(
+            &b_lhs_in,
+            &b_rhs_all,
+            ComparisonKind::Disjoint,
+            DeploymentSchedule::ColdStart,
+            &cfg,
+        )
+        .await
+        .expect("Disjoint with differing entity hierarchy must not fail with ReplayMismatch");
+        assert!(!disj.passed);
+        assert!(matches!(
+            disj.env_outcomes[0].outcome,
+            CheckOutcome::Unknown { .. }
+        ));
+
+        let b_lhs_all =
+            CompiledDogwoodBundle::from_source(pol_all, &svc, &lhs_hier, &cfg).expect("lhs all");
+        let eq_hier = compare_bundles(
+            &b_lhs_all,
+            &b_rhs_all,
+            ComparisonKind::Equivalent,
+            DeploymentSchedule::ColdStart,
+            &cfg,
+        )
+        .await
+        .expect("Equivalent with differing entity hierarchy");
+        assert!(
+            !eq_hier.passed
+                && !matches!(eq_hier.env_outcomes[0].outcome, CheckOutcome::Proved { .. }),
+            "entity hierarchy diff must not yield false Proved: {:?}",
+            eq_hier.env_outcomes[0].outcome
+        );
+
+        let lhs_enum = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace E {
+                entity Role enum ["admin", "ops"];
+                entity User;
+                entity Doc;
+                action "Read" appliesTo { principal: [User], resource: [Doc] };
+            }
+            "#,
+        )
+        .expect("lhs enum schema");
+        let rhs_enum = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace E {
+                entity Role enum ["admin"];
+                entity User;
+                entity Doc;
+                action "Read" appliesTo { principal: [User], resource: [Doc] };
+            }
+            "#,
+        )
+        .expect("rhs enum schema");
+        let pol_e = r#"permit(principal, action == E::Action::"Read", resource);"#;
+        let b_el = CompiledDogwoodBundle::from_source(pol_e, &svc, &lhs_enum, &cfg).expect("el");
+        let b_er = CompiledDogwoodBundle::from_source(pol_e, &svc, &rhs_enum, &cfg).expect("er");
+        let eq_enum = compare_bundles(
+            &b_el,
+            &b_er,
+            ComparisonKind::Equivalent,
+            DeploymentSchedule::ColdStart,
+            &cfg,
+        )
+        .await
+        .expect("Equivalent with non-scope enum narrowing");
+        assert!(
+            !eq_enum.passed
+                && !matches!(eq_enum.env_outcomes[0].outcome, CheckOutcome::Proved { .. }),
+            "non-scope enum narrowing must not yield false Proved: {:?}",
+            eq_enum.env_outcomes[0].outcome
+        );
     }
 }

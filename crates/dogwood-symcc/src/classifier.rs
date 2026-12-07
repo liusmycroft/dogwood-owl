@@ -6,6 +6,7 @@
 //! `queries.rs`, and `config.rs` share a single source of truth for completeness bounds
 //! and verdict qualification.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -26,7 +27,7 @@ use crate::encoder::tier01::canonical_cond_key;
 use crate::encoder::{EventSigInfo, EventUniverse, TemporalSort};
 use crate::tier::{
     CheckOutcome, ComparisonKind, MultiplicitySlotSchedule, TierLevel, binder_slot_name,
-    concrete_window_u64, match_let_bind,
+    concrete_window_u64, match_let_bind, strip_formerly_tp_cow,
 };
 use crate::witness::DeploymentSchedule;
 
@@ -315,7 +316,7 @@ enum SumVarBinding {
 }
 
 struct SumBodyEntry<'a> {
-    inner: &'a Condition,
+    inner: Cow<'a, Condition>,
     val_var: String,
     binding: SumVarBinding,
 }
@@ -324,7 +325,7 @@ struct SumBodyEntry<'a> {
 struct SumAnalyzerState<'a> {
     sum_bounds_by_key: BTreeMap<String, (i128, i128)>,
     sum_bodies: Vec<SumBodyEntry<'a>>,
-    plain_bodies: Vec<&'a Condition>,
+    plain_bodies: Vec<Cow<'a, Condition>>,
     box_eligible: bool,
     ineligible_reason: Option<String>,
     distinct_sum_fields: BTreeSet<SumFieldKey>,
@@ -395,26 +396,13 @@ fn full_i64_bounds() -> (i128, i128) {
     (i128::from(i64::MIN), i128::from(i64::MAX))
 }
 
-/// Panic-free analogue of `tier::strip_formerly_tp`: avoids `BinderSlot::name()` panicking
-/// if an unexpanded macro sigil (`ParamRef` / `BinderRef`) ever reaches the classifier.
+/// Panic-free analogue of `tier::strip_formerly_tp_cow`: flattens nested `And` conjuncts
+/// and avoids `BinderSlot::name()` panicking if an unexpanded macro sigil reaches the classifier.
 fn strip_formerly_tp_checked<'a>(
     cond: &'a Condition,
     tp_name: &str,
-) -> Option<(u64, &'a Condition)> {
-    let ConditionKind::Formerly { within, body } = &cond.kind else {
-        return None;
-    };
-    let w = concrete_window_u64(within)?;
-    let ConditionKind::And { left, right } = &body.kind else {
-        return None;
-    };
-    match (&left.kind, &right.kind) {
-        (ConditionKind::Tp { var }, _) if binder_slot_name(var) == Some(tp_name) => {
-            Some((w, right))
-        }
-        (_, ConditionKind::Tp { var }) if binder_slot_name(var) == Some(tp_name) => Some((w, left)),
-        _ => None,
-    }
+) -> Option<(u64, Cow<'a, Condition>)> {
+    strip_formerly_tp_cow(cond, tp_name)
 }
 
 fn derive_sum_bounds_impl(
@@ -432,17 +420,23 @@ fn derive_sum_bounds_impl(
 
     // Pass 2: with the complete set of `distinct_sum_fields` known, decompose every
     // single-event body into non-sum atomic conditions and elementary half-plane atoms.
-    let sum_bodies: Vec<(&Condition, String, SumVarBinding)> = st
+    let sum_bodies: Vec<(Cow<'_, Condition>, String, SumVarBinding)> = st
         .sum_bodies
         .iter()
-        .map(|entry| (entry.inner, entry.val_var.clone(), entry.binding.clone()))
+        .map(|entry| {
+            (
+                entry.inner.clone(),
+                entry.val_var.clone(),
+                entry.binding.clone(),
+            )
+        })
         .collect();
     for (inner, val_var, binding) in &sum_bodies {
         match binding {
             SumVarBinding::Direct(field_key) => {
                 let mut var_map = BTreeMap::new();
                 var_map.insert(val_var.clone(), (field_key.clone(), 0i128));
-                decompose_single_event_body(inner, &var_map, &mut st);
+                decompose_single_event_body(inner.as_ref(), &var_map, &mut st);
             }
             SumVarBinding::AffineShift {
                 field_key,
@@ -455,7 +449,7 @@ fn derive_sum_bounds_impl(
                 let mut var_map = BTreeMap::new();
                 var_map.insert(source_var.clone(), (field_key.clone(), 0i128));
                 var_map.insert(val_var.clone(), (field_key.clone(), *shift));
-                decompose_single_event_body(inner, &var_map, &mut st);
+                decompose_single_event_body(inner.as_ref(), &var_map, &mut st);
             }
             SumVarBinding::Ineligible(reason) => {
                 st.reject_box(*reason);
@@ -463,10 +457,10 @@ fn derive_sum_bounds_impl(
         }
     }
 
-    let plain_bodies: Vec<&Condition> = st.plain_bodies.clone();
+    let plain_bodies: Vec<Cow<'_, Condition>> = st.plain_bodies.clone();
     let empty_var_map = BTreeMap::new();
-    for body in plain_bodies {
-        decompose_single_event_body(body, &empty_var_map, &mut st);
+    for body in &plain_bodies {
+        decompose_single_event_body(body.as_ref(), &empty_var_map, &mut st);
     }
 
     // Incorporate schema sort / requiredness / pin / partition-key facts when available.
@@ -769,7 +763,7 @@ fn collect_leaf_bodies<'a>(cond: &'a Condition, st: &mut SumAnalyzerState<'a>) {
                 st.reject_box("non-concrete window on formerly");
                 return;
             }
-            st.plain_bodies.push(body);
+            st.plain_bodies.push(Cow::Borrowed(body));
         }
         ConditionKind::Comparison { left, right, .. } => {
             // Post-aggregation thresholds on the outer comparison are deliberately ignored.
@@ -895,13 +889,13 @@ fn collect_agg_body<'a>(agg: &'a AggExpr, st: &mut SumAnalyzerState<'a>) {
             let fkey = format!(
                 "S|{w}|{}:{bound_name}|{}",
                 bound_name.len(),
-                canonical_cond_key(inner, &BTreeMap::new(), &BTreeSet::new())
+                canonical_cond_key(inner.as_ref(), &BTreeMap::new(), &BTreeSet::new())
             );
-            let binding = find_sum_var_binding(inner, bound_name);
+            let binding = find_sum_var_binding(inner.as_ref(), bound_name);
             let bounds = match &binding {
                 SumVarBinding::Direct(fk) => {
                     st.record_sum_field(fk);
-                    extract_positive_const_bounds(inner, bound_name)
+                    extract_positive_const_bounds(inner.as_ref(), bound_name)
                 }
                 SumVarBinding::AffineShift {
                     field_key,
@@ -909,7 +903,12 @@ fn collect_agg_body<'a>(agg: &'a AggExpr, st: &mut SumAnalyzerState<'a>) {
                     shift,
                 } => {
                     st.record_sum_field(field_key);
-                    extract_affine_shift_const_bounds(inner, source_var, bound_name, *shift)
+                    extract_affine_shift_const_bounds(
+                        inner.as_ref(),
+                        source_var,
+                        bound_name,
+                        *shift,
+                    )
                 }
                 SumVarBinding::Ineligible(reason) => {
                     st.reject_box(*reason);

@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use cedar_policy::{Effect, EntityUid};
+use cedar_policy_core::validator::ValidatorSchema;
 use cedar_policy_symcc::op::Op;
 use cedar_policy_symcc::term::{Term, TermVar};
-use cedar_policy_symcc::term_factory;
 use cedar_policy_symcc::term_type::TermType;
+use cedar_policy_symcc::{SymEnv, term_factory};
 use dogwood_language::{Authorizer, Event, EventPin, EventPinRoot, Value};
 use smol_str::SmolStr;
 
@@ -13,7 +14,9 @@ use crate::bundle::{
     CompiledDogwoodBundle, CompiledEnvBundle, ExecutableTemporalLeaf, LeafScopeConstraint,
 };
 use crate::classifier::{BoundCertificate, all_leaves_bipolar, scan_bundle_leaf_polarities};
-use crate::config::{AnalysisConfig, ClockDiscipline, EngineMode, Error, MirrorMode, Result};
+use crate::config::{
+    AnalysisConfig, ClockDiscipline, EngineMode, Error, MirrorMode, QueryDomain, Result,
+};
 use crate::encoder::tier2::{
     Tier2Bucket, Tier2EncodedMeta, Tier2SideCx, Tier2SlotVars, build_age_buckets,
     emit_bucket_capacity_constraints, emit_lia_mul_i64, encode_tier2_flat_multiplicity,
@@ -29,8 +32,9 @@ use crate::encoder::{
 };
 use crate::session::CompiledBaseScript;
 use crate::sexpr::{
-    CedarScriptIndex, SExpr, collect_literal_entities_from_items, encode_smt_string,
-    entity_literal_smt, index_cedar_items_with_schema, parse_single_sexpr, rename_cedar_block,
+    CedarScriptIndex, SExpr, TopLevelItem, collect_literal_entities_from_items, encode_smt_string,
+    entity_literal_smt, has_unsupported_smt_unicode, index_cedar_items_with_schema,
+    parse_single_sexpr, rename_cedar_block,
 };
 use crate::solver::{
     Cvc5ProcessConfig, DOGWOOD_ANCHOR_PREFIX, DOGWOOD_EXT_PREFIX, JoinedProxySolver,
@@ -705,6 +709,43 @@ async fn solve_bleed_tier3(
     }
 }
 
+fn sig_declares_field_side0(sig: &EventSigInfo, path: &[String]) -> bool {
+    sig.side_field_sorts
+        .get(&0)
+        .map_or_else(|| sig.fields.contains_key(path), |m| m.contains_key(path))
+}
+
+fn sig_context_pin_target<'a>(
+    sig: &'a EventSigInfo,
+    side_idx: usize,
+    field: &[String],
+) -> Option<&'a [String]> {
+    sig.side_pins.get(side_idx).and_then(|pins| {
+        pins.iter().find_map(|pin| {
+            (pin.root() == EventPinRoot::Context && pin.field_path() == field)
+                .then(|| pin.target_path())
+        })
+    })
+}
+
+fn prefer_int2bv_for_symval(val: &SymVal, em: &mut SmtEmitter) {
+    match &val.payload {
+        SymPayload::Int { smt, .. } | SymPayload::Decimal(smt) => {
+            em.prefer_int2bv_bridge(smt);
+        }
+        _ => {}
+    }
+}
+
+fn prefer_int2bv_for_bridge(plan: &CedarAnchorPlan, bridge: &CedarBridge, em: &mut SmtEmitter) {
+    for path in plan.context_paths.keys() {
+        prefer_int2bv_for_symval(&bridge.resolve_context_path(path), em);
+    }
+    for path in plan.scope_paths.keys() {
+        prefer_int2bv_for_symval(&bridge.resolve_scope_path(path), em);
+    }
+}
+
 fn is_symmetric_pin_local(pin: &EventPin) -> bool {
     match pin.root() {
         EventPinRoot::Context => true,
@@ -813,6 +854,7 @@ fn constrain_current_slot_context_keys(
             if target.is_statically_absent() || target.unsupported_reason().is_some() {
                 continue;
             }
+            prefer_int2bv_for_symval(&target, em);
             let is_sig = cur_slot.matches_sig(sig.id);
             let eq = mirror_eq_expr(&fv.as_sym_val(), &target, mirror);
             if eq == "true" {
@@ -1046,6 +1088,66 @@ enum CapturedApprovalEnvBlock<'a> {
 
 type SlotApprovalBlocks<'a> = BTreeMap<usize, Vec<CapturedApprovalEnvBlock<'a>>>;
 
+struct ApprovalEnvTemplate<'a> {
+    env_bundle: &'a CompiledEnvBundle,
+    plan: CedarAnchorPlan,
+    items: Vec<TopLevelItem>,
+    dec_id: String,
+}
+
+enum ApprovalEnvTemplateEntry<'a> {
+    ShortCircuitedUnsat,
+    Captured(Box<ApprovalEnvTemplate<'a>>),
+}
+
+type ApprovalEnvTemplates<'a> = BTreeMap<usize, Vec<ApprovalEnvTemplateEntry<'a>>>;
+
+struct ApprovalSlotCache<'a> {
+    templates: Option<ApprovalEnvTemplates<'a>>,
+    combined: String,
+    builtins: BTreeSet<String>,
+    all_literals: BTreeSet<(String, String)>,
+    per_slot: Vec<SlotApprovalBlocks<'a>>,
+    appended_any: bool,
+    compiled: Option<CompiledBaseScript>,
+}
+
+struct SigApprovalMirrors {
+    principal_fields: Vec<Vec<String>>,
+    resource_fields: Vec<Vec<String>>,
+    context_pins: Vec<(Vec<String>, Vec<String>)>,
+}
+
+enum ApprovalDenyBypassVar {
+    ScopeMissing(String),
+    PreCedarDeny(String),
+}
+
+struct SlotApprovalBridgeResult {
+    dec_by_sig: BTreeMap<usize, String>,
+    trusted_dec_by_sig: BTreeMap<usize, String>,
+    env_sel_vars: BTreeMap<usize, String>,
+    deny_bypass_vars: BTreeMap<usize, ApprovalDenyBypassVar>,
+    has_uncomp_provider: bool,
+}
+
+enum DecodedApprovalSlotKind {
+    Full(Box<DecodedCedarState>),
+    ScopeOnly {
+        principal_ty: String,
+        resource_ty: String,
+    },
+    ClearScope,
+    MalformedEntity,
+}
+
+struct DecodedApprovalSlot<'a> {
+    sig_id: usize,
+    slot: &'a SymEventSlot,
+    is_denied: bool,
+    kind: DecodedApprovalSlotKind,
+}
+
 /// 验证 $I_{\rm flow}$ 周界越界：检查是否存在放行迹满足不可信源未经有效绑定审批直达高敏汇。
 pub async fn solve_flow_perimeter_query(
     bundle: &CompiledDogwoodBundle,
@@ -1093,9 +1195,11 @@ pub async fn solve_flow_perimeter_query(
         .map(|s| s.id)
         .collect();
 
-    // 识别存在 permit 规则（含显式瞄准该动作但条件折叠为 false 的规则）的决策类审批/委托动作
-    // （无 permit 规则的审计/清洗流仅要求合规入库）。收集全部匹配的 `RequestEnv` 而非仅保留首个；
+    // 所有决策类审批/委托动作（`sig.is_decision`）均要求获准 `Allow`：即使零 `permit` 规则
+    // （Cedar 默认拒绝）或全部环境折叠为 `false`，也必须标记 `requires_allow = true`（`ap_allow = false`）；
+    // 仅非决策类审计/清洗事件要求合规入库。收集全部可能放行的 `RequestEnv`；
     // 若任一环境决策依赖时序叶，则保守标记 `approval_has_temporal_decision`。
+    let temporal_leaf_ids = collect_bundle_temporal_leaf_ids(bundle);
     let mut approval_permit_envs: BTreeMap<usize, Vec<&CompiledEnvBundle>> = BTreeMap::new();
     let mut approval_has_temporal_decision = false;
     for &sig_id in &approval_sigs {
@@ -1106,6 +1210,7 @@ pub async fn solve_flow_perimeter_query(
                 term_references_temporal_leaf(
                     ap_env.decision_term(config.decision_mode),
                     &ap_env.symenv().request.context,
+                    Some(&temporal_leaf_ids),
                 )
             }) {
                 approval_has_temporal_decision = true;
@@ -1305,26 +1410,6 @@ fn slot_matches_any_sig(slot: &SymEventSlot, sigs: &[usize]) -> String {
     smt_or_many(&refs)
 }
 
-fn policy_targets_approval_env(
-    schema: &cedar_policy_core::validator::ValidatorSchema,
-    policy: &cedar_policy::Policy,
-    env_b: &CompiledEnvBundle,
-) -> bool {
-    use cedar_policy_core::ast::ActionConstraint;
-    let core: &cedar_policy_core::ast::Policy = policy.as_ref();
-    let a_uid = env_b.env().action().as_ref();
-    match core.action_constraint() {
-        ActionConstraint::Any => false,
-        ActionConstraint::Eq(u) => u.as_ref() == a_uid,
-        ActionConstraint::In(uids) => uids.iter().any(|u| {
-            u.as_ref() == a_uid
-                || schema
-                    .get_action_id(u.as_ref())
-                    .is_some_and(|act| act.descendants().any(|d| d == a_uid))
-        }),
-    }
-}
-
 fn find_approval_permit_envs<'a>(
     bundle: &'a CompiledDogwoodBundle,
     sig: &EventSigInfo,
@@ -1332,8 +1417,6 @@ fn find_approval_permit_envs<'a>(
     if !sig.is_decision {
         return (false, Vec::new());
     }
-    let schema = bundle.augmented_schema().as_ref();
-    let mut requires_allow = false;
     let mut matched = Vec::new();
     for env_b in bundle.envs() {
         if !sig_matches_action_spec(sig, &env_b.env_summary().action) {
@@ -1344,127 +1427,249 @@ fn find_approval_permit_envs<'a>(
                 && env_b.rule_match_term(p.id().as_ref()) != Some(Term::from(false))
         });
         if has_permit {
-            requires_allow = true;
             matched.push(env_b);
-        } else if bundle
-            .lowered()
-            .as_cedar()
-            .policies()
-            .any(|p| p.effect() == Effect::Permit && policy_targets_approval_env(schema, p, env_b))
-        {
-            requires_allow = true;
         }
     }
-    (requires_allow, matched)
+    (true, matched)
 }
 
-fn term_references_temporal_leaf(term: &Term, ctx_term: &Term) -> bool {
+fn collect_bundle_temporal_leaf_ids(bundle: &CompiledDogwoodBundle) -> BTreeSet<&str> {
+    bundle
+        .executable_leaves()
+        .iter()
+        .map(|l| l.id.as_str())
+        .chain(bundle.lowered().temporal_fields().map(|f| f.id.as_str()))
+        .chain(
+            bundle
+                .lowered()
+                .nonrelativized_temporal_fields()
+                .map(|f| f.id.as_str()),
+        )
+        .collect()
+}
+
+fn term_references_temporal_leaf(
+    term: &Term,
+    ctx_term: &Term,
+    leaf_ids: Option<&BTreeSet<&str>>,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    term_references_temporal_leaf_rec(term, ctx_term, leaf_ids, &mut visited)
+}
+
+fn term_references_temporal_leaf_rec(
+    term: &Term,
+    ctx_term: &Term,
+    leaf_ids: Option<&BTreeSet<&str>>,
+    visited: &mut BTreeSet<usize>,
+) -> bool {
+    if !visited.insert(std::ptr::from_ref(term) as usize) {
+        return false;
+    }
+    if term == ctx_term {
+        return leaf_ids.is_none_or(|ids| !ids.is_empty());
+    }
     match term {
         Term::App {
             op: Op::RecordGet(attr),
             args,
             ..
-        } if args.len() == 1 && &args[0] == ctx_term && attr.starts_with("__temporal_") => true,
+        } if args.len() == 1 && &args[0] == ctx_term => match leaf_ids {
+            Some(ids) => ids.contains(attr.as_str()),
+            None => attr.contains("__temporal_"),
+        },
         Term::App { args, .. } => args
             .iter()
-            .any(|a| term_references_temporal_leaf(a, ctx_term)),
-        Term::Some(inner) => term_references_temporal_leaf(inner, ctx_term),
+            .any(|a| term_references_temporal_leaf_rec(a, ctx_term, leaf_ids, visited)),
+        Term::Some(inner) => term_references_temporal_leaf_rec(inner, ctx_term, leaf_ids, visited),
         Term::Set { elts, .. } => elts
             .iter()
-            .any(|e| term_references_temporal_leaf(e, ctx_term)),
+            .any(|e| term_references_temporal_leaf_rec(e, ctx_term, leaf_ids, visited)),
         Term::Record(rec) => rec
             .values()
-            .any(|v| term_references_temporal_leaf(v, ctx_term)),
+            .any(|v| term_references_temporal_leaf_rec(v, ctx_term, leaf_ids, visited)),
         Term::Prim(_) | Term::Var(_) | Term::None(_) => false,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn capture_slot_approval_blocks<'a>(
-    bundle: &'a CompiledDogwoodBundle,
-    universe: &EventUniverse,
-    approval_permit_envs: &BTreeMap<usize, Vec<&'a CompiledEnvBundle>>,
-    approval_has_temporal: bool,
-    num_check_slots: usize,
-    base_prefix: &str,
-    base_builtins: &BTreeSet<String>,
-    base_literals: &BTreeSet<(String, String)>,
-    config: &AnalysisConfig,
-) -> Result<(
-    Option<CompiledBaseScript>,
-    Vec<SlotApprovalBlocks<'a>>,
-    BTreeSet<(String, String)>,
-)> {
-    let mut combined = base_prefix.to_string();
-    let mut builtins = base_builtins.clone();
-    let mut all_literals = base_literals.clone();
-    let mut per_slot: Vec<SlotApprovalBlocks<'a>> =
-        (0..num_check_slots).map(|_| BTreeMap::new()).collect();
-    if approval_permit_envs.is_empty() || approval_has_temporal {
-        return Ok((None, per_slot, all_literals));
-    }
-    let schema = bundle.augmented_schema().as_ref();
-    let extra_ctx = collect_pin_context_paths(universe);
-    let mut appended_any = false;
-    for (slot_pos, slot_map) in per_slot.iter_mut().enumerate() {
-        for (&sig_id, ap_envs) in approval_permit_envs {
-            let mut env_blocks = Vec::with_capacity(ap_envs.len());
-            for (env_idx, &ap_env) in ap_envs.iter().enumerate() {
-                let dec_term = ap_env.decision_term(config.decision_mode);
-                if *dec_term == Term::from(false) {
-                    env_blocks.push(CapturedApprovalEnvBlock::ShortCircuitedUnsat);
-                    continue;
-                }
-                let mut plan =
-                    build_cedar_anchor_plan(bundle, ap_env, &extra_ctx, &BTreeSet::new(), true);
-                let dec_id = format!("{DOGWOOD_ANCHOR_PREFIX}apdec_{slot_pos}_{sig_id}_{env_idx}");
-                plan.asserts.push(term_factory::eq(
-                    Term::Var(TermVar {
-                        id: SmolStr::new(&dec_id),
-                        ty: TermType::Bool,
-                    }),
-                    dec_term.clone(),
-                ));
-                let cap = capture_cedar_block(
-                    ap_env.build_query_asserts(plan.asserts.clone()),
-                    ap_env.symenv(),
-                )
-                .await?;
-                if cap.short_circuited_unsat {
-                    env_blocks.push(CapturedApprovalEnvBlock::ShortCircuitedUnsat);
-                    continue;
-                }
-                let prefix = format!("ap{slot_pos}_{sig_id}_{env_idx}_");
-                let items = rename_cedar_block(&cap.items, &prefix, &mut builtins);
-                let idx = index_cedar_items_with_schema(&items, schema);
-                let lits = collect_literal_entities_from_items(&items, &idx);
-                all_literals.extend(lits.iter().cloned());
-                let rendered = render_items(&items);
-                if !rendered.is_empty() {
-                    combined.push_str(&rendered);
-                    appended_any = true;
-                }
-                env_blocks.push(CapturedApprovalEnvBlock::Captured(Box::new(
-                    CapturedApprovalCedarBlock {
-                        env_bundle: ap_env,
-                        plan,
-                        index: idx,
-                        dec_id,
-                    },
-                )));
-            }
-            slot_map.insert(sig_id, env_blocks);
+impl<'a> ApprovalSlotCache<'a> {
+    fn new(
+        base_prefix: &str,
+        base_builtins: &BTreeSet<String>,
+        base_literals: &BTreeSet<(String, String)>,
+    ) -> Self {
+        Self {
+            templates: None,
+            combined: base_prefix.to_string(),
+            builtins: base_builtins.clone(),
+            all_literals: base_literals.clone(),
+            per_slot: Vec::new(),
+            appended_any: false,
+            compiled: None,
         }
     }
-    let compiled = if appended_any {
-        Some(CompiledBaseScript::compile(&combined)?)
-    } else {
-        None
-    };
-    Ok((compiled, per_slot, all_literals))
+
+    /// 按 `(sig_id, env_idx)` 仅执行一次 `CedarSymCompiler` 捕获，并跨扩槽阶段增量 `rename_cedar_block` 实例化。
+    #[allow(clippy::too_many_arguments)]
+    async fn ensure_slots(
+        &mut self,
+        bundle: &CompiledDogwoodBundle,
+        universe: &EventUniverse,
+        approval_permit_envs: &BTreeMap<usize, Vec<&'a CompiledEnvBundle>>,
+        approval_has_temporal: bool,
+        num_check_slots: usize,
+        config: &AnalysisConfig,
+    ) -> Result<()> {
+        if self.per_slot.len() >= num_check_slots {
+            return Ok(());
+        }
+        if approval_permit_envs.is_empty() || approval_has_temporal {
+            self.per_slot.resize_with(num_check_slots, BTreeMap::new);
+            return Ok(());
+        }
+        if self.templates.is_none() {
+            let extra_ctx = collect_pin_context_paths(universe);
+            let mut captured_map: ApprovalEnvTemplates<'a> = BTreeMap::new();
+            for (&sig_id, ap_envs) in approval_permit_envs {
+                let mut entries = Vec::with_capacity(ap_envs.len());
+                for (env_idx, &ap_env) in ap_envs.iter().enumerate() {
+                    let dec_term = ap_env.decision_term(config.decision_mode);
+                    if *dec_term == Term::from(false) {
+                        entries.push(ApprovalEnvTemplateEntry::ShortCircuitedUnsat);
+                        continue;
+                    }
+                    let mut plan =
+                        build_cedar_anchor_plan(bundle, ap_env, &extra_ctx, &BTreeSet::new(), true);
+                    let dec_id = format!("{DOGWOOD_ANCHOR_PREFIX}apdec_{sig_id}_{env_idx}");
+                    plan.asserts.push(term_factory::eq(
+                        Term::Var(TermVar {
+                            id: SmolStr::new(&dec_id),
+                            ty: TermType::Bool,
+                        }),
+                        dec_term.clone(),
+                    ));
+                    let cap = capture_cedar_block(
+                        ap_env.build_query_asserts(plan.asserts.clone()),
+                        ap_env.symenv(),
+                    )
+                    .await?;
+                    if cap.short_circuited_unsat {
+                        entries.push(ApprovalEnvTemplateEntry::ShortCircuitedUnsat);
+                        continue;
+                    }
+                    entries.push(ApprovalEnvTemplateEntry::Captured(Box::new(
+                        ApprovalEnvTemplate {
+                            env_bundle: ap_env,
+                            plan,
+                            items: cap.items,
+                            dec_id,
+                        },
+                    )));
+                }
+                captured_map.insert(sig_id, entries);
+            }
+            self.templates = Some(captured_map);
+        }
+        let Some(templates) = self.templates.as_ref() else {
+            return Ok(());
+        };
+        let schema = bundle.augmented_schema().as_ref();
+        let mut grew_script = false;
+        for slot_pos in self.per_slot.len()..num_check_slots {
+            let mut slot_map: SlotApprovalBlocks<'a> = BTreeMap::new();
+            for (&sig_id, entries) in templates {
+                let mut env_blocks = Vec::with_capacity(entries.len());
+                for (env_idx, entry) in entries.iter().enumerate() {
+                    match entry {
+                        ApprovalEnvTemplateEntry::ShortCircuitedUnsat => {
+                            env_blocks.push(CapturedApprovalEnvBlock::ShortCircuitedUnsat);
+                        }
+                        ApprovalEnvTemplateEntry::Captured(tpl) => {
+                            let prefix = format!("ap{slot_pos}_{sig_id}_{env_idx}_");
+                            let items = rename_cedar_block(&tpl.items, &prefix, &mut self.builtins);
+                            let idx = index_cedar_items_with_schema(&items, schema);
+                            let lits = collect_literal_entities_from_items(&items, &idx);
+                            self.all_literals.extend(lits);
+                            let rendered = render_items(&items);
+                            if !rendered.is_empty() {
+                                self.combined.push_str(&rendered);
+                                self.appended_any = true;
+                                grew_script = true;
+                            }
+                            env_blocks.push(CapturedApprovalEnvBlock::Captured(Box::new(
+                                CapturedApprovalCedarBlock {
+                                    env_bundle: tpl.env_bundle,
+                                    plan: tpl.plan.clone(),
+                                    index: idx,
+                                    dec_id: tpl.dec_id.clone(),
+                                },
+                            )));
+                        }
+                    }
+                }
+                slot_map.insert(sig_id, env_blocks);
+            }
+            self.per_slot.push(slot_map);
+        }
+        if grew_script && self.appended_any {
+            self.compiled = Some(CompiledBaseScript::compile(&self.combined)?);
+        }
+        Ok(())
+    }
 }
 
-fn slot_entity_matches_type(slot_val: &SymVal, expected_ty: &str) -> String {
+fn collect_approval_sig_mirrors(sig: &EventSigInfo, mirror: MirrorMode) -> SigApprovalMirrors {
+    let mut out = SigApprovalMirrors {
+        principal_fields: Vec::new(),
+        resource_fields: Vec::new(),
+        context_pins: Vec::new(),
+    };
+    if mirror == MirrorMode::Unchecked {
+        return out;
+    }
+    let pins = sig.side_pins.first().map(Vec::as_slice).unwrap_or(&[]);
+    for pin in pins {
+        match pin.root() {
+            EventPinRoot::Context => {
+                out.context_pins
+                    .push((pin.field_path().to_vec(), pin.target_path().to_vec()));
+            }
+            EventPinRoot::Scope => match pin.target_path() {
+                [r] if r == "principal" => {
+                    out.principal_fields.push(pin.field_path().to_vec());
+                }
+                [r] if r == "resource" => {
+                    out.resource_fields.push(pin.field_path().to_vec());
+                }
+                // 非对称作用域 pin（如 `pin callerPrincipal = principal.delegate`）在
+                // `dogwood-language` `conformance.rs::mirror_source` 中不参与请求镜像，
+                // 且抑制同名 `callerPrincipal`/`callerResource` 的隐式默认镜像。
+                _ => {}
+            },
+        }
+    }
+    let cp_path = vec!["callerPrincipal".to_string()];
+    if sig_declares_field_side0(sig, &cp_path)
+        && !pins.iter().any(|p| p.field_path() == cp_path.as_slice())
+    {
+        out.principal_fields.push(cp_path);
+    }
+    let cr_path = vec!["callerResource".to_string()];
+    if sig_declares_field_side0(sig, &cr_path)
+        && !pins.iter().any(|p| p.field_path() == cr_path.as_slice())
+    {
+        out.resource_fields.push(cr_path);
+    }
+    out
+}
+
+fn slot_entity_matches_type(slot_val: &SymVal, expected_ty: &str, em: &mut SmtEmitter) -> String {
+    if has_unsupported_smt_unicode(expected_ty) {
+        em.note_unsupported(format!(
+            "实体类型 `{expected_ty}` 包含超出 SMT-LIB 2.6/2.7 范围 (> 0x2FFFF) 的 Unicode 码点"
+        ));
+        return "false".to_string();
+    }
     match &slot_val.payload {
         SymPayload::Entity { ty, .. } => {
             let expected_smt = format!("\"{}\"", encode_smt_string(expected_ty));
@@ -1479,25 +1684,123 @@ fn slot_entity_matches_type(slot_val: &SymVal, expected_ty: &str) -> String {
     }
 }
 
+fn slot_matches_scope_mirrors(
+    slot: &SymEventSlot,
+    mirror_fields: &[Vec<String>],
+    expected_ty: &str,
+    em: &mut SmtEmitter,
+) -> String {
+    if mirror_fields.is_empty() {
+        return "true".to_string();
+    }
+    let mut conds = Vec::with_capacity(mirror_fields.len());
+    for path in mirror_fields {
+        if slot.fields.contains_key(path) {
+            conds.push(slot_entity_matches_type(
+                &slot.field_val(path),
+                expected_ty,
+                em,
+            ));
+        }
+    }
+    if conds.is_empty() {
+        "true".to_string()
+    } else {
+        let refs: Vec<&str> = conds.iter().map(String::as_str).collect();
+        smt_and_many(&refs)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bridge_approval_blocks_for_slot(
     bundle: &CompiledDogwoodBundle,
-    cur_env: &CompiledEnvBundle,
-    cur_plan: &CedarAnchorPlan,
-    cur_index: &CedarScriptIndex,
-    cur_bridge: &CedarBridge,
+    universe: &EventUniverse,
     slot: &SymEventSlot,
     slot_blocks: &SlotApprovalBlocks<'_>,
     all_literals: &BTreeSet<(String, String)>,
+    trusted_orgs: &[String],
+    trusted_org_attr: Option<&str>,
     config: &AnalysisConfig,
     em: &mut SmtEmitter,
-) -> BTreeMap<usize, String> {
+) -> SlotApprovalBridgeResult {
     let mut dec_by_sig = BTreeMap::new();
-    let slot_p = slot.field_val(&["callerPrincipal".to_string()]);
-    let slot_r = slot.field_val(&["callerResource".to_string()]);
+    let mut trusted_dec_by_sig = BTreeMap::new();
+    let mut env_sel_vars = BTreeMap::new();
+    let mut deny_bypass_vars = BTreeMap::new();
+    let mut has_uncomp_provider = false;
+    let trusted_orgs_unicode_ok =
+        trusted_orgs.is_empty() || check_trusted_orgs_smt_unicode(trusted_orgs, em);
+    let attr_candidates: Vec<&str> = match trusted_org_attr {
+        Some(a) => vec![a],
+        None => vec!["org", "organization", "tenant"],
+    };
     for (&sig_id, env_blocks) in slot_blocks {
+        let sig = &universe.signatures[sig_id];
+        let mirrors = collect_approval_sig_mirrors(sig, config.mirror);
         let match_sig = slot.matches_sig(sig_id);
+        let all_sig_envs: Vec<&CompiledEnvBundle> = bundle
+            .envs()
+            .iter()
+            .filter(|e| sig_matches_action_spec(sig, &e.env_summary().action))
+            .collect();
+        let has_captured = env_blocks
+            .iter()
+            .any(|e| matches!(e, CapturedApprovalEnvBlock::Captured(_)));
+        // `MirrorMode::Current`/`Unchecked` 下缺失 scope 的历史决策审批仍可通过 `pin_nonconformance`
+        // 并写入时序历史后返回 `Deny`；非 `TypedImageDomain` 下历史决策审批亦可在入库后因
+        // `request_nonconformance` / `build_entities` 失败而返回 `Deny`。
+        // 仅 `MirrorMode::Strict` + `TypedImageDomain` 保持严格良构请求桥接。
+        let deny_bypass_guard = if !has_captured {
+            None
+        } else if matches!(config.mirror, MirrorMode::Current | MirrorMode::Unchecked) {
+            let v = em.declare_const(&format!("ap_scope_missing_{sig_id}"), "Bool");
+            em.query_value(v.clone());
+            deny_bypass_vars.insert(sig_id, ApprovalDenyBypassVar::ScopeMissing(v.clone()));
+            Some(format!("(not {v})"))
+        } else if config.domain != QueryDomain::TypedImageDomain {
+            let v = em.declare_const(&format!("ap_pre_cedar_deny_{sig_id}"), "Bool");
+            em.query_value(v.clone());
+            deny_bypass_vars.insert(sig_id, ApprovalDenyBypassVar::PreCedarDeny(v.clone()));
+            Some(format!("(not {v})"))
+        } else {
+            None
+        };
+        let need_env_sel = (mirrors.principal_fields.is_empty()
+            || mirrors.resource_fields.is_empty())
+            && all_sig_envs.len() > 1;
+        let sel_var = if need_env_sel {
+            let sel = em.declare_const(&format!("ap_sel_{sig_id}"), "Int");
+            em.assert(format!("(>= {sel} 0)"));
+            em.assert(format!("(< {sel} {})", all_sig_envs.len()));
+            em.query_value(sel.clone());
+            let mut cand_ok = Vec::with_capacity(all_sig_envs.len());
+            let mut sel_ok = Vec::with_capacity(all_sig_envs.len());
+            for (pos, &cand_env) in all_sig_envs.iter().enumerate() {
+                let p_ty = cand_env.env().principal().to_string();
+                let r_ty = cand_env.env().resource().to_string();
+                let pm = slot_matches_scope_mirrors(slot, &mirrors.principal_fields, &p_ty, em);
+                let rm = slot_matches_scope_mirrors(slot, &mirrors.resource_fields, &r_ty, em);
+                let ok = smt_and_many(&[&pm, &rm]);
+                let sel_eq = format!("(= {sel} {pos})");
+                sel_ok.push(smt_and_many(&[&sel_eq, &ok]));
+                cand_ok.push(ok);
+            }
+            let crefs: Vec<&str> = cand_ok.iter().map(String::as_str).collect();
+            let srefs: Vec<&str> = sel_ok.iter().map(String::as_str).collect();
+            let any_ok = smt_or_many(&crefs);
+            let chosen_ok = smt_or_many(&srefs);
+            if any_ok != "false" && chosen_ok != "true" {
+                let prem = smt_and_many(&[&match_sig, &any_ok]);
+                em.assert(format!("(=> {prem} {chosen_ok})"));
+            }
+            env_sel_vars.insert(sig_id, sel.clone());
+            Some(sel)
+        } else {
+            None
+        };
+
         let mut dec_branches: Vec<String> = Vec::with_capacity(env_blocks.len());
+        let mut trusted_dec_branches: Vec<String> = Vec::with_capacity(env_blocks.len());
         for entry in env_blocks {
             let CapturedApprovalEnvBlock::Captured(blk) = entry else {
                 continue;
@@ -1506,65 +1809,181 @@ fn bridge_approval_blocks_for_slot(
                 em.note_unsupported(format!("审批签名 {sig_id} 缺少决策锚 `{}`", blk.dec_id));
                 continue;
             };
+            em.query_value(dec_smt.to_string());
             add_root_value_queries(&blk.plan, &blk.index, all_literals, em);
+            // `dogwood-language` `decide_at` 每次决策均基于当前事件自身 `event.data().entities`
+            // 独立构造实体存储，不在历史审批与末端汇之间强制跨时间点实体存储一致。
             let ap_bridge = CedarBridge::build(&blk.plan, &blk.index, em);
-            emit_shared_entity_store_bridge(
-                cur_env,
-                cur_plan,
-                cur_index,
-                cur_bridge,
-                blk.env_bundle,
-                &blk.plan,
-                &blk.index,
-                &ap_bridge,
-                all_literals,
+            let p_ty_match = slot_matches_scope_mirrors(
+                slot,
+                &mirrors.principal_fields,
+                &blk.plan.principal_ty,
                 em,
             );
-            let p_ty_match = slot_entity_matches_type(&slot_p, &blk.plan.principal_ty);
-            let r_ty_match = slot_entity_matches_type(&slot_r, &blk.plan.resource_ty);
-            let bridge_guard = smt_and_many(&[&match_sig, &p_ty_match, &r_ty_match]);
-            if bridge_guard != "false" {
-                let mut eqs = vec![
-                    sym_dom_eq(&ap_bridge.principal, &slot_p),
-                    sym_dom_eq(&ap_bridge.resource, &slot_r),
-                ];
-                for path in blk.plan.context_paths.keys() {
-                    if slot.fields.contains_key(path) {
-                        eqs.push(sym_opt_dom_eq(
-                            Some(&ap_bridge.resolve_context_path(path)),
-                            Some(&slot.field_val(path)),
+            let r_ty_match = slot_matches_scope_mirrors(
+                slot,
+                &mirrors.resource_fields,
+                &blk.plan.resource_ty,
+                em,
+            );
+            let sel_cond = sel_var.as_ref().map(|sel| {
+                let pos = all_sig_envs
+                    .iter()
+                    .position(|&e| std::ptr::eq(e, blk.env_bundle))
+                    .or_else(|| {
+                        all_sig_envs.iter().position(|e| {
+                            e.env().principal().to_string() == blk.plan.principal_ty
+                                && e.env().resource().to_string() == blk.plan.resource_ty
+                        })
+                    });
+                match pos {
+                    Some(p) => format!("(= {sel} {p})"),
+                    None => "false".to_string(),
+                }
+            });
+            let mut guard_parts =
+                vec![match_sig.as_str(), p_ty_match.as_str(), r_ty_match.as_str()];
+            if let Some(sc) = sel_cond.as_deref() {
+                guard_parts.push(sc);
+            }
+            if let Some(bg) = deny_bypass_guard.as_deref() {
+                guard_parts.push(bg);
+            }
+            let bridge_guard = smt_and_many(&guard_parts);
+            if config.mirror != MirrorMode::Unchecked && bridge_guard != "false" {
+                let mut eqs = Vec::new();
+                for p_path in &mirrors.principal_fields {
+                    if slot.fields.contains_key(p_path) {
+                        eqs.push(mirror_eq_expr(
+                            &slot.field_val(p_path),
+                            &ap_bridge.principal,
+                            config.mirror,
                         ));
                     }
                 }
-                let refs: Vec<&str> = eqs.iter().map(String::as_str).collect();
-                em.assert(format!("(=> {bridge_guard} {})", smt_and_many(&refs)));
+                for r_path in &mirrors.resource_fields {
+                    if slot.fields.contains_key(r_path) {
+                        eqs.push(mirror_eq_expr(
+                            &slot.field_val(r_path),
+                            &ap_bridge.resource,
+                            config.mirror,
+                        ));
+                    }
+                }
+                for (pin_path, ctx_path) in &mirrors.context_pins {
+                    if slot.fields.contains_key(pin_path) {
+                        let ap_val = ap_bridge.resolve_context_path(ctx_path);
+                        prefer_int2bv_for_symval(&ap_val, em);
+                        if let Some(reason) = ap_val.unsupported_reason() {
+                            em.note_unsupported(reason.to_string());
+                        } else {
+                            eqs.push(mirror_eq_expr(
+                                &slot.field_val(pin_path),
+                                &ap_val,
+                                config.mirror,
+                            ));
+                        }
+                    }
+                }
+                if !eqs.is_empty() {
+                    let refs: Vec<&str> = eqs.iter().map(String::as_str).collect();
+                    let conj = smt_and_many(&refs);
+                    if conj != "true" {
+                        em.assert(format!("(=> {bridge_guard} {conj})"));
+                    }
+                }
             }
             let ap_prov =
                 emit_provider_constraints(&[(bundle, &ap_bridge, &blk.index)], None, config, em);
             let mut branch_conds = vec![p_ty_match, r_ty_match, dec_smt.to_string()];
+            if let Some(sc) = sel_cond {
+                branch_conds.push(sc);
+            }
+            if let Some(bg) = deny_bypass_guard.clone() {
+                branch_conds.push(bg);
+            }
+            let mut branch_has_uncomp = false;
             for b in &ap_prov {
-                if !b.out_is_optional
-                    && let Some(err) = &b.out_err_smt
+                if b.out_is_optional {
+                    continue;
+                }
+                if !b.compiled {
+                    branch_has_uncomp = true;
+                } else if let Some(err) = &b.out_err_smt
                     && err != "false"
                 {
                     branch_conds.push(format!("(not {err})"));
                 }
             }
+            if branch_has_uncomp {
+                has_uncomp_provider = true;
+                let uncomp_err = em.declare_const(&format!("ap_uncomp_prov_err_{sig_id}"), "Bool");
+                branch_conds.push(format!("(not {uncomp_err})"));
+            }
             let brefs: Vec<&str> = branch_conds.iter().map(String::as_str).collect();
-            dec_branches.push(smt_and_many(&brefs));
+            let branch_expr = smt_and_many(&brefs);
+            dec_branches.push(branch_expr.clone());
+            if !trusted_orgs.is_empty() && trusted_orgs_unicode_ok {
+                let blk_org_ok = match &ap_bridge.principal.payload {
+                    SymPayload::Entity { eid, .. } => {
+                        let direct_ent = blk.index.var_smt(&blk.plan.principal_var).map(|(s, _)| s);
+                        entity_in_trusted_orgs_smt(
+                            &blk.plan.principal_ty,
+                            eid,
+                            direct_ent,
+                            trusted_orgs,
+                            &attr_candidates,
+                            &[&blk.index],
+                            Some(bundle.augmented_schema().as_ref()),
+                            em,
+                        )
+                    }
+                    _ => {
+                        em.note_unsupported(format!(
+                            "受信任组织核验无法在审批块中解析主体实体类型 `{}`",
+                            blk.plan.principal_ty
+                        ));
+                        "false".to_string()
+                    }
+                };
+                trusted_dec_branches.push(smt_and_many(&[&branch_expr, &blk_org_ok]));
+            }
         }
         let drefs: Vec<&str> = dec_branches.iter().map(String::as_str).collect();
         let dec_raw = smt_or_many(&drefs);
         let dec_expr = em.define_fun(&format!("ap_allow_{sig_id}"), "Bool", &dec_raw);
         dec_by_sig.insert(sig_id, dec_expr);
+        if !trusted_orgs.is_empty() {
+            let trefs: Vec<&str> = trusted_dec_branches.iter().map(String::as_str).collect();
+            let tdec_raw = smt_or_many(&trefs);
+            let tdec_expr = em.define_fun(&format!("ap_allow_org_{sig_id}"), "Bool", &tdec_raw);
+            trusted_dec_by_sig.insert(sig_id, tdec_expr);
+        }
     }
-    dec_by_sig
+    SlotApprovalBridgeResult {
+        dec_by_sig,
+        trusted_dec_by_sig,
+        env_sel_vars,
+        deny_bypass_vars,
+        has_uncomp_provider,
+    }
 }
 
-fn smt_slot_entity_expr(ety: &str, id_smt: &str, index: &CedarScriptIndex) -> Option<String> {
+fn smt_slot_entity_expr(
+    ety: &str,
+    id_smt: &str,
+    index: &CedarScriptIndex,
+    em: &mut SmtEmitter,
+) -> Option<String> {
     let sort = index.entity_sort_by_name.get(ety)?;
     let info = index.entity_types_by_sort.get(sort)?;
     if let Some(members) = &info.enum_members {
+        if members.iter().any(|m| has_unsupported_smt_unicode(m)) {
+            em.note_unsupported(format!(
+                "枚举实体 `{ety}` 包含超出 SMT-LIB 2.6/2.7 范围 (> 0x2FFFF) 的成员 EID"
+            ));
+            return None;
+        }
         let mut iter = members.iter().enumerate().rev();
         let (last_i, _) = iter.next()?;
         let mut expr = format!("{sort}_m{last_i}");
@@ -1580,13 +1999,190 @@ fn smt_slot_entity_expr(ety: &str, id_smt: &str, index: &CedarScriptIndex) -> Op
     }
 }
 
+fn check_trusted_orgs_smt_unicode(trusted_orgs: &[String], em: &mut SmtEmitter) -> bool {
+    for org in trusted_orgs {
+        if has_unsupported_smt_unicode(org) {
+            em.note_unsupported(format!(
+                "受信任组织 `{org}` 包含超出 SMT-LIB 2.6/2.7 范围 (> 0x2FFFF) 的 Unicode 码点"
+            ));
+            return false;
+        }
+        if let Ok(uid) = EntityUid::from_str(org) {
+            let org_ety = uid.type_name().to_string();
+            let org_eid = uid.id().unescaped();
+            if has_unsupported_smt_unicode(&org_ety) || has_unsupported_smt_unicode(org_eid) {
+                em.note_unsupported(format!(
+                    "受信任组织实体 `{org}` 包含超出 SMT-LIB 2.6/2.7 范围 (> 0x2FFFF) 的 Unicode 码点"
+                ));
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn entity_in_trusted_orgs_smt(
+    ety: &str,
+    id_smt: &str,
+    direct_ent_expr: Option<&str>,
+    trusted_orgs: &[String],
+    attr_candidates: &[&str],
+    indices: &[&CedarScriptIndex],
+    schema: Option<&ValidatorSchema>,
+    em: &mut SmtEmitter,
+) -> String {
+    if has_unsupported_smt_unicode(ety) {
+        em.note_unsupported(format!(
+            "实体类型 `{ety}` 包含超出 SMT-LIB 2.6/2.7 范围 (> 0x2FFFF) 的 Unicode 码点"
+        ));
+        return "false".to_string();
+    }
+    let Some(resolved_idx) = indices
+        .iter()
+        .copied()
+        .find(|idx| idx.entity_sort_by_name.contains_key(ety))
+    else {
+        em.note_unsupported(format!(
+            "受信任组织核验无法在可用 Cedar 符号索引中解析主体实体类型 `{ety}`"
+        ));
+        return "false".to_string();
+    };
+    let ent_expr_owned: Option<String> = match direct_ent_expr {
+        Some(expr) => Some(expr.to_string()),
+        None => smt_slot_entity_expr(ety, id_smt, resolved_idx, em),
+    };
+    let schema_ety = ety.parse::<cedar_policy_core::ast::EntityType>().ok();
+    let schema_ve = schema
+        .zip(schema_ety.as_ref())
+        .and_then(|(vs, et)| vs.get_entity_type(et));
+    let mut org_branches = Vec::new();
+    for org in trusted_orgs {
+        let parsed_uid = EntityUid::from_str(org).ok();
+        if let Some(uid) = parsed_uid.as_ref() {
+            let org_ety = uid.type_name().to_string();
+            let org_eid = uid.id().unescaped();
+            if ety == org_ety {
+                org_branches.push(format!("(= {id_smt} \"{}\")", encode_smt_string(org_eid)));
+            }
+            let anc_key = format!("ancs[{ety}, {org_ety}]");
+            let schema_allows_anc = schema
+                .zip(schema_ety.as_ref())
+                .zip(
+                    org_ety
+                        .parse::<cedar_policy_core::ast::EntityType>()
+                        .ok()
+                        .as_ref(),
+                )
+                .is_some_and(|((vs, et), oet)| {
+                    vs.get_entity_type(oet)
+                        .is_some_and(|ove| ove.descendants.contains(et))
+                });
+            if let (Some(uuf), Some(ent_e), Some(org_lit)) = (
+                resolved_idx.uufs_by_id.get(&anc_key),
+                ent_expr_owned.as_deref(),
+                entity_literal_smt(&org_ety, org_eid, resolved_idx),
+            ) {
+                org_branches.push(format!("(set.member {org_lit} ({} {ent_e}))", uuf.smt_name));
+            } else if schema_allows_anc {
+                em.note_unsupported(format!(
+                    "受信任组织核验缺少祖先函数或实体字面量 `{anc_key}` / `{org}`"
+                ));
+            }
+        }
+        let attrs_key = format!("attrs[{ety}]");
+        if let (Some(uuf), Some(ent_e)) = (
+            resolved_idx.uufs_by_id.get(&attrs_key),
+            ent_expr_owned.as_deref(),
+        ) && let Some(rec_info) = resolved_idx.record_types_by_sort.get(&uuf.ret_sort)
+        {
+            let attrs_app = format!("({} {ent_e})", uuf.smt_name);
+            for &cand in attr_candidates {
+                if let Some((fidx, (_, fsort))) = rec_info
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (fname, _))| fname.as_str() == cand)
+                {
+                    let acc = format!("({}_a{fidx} {attrs_app})", uuf.ret_sort);
+                    if fsort == "String" {
+                        org_branches.push(format!("(= {acc} \"{}\")", encode_smt_string(org)));
+                    } else if fsort == "(Option String)" {
+                        org_branches
+                            .push(format!("(= {acc} (some \"{}\"))", encode_smt_string(org)));
+                    } else if let Some(inner_sort) = fsort
+                        .strip_prefix("(Option ")
+                        .and_then(|s| s.strip_suffix(')'))
+                    {
+                        if let Some(ent_info) = resolved_idx.entity_types_by_sort.get(inner_sort)
+                            && let Some(uid) = parsed_uid.as_ref()
+                            && uid.type_name().to_string() == ent_info.cedar_type
+                        {
+                            if let Some(org_lit) = entity_literal_smt(
+                                &ent_info.cedar_type,
+                                uid.id().unescaped(),
+                                resolved_idx,
+                            ) {
+                                org_branches.push(format!("(= {acc} (some {org_lit}))"));
+                            } else {
+                                em.note_unsupported(format!(
+                                    "受信任组织核验缺少实体属性字面量 `{org}`（`{ety}.{cand}`）"
+                                ));
+                            }
+                        }
+                    } else if let Some(ent_info) =
+                        resolved_idx.entity_types_by_sort.get(fsort.as_str())
+                        && let Some(uid) = parsed_uid.as_ref()
+                        && uid.type_name().to_string() == ent_info.cedar_type
+                    {
+                        if let Some(org_lit) = entity_literal_smt(
+                            &ent_info.cedar_type,
+                            uid.id().unescaped(),
+                            resolved_idx,
+                        ) {
+                            org_branches.push(format!("(= {acc} {org_lit})"));
+                        } else {
+                            em.note_unsupported(format!(
+                                "受信任组织核验缺少实体属性字面量 `{org}`（`{ety}.{cand}`）"
+                            ));
+                        }
+                    }
+                } else if schema_ve.is_some_and(|ve| ve.attributes().get_attr(cand).is_some()) {
+                    em.note_unsupported(format!(
+                        "受信任组织核验缺少实体属性字段 `{ety}.{cand}` 的符号投影"
+                    ));
+                }
+            }
+        } else if let Some(ve) = schema_ve
+            && let Some(&cand) = attr_candidates
+                .iter()
+                .find(|&&c| ve.attributes().get_attr(c).is_some())
+        {
+            em.note_unsupported(format!(
+                "受信任组织核验缺少实体属性函数 `{attrs_key}`（schema 声明了 `{ety}.{cand}`）"
+            ));
+        }
+    }
+    if org_branches.is_empty() {
+        "false".to_string()
+    } else {
+        let orefs: Vec<&str> = org_branches.iter().map(String::as_str).collect();
+        smt_or_many(&orefs)
+    }
+}
+
 fn slot_caller_principal_in_trusted_orgs(
     slot: &SymEventSlot,
     sig: &EventSigInfo,
     trusted_orgs: &[String],
     trusted_org_attr: Option<&str>,
-    index: &CedarScriptIndex,
+    indices: &[&CedarScriptIndex],
+    schema: Option<&ValidatorSchema>,
+    em: &mut SmtEmitter,
 ) -> String {
+    if trusted_orgs.is_empty() || !check_trusted_orgs_smt_unicode(trusted_orgs, em) {
+        return "false".to_string();
+    }
     let Some((TemporalSort::Entity { allowed_types }, _)) =
         sig.fields.get(&vec!["callerPrincipal".to_string()])
     else {
@@ -1606,51 +2202,17 @@ fn slot_caller_principal_in_trusted_orgs(
     };
     let mut ty_branches = Vec::new();
     for ety in allowed_types {
-        let mut org_branches = Vec::new();
-        let ent_expr = smt_slot_entity_expr(ety, id_smt, index);
-        for org in trusted_orgs {
-            if let Ok(uid) = EntityUid::from_str(org) {
-                let org_ety = uid.type_name().to_string();
-                let org_eid = uid.id().unescaped().to_string();
-                if *ety == org_ety {
-                    org_branches.push(format!("(= {id_smt} \"{}\")", encode_smt_string(&org_eid)));
-                }
-                let anc_key = format!("ancs[{ety}, {org_ety}]");
-                if let (Some(uuf), Some(ent_e), Some(org_lit)) = (
-                    index.uufs_by_id.get(&anc_key),
-                    ent_expr.as_deref(),
-                    entity_literal_smt(&org_ety, &org_eid, index),
-                ) {
-                    org_branches.push(format!("(set.member {org_lit} ({} {ent_e}))", uuf.smt_name));
-                }
-            }
-            let attrs_key = format!("attrs[{ety}]");
-            if let (Some(uuf), Some(ent_e)) =
-                (index.uufs_by_id.get(&attrs_key), ent_expr.as_deref())
-                && let Some(rec_info) = index.record_types_by_sort.get(&uuf.ret_sort)
-            {
-                let attrs_app = format!("({} {ent_e})", uuf.smt_name);
-                for cand in &attr_candidates {
-                    if let Some((fidx, (_, fsort))) = rec_info
-                        .fields
-                        .iter()
-                        .enumerate()
-                        .find(|(_, (fname, _))| fname == cand)
-                    {
-                        let acc = format!("({}_a{fidx} {attrs_app})", uuf.ret_sort);
-                        if fsort == "String" {
-                            org_branches.push(format!("(= {acc} \"{}\")", encode_smt_string(org)));
-                        } else if fsort == "(Option String)" {
-                            org_branches
-                                .push(format!("(= {acc} (some \"{}\"))", encode_smt_string(org)));
-                        }
-                    }
-                }
-            }
-        }
-        if !org_branches.is_empty() {
-            let orefs: Vec<&str> = org_branches.iter().map(String::as_str).collect();
-            let om = smt_or_many(&orefs);
+        let om = entity_in_trusted_orgs_smt(
+            ety,
+            id_smt,
+            None,
+            trusted_orgs,
+            &attr_candidates,
+            indices,
+            schema,
+            em,
+        );
+        if om != "false" {
             if allowed_types.len() == 1 {
                 ty_branches.push(om);
             } else {
@@ -1695,11 +2257,13 @@ fn slot_is_bound_approval(
     bridge: &CedarBridge,
     universe: &EventUniverse,
     index: &CedarScriptIndex,
+    schema: Option<&ValidatorSchema>,
     approval_sigs: &[usize],
     approval_permit_envs: &BTreeMap<usize, Vec<&CompiledEnvBundle>>,
     approval_has_temporal: bool,
-    ap_dec_by_sig: &BTreeMap<usize, String>,
+    ap_res: &SlotApprovalBridgeResult,
     spec: &FlowQuerySpec,
+    em: &mut SmtEmitter,
 ) -> String {
     if approval_sigs.is_empty() {
         return "false".to_string();
@@ -1741,22 +2305,42 @@ fn slot_is_bound_approval(
                     cur_slot,
                     std::slice::from_ref(&cr_key),
                 ));
+            } else if !universe.tracked_fields.contains_key(&cr_key) {
+                em.note_unsupported(format!(
+                    "默认审批资源绑定要求在事件 schema 中声明并追踪 `callerResource` 字段（审批签名 `{}::{}::{}` 未追踪）",
+                    sig.namespace.join("::"),
+                    sig.action,
+                    sig.kind
+                ));
             }
         }
-        if !spec.approval_trusted_orgs.is_empty() {
-            conds.push(slot_caller_principal_in_trusted_orgs(
-                slot,
-                sig,
-                &spec.approval_trusted_orgs,
-                spec.approval_trusted_org_attr.as_deref(),
-                index,
-            ));
-        }
-        if approval_permit_envs.contains_key(&sig_id) {
-            if let Some(dec_smt) = ap_dec_by_sig.get(&sig_id) {
-                conds.push(dec_smt.clone());
-            } else if !approval_has_temporal {
+        let has_trusted_orgs = !spec.approval_trusted_orgs.is_empty();
+        let is_decision_approval = approval_permit_envs.contains_key(&sig_id);
+        if has_trusted_orgs && is_decision_approval && !approval_has_temporal {
+            if let Some(tdec_smt) = ap_res.trusted_dec_by_sig.get(&sig_id) {
+                conds.push(tdec_smt.clone());
+            } else {
+                let _ = check_trusted_orgs_smt_unicode(&spec.approval_trusted_orgs, em);
                 conds.push("false".to_string());
+            }
+        } else {
+            if has_trusted_orgs {
+                conds.push(slot_caller_principal_in_trusted_orgs(
+                    slot,
+                    sig,
+                    &spec.approval_trusted_orgs,
+                    spec.approval_trusted_org_attr.as_deref(),
+                    &[index],
+                    schema,
+                    em,
+                ));
+            }
+            if is_decision_approval {
+                if let Some(dec_smt) = ap_res.dec_by_sig.get(&sig_id) {
+                    conds.push(dec_smt.clone());
+                } else if !approval_has_temporal {
+                    conds.push("false".to_string());
+                }
             }
         }
         for cp in &spec.critical_params {
@@ -1771,15 +2355,16 @@ fn slot_is_bound_approval(
     smt_or_many(&refs)
 }
 
-fn decode_slot_entity_type(
+fn decode_slot_entity_type_path(
     slot: &SymEventSlot,
-    field: &str,
+    path: &[String],
     extracted: &BTreeMap<String, String>,
 ) -> Option<String> {
-    let fv = slot.fields.get(&vec![field.to_string()])?;
-    let pres = extracted
-        .get(&fv.pres_var)
-        .is_some_and(|s| s.trim() == "true");
+    let fv = slot.fields.get(path)?;
+    let pres = fv.pres_var == "true"
+        || extracted
+            .get(&fv.pres_var)
+            .is_some_and(|s| s.trim() == "true");
     if !pres {
         return None;
     }
@@ -1789,6 +2374,18 @@ fn decode_slot_entity_type(
         SExpr::StringLit(s) if !s.is_empty() => Some(s),
         _ => None,
     }
+}
+
+fn default_eid_for_entity_local(
+    ety: &str,
+    vs: &cedar_policy_core::validator::ValidatorSchema,
+) -> String {
+    if let Some(ve) = vs.entity_types().find(|e| e.name().to_string() == ety)
+        && let cedar_policy_core::validator::ValidatorEntityTypeKind::Enum(choices) = &ve.kind
+    {
+        return AsRef::<str>::as_ref(choices.first()).to_string();
+    }
+    "e0".to_string()
 }
 
 fn decode_slot_sig_id(slot: &SymEventSlot, extracted: &BTreeMap<String, String>) -> usize {
@@ -1802,16 +2399,48 @@ fn decode_slot_sig_id(slot: &SymEventSlot, extracted: &BTreeMap<String, String>)
     }
 }
 
-fn merge_approval_decoded_entities(
-    cedar: &mut DecodedCedarState,
+fn clear_event_scope_and_request(ev: &Event) -> Event {
+    let ns_refs: Vec<&str> = ev.namespace().iter().map(String::as_str).collect();
+    let mut b = Event::builder_for(&ns_refs, ev.action(), ev.kind()).timestamp(ev.timestamp());
+    for (path, val) in ev.logged_leaves() {
+        if let [top] = path.as_slice()
+            && !val.is_null()
+        {
+            b = b.logged_field(top, val.clone());
+        }
+    }
+    b.build()
+}
+
+fn fresh_invalid_entity_type(vs: &cedar_policy_core::validator::ValidatorSchema) -> String {
+    let existing: BTreeSet<String> = vs.entity_types().map(|e| e.name().to_string()).collect();
+    let mut n = 0usize;
+    loop {
+        let cand = format!("DwInvalidEntity{n}");
+        if !existing.contains(&cand) {
+            return cand;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_and_merge_approval_states<'a>(
     raw_model: &str,
     extracted: &BTreeMap<String, String>,
-    checked_slots: &[(&SymEventSlot, bool)],
+    checked_slots: &[(&'a SymEventSlot, bool)],
     ap_blocks: &[SlotApprovalBlocks<'_>],
+    slot_env_sels: &[BTreeMap<usize, String>],
+    slot_deny_bypasses: &[BTreeMap<usize, ApprovalDenyBypassVar>],
     all_literals: &BTreeSet<(String, String)>,
+    universe: &EventUniverse,
     bundle: &CompiledDogwoodBundle,
-) {
-    for (&(slot, is_active), slot_map) in checked_slots.iter().zip(ap_blocks.iter()) {
+    mirror: MirrorMode,
+) -> Vec<DecodedApprovalSlot<'a>> {
+    let mut decoded_slots = Vec::new();
+    for (slot_pos, (&(slot, is_active), slot_map)) in
+        checked_slots.iter().zip(ap_blocks.iter()).enumerate()
+    {
         if !is_active {
             continue;
         }
@@ -1819,17 +2448,86 @@ fn merge_approval_decoded_entities(
         let Some(env_blocks) = slot_map.get(&sig_id) else {
             continue;
         };
-        let slot_p_ty = decode_slot_entity_type(slot, "callerPrincipal", extracted);
-        let slot_r_ty = decode_slot_entity_type(slot, "callerResource", extracted);
+        if let Some(bypass) = slot_deny_bypasses
+            .get(slot_pos)
+            .and_then(|m| m.get(&sig_id))
+        {
+            let (var_name, kind) = match bypass {
+                ApprovalDenyBypassVar::ScopeMissing(v) => (v, DecodedApprovalSlotKind::ClearScope),
+                ApprovalDenyBypassVar::PreCedarDeny(v) => {
+                    (v, DecodedApprovalSlotKind::MalformedEntity)
+                }
+            };
+            if extracted
+                .get(var_name)
+                .is_some_and(|raw| raw.trim() == "true")
+            {
+                decoded_slots.push(DecodedApprovalSlot {
+                    sig_id,
+                    slot,
+                    is_denied: true,
+                    kind,
+                });
+                continue;
+            }
+        }
+        let Some(sig) = universe.signatures.get(sig_id) else {
+            continue;
+        };
+        let mirrors = collect_approval_sig_mirrors(sig, mirror);
+        let all_sig_envs: Vec<&CompiledEnvBundle> = bundle
+            .envs()
+            .iter()
+            .filter(|e| sig_matches_action_spec(sig, &e.env_summary().action))
+            .collect();
+        let scope_types_match = |p_ty: &str, r_ty: &str| -> bool {
+            let p_ok = mirrors.principal_fields.iter().all(|p| {
+                !slot.fields.contains_key(p)
+                    || decode_slot_entity_type_path(slot, p, extracted).as_deref() == Some(p_ty)
+            });
+            let r_ok = mirrors.resource_fields.iter().all(|r| {
+                !slot.fields.contains_key(r)
+                    || decode_slot_entity_type_path(slot, r, extracted).as_deref() == Some(r_ty)
+            });
+            p_ok && r_ok
+        };
+        let chosen_env: Option<&CompiledEnvBundle> = slot_env_sels
+            .get(slot_pos)
+            .and_then(|m| m.get(&sig_id))
+            .and_then(|sel_var| extracted.get(sel_var))
+            .and_then(|raw| decode_smt_int(raw))
+            .and_then(|idx| usize::try_from(idx).ok())
+            .and_then(|idx| all_sig_envs.get(idx).copied())
+            .filter(|target_env| {
+                scope_types_match(
+                    &target_env.env().principal().to_string(),
+                    &target_env.env().resource().to_string(),
+                )
+            });
+
+        let mut matched_captured = false;
         for entry in env_blocks {
             let CapturedApprovalEnvBlock::Captured(blk) = entry else {
                 continue;
             };
-            if slot_p_ty.as_deref() != Some(blk.plan.principal_ty.as_str())
-                || slot_r_ty.as_deref() != Some(blk.plan.resource_ty.as_str())
-            {
+            let p_r_ok = scope_types_match(&blk.plan.principal_ty, &blk.plan.resource_ty);
+            let matches_env = if let Some(target_env) = chosen_env {
+                p_r_ok
+                    && (std::ptr::eq(target_env, blk.env_bundle)
+                        || (target_env.env().principal().to_string() == blk.plan.principal_ty
+                            && target_env.env().resource().to_string() == blk.plan.resource_ty))
+            } else {
+                p_r_ok
+            };
+            if !matches_env {
                 continue;
             }
+            matched_captured = true;
+            let is_denied = blk
+                .index
+                .var_smt(&blk.dec_id)
+                .and_then(|(s, _)| extracted.get(s))
+                .is_some_and(|v| v.trim() == "false");
             if let Ok(ap_cedar) = decode_cedar_state(
                 raw_model,
                 extracted,
@@ -1839,12 +2537,228 @@ fn merge_approval_decoded_entities(
                 bundle,
                 blk.env_bundle,
             ) {
-                for (k, v) in ap_cedar.entities {
-                    cedar.entities.entry(k).or_insert(v);
+                decoded_slots.push(DecodedApprovalSlot {
+                    sig_id,
+                    slot,
+                    is_denied,
+                    kind: DecodedApprovalSlotKind::Full(Box::new(ap_cedar)),
+                });
+            }
+        }
+        if !matched_captured && let Some(target_env) = chosen_env {
+            decoded_slots.push(DecodedApprovalSlot {
+                sig_id,
+                slot,
+                is_denied: true,
+                kind: DecodedApprovalSlotKind::ScopeOnly {
+                    principal_ty: target_env.env().principal().to_string(),
+                    resource_ty: target_env.env().resource().to_string(),
+                },
+            });
+        }
+    }
+    decoded_slots.sort_by_key(|ov| !ov.is_denied);
+    decoded_slots
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_approval_request_overrides(
+    events: &mut [Event],
+    overrides: &[DecodedApprovalSlot<'_>],
+    extracted: &BTreeMap<String, String>,
+    cedar: &DecodedCedarState,
+    universe: &EventUniverse,
+    bundle: &CompiledDogwoodBundle,
+    mirror: MirrorMode,
+) -> Result<()> {
+    if overrides.is_empty() || events.len() <= 1 {
+        return Ok(());
+    }
+    let vs = bundle.augmented_schema().as_ref();
+    let cp_key = vec!["callerPrincipal".to_string()];
+    let cr_key = vec!["callerResource".to_string()];
+
+    enum PreparedOverride {
+        Full(Event),
+        ScopeOnly {
+            principal_ty: String,
+            resource_ty: String,
+            mirrors: SigApprovalMirrors,
+        },
+        ClearScope,
+        MalformedEntity,
+    }
+
+    let mut prepared: Vec<(&EventSigInfo, &SymEventSlot, Event, PreparedOverride)> =
+        Vec::with_capacity(overrides.len());
+    for ov in overrides {
+        let Some(sig) = universe.signatures.get(ov.sig_id) else {
+            continue;
+        };
+        let baseline = build_event_from_slot(
+            0,
+            ov.slot,
+            extracted,
+            Some(cedar),
+            universe,
+            vs,
+            mirror,
+            false,
+        )?;
+        let action = match &ov.kind {
+            DecodedApprovalSlotKind::Full(ap_cedar) => {
+                // 仅挂载该历史审批槽自身解码出的 `ap_cedar.entities`，不与末端 `cedar.entities` 合并。
+                let mut tpl = build_event_from_slot(
+                    0,
+                    ov.slot,
+                    extracted,
+                    Some(ap_cedar.as_ref()),
+                    universe,
+                    vs,
+                    mirror,
+                    true,
+                )?;
+                let strip_cp = event_logged_field(&baseline, &cp_key).is_none();
+                let strip_cr = event_logged_field(&baseline, &cr_key).is_none();
+                if strip_cp || strip_cr {
+                    let mut b = tpl.into_builder();
+                    if strip_cp {
+                        b = b.logged_field("callerPrincipal", Value::Null);
+                    }
+                    if strip_cr {
+                        b = b.logged_field("callerResource", Value::Null);
+                    }
+                    tpl = b.build().canonical();
+                }
+                PreparedOverride::Full(tpl)
+            }
+            DecodedApprovalSlotKind::ScopeOnly {
+                principal_ty,
+                resource_ty,
+            } => PreparedOverride::ScopeOnly {
+                principal_ty: principal_ty.clone(),
+                resource_ty: resource_ty.clone(),
+                mirrors: collect_approval_sig_mirrors(sig, mirror),
+            },
+            DecodedApprovalSlotKind::ClearScope => PreparedOverride::ClearScope,
+            DecodedApprovalSlotKind::MalformedEntity => PreparedOverride::MalformedEntity,
+        };
+        prepared.push((sig, ov.slot, baseline, action));
+    }
+
+    let hist_len = events.len() - 1;
+    let invalid_entity_ty = prepared
+        .iter()
+        .any(|(_, _, _, a)| matches!(a, PreparedOverride::MalformedEntity))
+        .then(|| fresh_invalid_entity_type(vs));
+    for ev in &mut events[..hist_len] {
+        if bundle
+            .lowered()
+            .check_event_conformance(ev, mirror.as_mirror_rule())
+            .is_err()
+        {
+            continue;
+        }
+        let matched = prepared.iter().find(|(sig, slot, baseline, _)| {
+            ev.namespace() == sig.namespace.as_slice()
+                && ev.action() == sig.action
+                && ev.kind() == sig.kind
+                && slot.fields.keys().all(|path| {
+                    match (
+                        event_logged_field(ev, path),
+                        event_logged_field(baseline, path),
+                    ) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => a.dom_eq(b),
+                        _ => false,
+                    }
+                })
+        });
+        let Some((_, _, _, action)) = matched else {
+            continue;
+        };
+        match action {
+            PreparedOverride::Full(tpl) => {
+                *ev = tpl.clone().into_builder().timestamp(ev.timestamp()).build();
+            }
+            PreparedOverride::ScopeOnly {
+                principal_ty,
+                resource_ty,
+                mirrors,
+            } => {
+                let (p_ty, p_eid) = mirrors
+                    .principal_fields
+                    .iter()
+                    .find_map(|p| event_logged_field(ev, p))
+                    .and_then(|v| match v {
+                        Value::Entity { ty, id } => Some((ty.clone(), id.clone())),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            principal_ty.clone(),
+                            default_eid_for_entity_local(principal_ty, vs),
+                        )
+                    });
+                let (r_ty, r_eid) = mirrors
+                    .resource_fields
+                    .iter()
+                    .find_map(|p| event_logged_field(ev, p))
+                    .and_then(|v| match v {
+                        Value::Entity { ty, id } => Some((ty.clone(), id.clone())),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            resource_ty.clone(),
+                            default_eid_for_entity_local(resource_ty, vs),
+                        )
+                    });
+                let orig_cp = event_logged_field(ev, &cp_key).cloned();
+                let orig_cr = event_logged_field(ev, &cr_key).cloned();
+                let ns_refs: Vec<&str> = ev.namespace().iter().map(String::as_str).collect();
+                let mut b = Event::builder_for(&ns_refs, ev.action(), ev.kind())
+                    .timestamp(ev.timestamp())
+                    .principal_for(&p_ty, &p_eid)
+                    .resource_for(&r_ty, &r_eid);
+                for (k, v) in ev.request_context_groups() {
+                    b = b.request_context_field(k, v.clone());
+                }
+                for (path, val) in ev.logged_leaves() {
+                    if let [top] = path.as_slice()
+                        && !val.is_null()
+                    {
+                        b = b.logged_field(top, val.clone());
+                    }
+                }
+                if orig_cp.is_none() {
+                    b = b.logged_field("callerPrincipal", Value::Null);
+                }
+                if orig_cr.is_none() {
+                    b = b.logged_field("callerResource", Value::Null);
+                }
+                let built = b.build();
+                *ev = if orig_cp.is_none() || orig_cr.is_none() {
+                    built.canonical()
+                } else {
+                    built
+                };
+            }
+            PreparedOverride::ClearScope => {
+                *ev = clear_event_scope_and_request(ev);
+            }
+            PreparedOverride::MalformedEntity => {
+                if let Some(bad_ty) = invalid_entity_ty.as_deref() {
+                    *ev = ev
+                        .clone()
+                        .into_builder()
+                        .entity_for(bad_ty, "0", std::iter::empty::<(&str, Value)>())
+                        .build();
                 }
             }
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1878,25 +2792,27 @@ async fn solve_flow_tier2(
         expected_leaves: BTreeMap::new(),
     };
 
+    let mut ap_cache = ApprovalSlotCache::new(cedar_prefix, base_builtins, literal_entities);
     for &num_slots in stages {
-        let (compiled_override, ap_blocks, all_literals) = capture_slot_approval_blocks(
-            bundle,
-            universe,
-            approval_permit_envs,
-            approval_has_temporal,
-            num_slots,
-            cedar_prefix,
-            base_builtins,
-            literal_entities,
-            config,
-        )
-        .await?;
-        let active_base = compiled_override.as_ref().unwrap_or(base_compiled);
+        ap_cache
+            .ensure_slots(
+                bundle,
+                universe,
+                approval_permit_envs,
+                approval_has_temporal,
+                num_slots,
+                config,
+            )
+            .await?;
+        let active_base = ap_cache.compiled.as_ref().unwrap_or(base_compiled);
+        let ap_blocks = &ap_cache.per_slot[..num_slots];
+        let all_literals = &ap_cache.all_literals;
         proxy.reset_frame_state();
         let mut frame = proxy.begin_frame();
         let mut em = SmtEmitter::new(frame.frame_id);
-        add_root_value_queries(plan, index, &all_literals, &mut em);
+        add_root_value_queries(plan, index, all_literals, &mut em);
         let bridge = CedarBridge::build(plan, index, &mut em);
+        prefer_int2bv_for_bridge(plan, &bridge, &mut em);
         let meta = encode_tier2_flat_multiplicity_with_windows(
             &[(bundle, &bridge)],
             universe,
@@ -1914,19 +2830,23 @@ async fn solve_flow_tier2(
             config.mirror,
             &mut em,
         );
+        let mut slot_env_sels: Vec<BTreeMap<usize, String>> = Vec::with_capacity(num_slots);
+        let mut slot_deny_bypasses: Vec<BTreeMap<usize, ApprovalDenyBypassVar>> =
+            Vec::with_capacity(num_slots);
+        let mut has_uncomp_approval_provider = false;
         for (slot_idx, sv) in meta.slots.iter().enumerate() {
-            let ap_decs = bridge_approval_blocks_for_slot(
+            let ap_res = bridge_approval_blocks_for_slot(
                 bundle,
-                env_bundle,
-                plan,
-                index,
-                &bridge,
+                universe,
                 &sv.event_slot,
                 &ap_blocks[slot_idx],
-                &all_literals,
+                all_literals,
+                &spec.approval_trusted_orgs,
+                spec.approval_trusted_org_attr.as_deref(),
                 config,
                 &mut em,
             );
+            has_uncomp_approval_provider |= ap_res.has_uncomp_provider;
             let o_l = side_event_ok(&sv.event_slot, 0, universe, config.mirror, None, &mut em);
             let in_life =
                 tier2_bucket_in_life(&sv.bucket_var, &meta.buckets, spec.approval_lifetime_secs);
@@ -1936,12 +2856,16 @@ async fn solve_flow_tier2(
                 &bridge,
                 universe,
                 index,
+                Some(bundle.augmented_schema().as_ref()),
                 approval_sigs,
                 approval_permit_envs,
                 approval_has_temporal,
-                &ap_decs,
+                &ap_res,
                 spec,
+                &mut em,
             );
+            slot_env_sels.push(ap_res.env_sel_vars);
+            slot_deny_bypasses.push(ap_res.deny_bypass_vars);
             let active = format!("(> {} 0)", sv.mult_var);
             let prem = smt_and_many(&[&active, &o_l, &in_life]);
             em.assert(format!("(=> {prem} (not {bound}))"));
@@ -1964,12 +2888,12 @@ async fn solve_flow_tier2(
             } => {
                 let map = values_to_map(&extracted_values);
                 let raw_model = proxy.last_raw_model().unwrap_or("");
-                let mut cedar = decode_cedar_state(
+                let cedar = decode_cedar_state(
                     raw_model,
                     &map,
                     plan,
                     index,
-                    &all_literals,
+                    all_literals,
                     bundle,
                     env_bundle,
                 )?;
@@ -1984,14 +2908,17 @@ async fn solve_flow_tier2(
                         (&sv.event_slot, active)
                     })
                     .collect();
-                merge_approval_decoded_entities(
-                    &mut cedar,
+                let ap_overrides = decode_and_merge_approval_states(
                     raw_model,
                     &map,
                     &checked_slots,
-                    &ap_blocks,
-                    &all_literals,
+                    ap_blocks,
+                    &slot_env_sels,
+                    &slot_deny_bypasses,
+                    all_literals,
+                    universe,
                     bundle,
+                    config.mirror,
                 );
                 let vs = bundle.augmented_schema().as_ref();
                 match materialize_tier2_or_budget(
@@ -2007,7 +2934,9 @@ async fn solve_flow_tier2(
                         required_len,
                         witness,
                     } => {
-                        if !provider_tier_allows_symbolic_sat(provider_tier) {
+                        if !provider_tier_allows_symbolic_sat(provider_tier)
+                            || has_uncomp_approval_provider
+                        {
                             return Ok(CheckOutcome::Unknown {
                                 reason: format!(
                                     "保守回退：{provider_tier:?} 下信息流周界超重放预算模型（required_len={required_len}）无法复核外部 Provider 语义"
@@ -2026,12 +2955,22 @@ async fn solve_flow_tier2(
                             witness: Some(witness),
                         });
                     }
-                    MaterializedTrace::Events(events) => {
+                    MaterializedTrace::Events(mut events) => {
+                        apply_approval_request_overrides(
+                            &mut events,
+                            &ap_overrides,
+                            &map,
+                            &cedar,
+                            universe,
+                            bundle,
+                            config.mirror,
+                        )?;
                         return replay_and_verify_flow(
                             bundle,
                             env_bundle,
                             &replay_query,
                             provider_tier,
+                            has_uncomp_approval_provider,
                             &events,
                             universe,
                             approval_permit_envs,
@@ -2107,26 +3046,28 @@ async fn solve_flow_tier2_tainted(
         expected_leaves: BTreeMap::new(),
     };
 
+    let mut ap_cache = ApprovalSlotCache::new(cedar_prefix, base_builtins, literal_entities);
     for &num_slots in stages {
         let total_slots = 1 + 2 * num_slots;
-        let (compiled_override, ap_blocks, all_literals) = capture_slot_approval_blocks(
-            bundle,
-            universe,
-            approval_permit_envs,
-            approval_has_temporal,
-            num_slots,
-            cedar_prefix,
-            base_builtins,
-            literal_entities,
-            config,
-        )
-        .await?;
-        let active_base = compiled_override.as_ref().unwrap_or(base_compiled);
+        ap_cache
+            .ensure_slots(
+                bundle,
+                universe,
+                approval_permit_envs,
+                approval_has_temporal,
+                num_slots,
+                config,
+            )
+            .await?;
+        let active_base = ap_cache.compiled.as_ref().unwrap_or(base_compiled);
+        let ap_blocks = &ap_cache.per_slot[..num_slots];
+        let all_literals = &ap_cache.all_literals;
         proxy.reset_frame_state();
         let mut frame = proxy.begin_frame();
         let mut em = SmtEmitter::new(frame.frame_id);
-        add_root_value_queries(plan, index, &all_literals, &mut em);
+        add_root_value_queries(plan, index, all_literals, &mut em);
         let bridge = CedarBridge::build(plan, index, &mut em);
+        prefer_int2bv_for_bridge(plan, &bridge, &mut em);
         let meta = encode_tier2_flat_multiplicity_with_windows(
             &[(bundle, &bridge)],
             universe,
@@ -2175,6 +3116,10 @@ async fn solve_flow_tier2_tainted(
                 ));
             }
         }
+        let mut slot_env_sels: Vec<BTreeMap<usize, String>> = Vec::with_capacity(num_slots);
+        let mut slot_deny_bypasses: Vec<BTreeMap<usize, ApprovalDenyBypassVar>> =
+            Vec::with_capacity(num_slots);
+        let mut has_uncomp_approval_provider = false;
         for (post_idx, post_sv) in meta.slots[(1 + num_slots)..total_slots].iter().enumerate() {
             if config.clock != ClockDiscipline::Arrival {
                 em.assert(format!(
@@ -2182,18 +3127,18 @@ async fn solve_flow_tier2_tainted(
                     post_sv.mult_var, post_sv.bucket_var, src_sv.bucket_var
                 ));
             }
-            let ap_decs = bridge_approval_blocks_for_slot(
+            let ap_res = bridge_approval_blocks_for_slot(
                 bundle,
-                env_bundle,
-                plan,
-                index,
-                &bridge,
+                universe,
                 &post_sv.event_slot,
                 &ap_blocks[post_idx],
-                &all_literals,
+                all_literals,
+                &spec.approval_trusted_orgs,
+                spec.approval_trusted_org_attr.as_deref(),
                 config,
                 &mut em,
             );
+            has_uncomp_approval_provider |= ap_res.has_uncomp_provider;
             let o_l = side_event_ok(
                 &post_sv.event_slot,
                 0,
@@ -2213,12 +3158,16 @@ async fn solve_flow_tier2_tainted(
                 &bridge,
                 universe,
                 index,
+                Some(bundle.augmented_schema().as_ref()),
                 approval_sigs,
                 approval_permit_envs,
                 approval_has_temporal,
-                &ap_decs,
+                &ap_res,
                 spec,
+                &mut em,
             );
+            slot_env_sels.push(ap_res.env_sel_vars);
+            slot_deny_bypasses.push(ap_res.deny_bypass_vars);
             let active = format!("(> {} 0)", post_sv.mult_var);
             let prem = smt_and_many(&[&active, &o_l, &in_life]);
             em.assert(format!("(=> {prem} (not {bound}))"));
@@ -2242,12 +3191,12 @@ async fn solve_flow_tier2_tainted(
             } => {
                 let map = values_to_map(&extracted_values);
                 let raw_model = proxy.last_raw_model().unwrap_or("");
-                let mut cedar = decode_cedar_state(
+                let cedar = decode_cedar_state(
                     raw_model,
                     &map,
                     plan,
                     index,
-                    &all_literals,
+                    all_literals,
                     bundle,
                     env_bundle,
                 )?;
@@ -2262,14 +3211,17 @@ async fn solve_flow_tier2_tainted(
                         (&sv.event_slot, active)
                     })
                     .collect();
-                merge_approval_decoded_entities(
-                    &mut cedar,
+                let ap_overrides = decode_and_merge_approval_states(
                     raw_model,
                     &map,
                     &checked_slots,
-                    &ap_blocks,
-                    &all_literals,
+                    ap_blocks,
+                    &slot_env_sels,
+                    &slot_deny_bypasses,
+                    all_literals,
+                    universe,
                     bundle,
+                    config.mirror,
                 );
                 let vs = bundle.augmented_schema().as_ref();
                 match materialize_tier2_tainted_or_budget(
@@ -2279,7 +3231,9 @@ async fn solve_flow_tier2_tainted(
                         required_len,
                         witness,
                     } => {
-                        if !provider_tier_allows_symbolic_sat(provider_tier) {
+                        if !provider_tier_allows_symbolic_sat(provider_tier)
+                            || has_uncomp_approval_provider
+                        {
                             return Ok(CheckOutcome::Unknown {
                                 reason: format!(
                                     "保守回退：{provider_tier:?} 下双段重数信息流超重放预算模型（required_len={required_len}）无法复核外部 Provider 语义"
@@ -2298,12 +3252,22 @@ async fn solve_flow_tier2_tainted(
                             witness: Some(witness),
                         });
                     }
-                    MaterializedTrace::Events(events) => {
+                    MaterializedTrace::Events(mut events) => {
+                        apply_approval_request_overrides(
+                            &mut events,
+                            &ap_overrides,
+                            &map,
+                            &cedar,
+                            universe,
+                            bundle,
+                            config.mirror,
+                        )?;
                         return replay_and_verify_flow(
                             bundle,
                             env_bundle,
                             &replay_query,
                             provider_tier,
+                            has_uncomp_approval_provider,
                             &events,
                             universe,
                             approval_permit_envs,
@@ -2436,7 +3400,13 @@ fn materialize_tier2_tainted_or_budget(
                 if ph != phase {
                     continue;
                 }
-                let ts = rep_ts(meta.buckets[b_idx]);
+                let Some(&bucket) = meta.buckets.get(b_idx) else {
+                    return Err(Error::Serialization(format!(
+                        "双段重数模型桶下标越界: b_idx={b_idx}, buckets_len={}",
+                        meta.buckets.len()
+                    )));
+                };
+                let ts = rep_ts(bucket);
                 let base = build_event_from_slot(
                     ts,
                     &meta.slots[slot_idx].event_slot,
@@ -2507,25 +3477,27 @@ async fn solve_flow_tier3(
     } else {
         vec![k_max]
     };
+    let mut ap_cache = ApprovalSlotCache::new(cedar_prefix, base_builtins, literal_entities);
     for k in k_stages {
-        let (compiled_override, ap_blocks, all_literals) = capture_slot_approval_blocks(
-            bundle,
-            universe,
-            approval_permit_envs,
-            approval_has_temporal,
-            k,
-            cedar_prefix,
-            base_builtins,
-            literal_entities,
-            config,
-        )
-        .await?;
-        let active_base = compiled_override.as_ref().unwrap_or(base_compiled);
+        ap_cache
+            .ensure_slots(
+                bundle,
+                universe,
+                approval_permit_envs,
+                approval_has_temporal,
+                k,
+                config,
+            )
+            .await?;
+        let active_base = ap_cache.compiled.as_ref().unwrap_or(base_compiled);
+        let ap_blocks = &ap_cache.per_slot[..k];
+        let all_literals = &ap_cache.all_literals;
         proxy.reset_frame_state();
         let mut frame = proxy.begin_frame();
         let mut em = SmtEmitter::new(frame.frame_id);
-        add_root_value_queries(plan, index, &all_literals, &mut em);
+        add_root_value_queries(plan, index, all_literals, &mut em);
         let bridge = CedarBridge::build(plan, index, &mut em);
+        prefer_int2bv_for_bridge(plan, &bridge, &mut em);
         let meta = encode_tier3_bounded(
             &[(bundle, &bridge)],
             universe,
@@ -2543,10 +3515,8 @@ async fn solve_flow_tier3(
             config.mirror,
             &mut em,
         );
-        emit_flow_tier3_violation_assert(
+        let t3_ap = emit_flow_tier3_violation_assert(
             bundle,
-            env_bundle,
-            plan,
             index,
             &meta,
             &bridge,
@@ -2555,8 +3525,8 @@ async fn solve_flow_tier3(
             approval_sigs,
             approval_permit_envs,
             approval_has_temporal,
-            &ap_blocks,
-            &all_literals,
+            ap_blocks,
+            all_literals,
             spec,
             config,
             &mut em,
@@ -2584,12 +3554,12 @@ async fn solve_flow_tier3(
             } => {
                 let map = values_to_map(&extracted_values);
                 let raw_model = proxy.last_raw_model().unwrap_or("");
-                let mut cedar = decode_cedar_state(
+                let cedar = decode_cedar_state(
                     raw_model,
                     &map,
                     plan,
                     index,
-                    &all_literals,
+                    all_literals,
                     bundle,
                     env_bundle,
                 )?;
@@ -2602,23 +3572,36 @@ async fn solve_flow_tier3(
                         (&sv.event_slot, active)
                     })
                     .collect();
-                merge_approval_decoded_entities(
-                    &mut cedar,
+                let ap_overrides = decode_and_merge_approval_states(
                     raw_model,
                     &map,
                     &checked_slots,
-                    &ap_blocks,
-                    &all_literals,
+                    ap_blocks,
+                    &t3_ap.env_sels,
+                    &t3_ap.deny_bypasses,
+                    all_literals,
+                    universe,
                     bundle,
+                    config.mirror,
                 );
                 let vs = bundle.augmented_schema().as_ref();
-                let events =
+                let mut events =
                     materialize_tier3_trace(&meta, &map, &cedar, universe, vs, config.mirror)?;
+                apply_approval_request_overrides(
+                    &mut events,
+                    &ap_overrides,
+                    &map,
+                    &cedar,
+                    universe,
+                    bundle,
+                    config.mirror,
+                )?;
                 return replay_and_verify_flow(
                     bundle,
                     env_bundle,
                     &replay_query,
                     provider_tier,
+                    t3_ap.has_uncomp_provider,
                     &events,
                     universe,
                     approval_permit_envs,
@@ -2639,11 +3622,15 @@ async fn solve_flow_tier3(
     })
 }
 
+struct Tier3ApprovalSlotMeta {
+    env_sels: Vec<BTreeMap<usize, String>>,
+    deny_bypasses: Vec<BTreeMap<usize, ApprovalDenyBypassVar>>,
+    has_uncomp_provider: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_flow_tier3_violation_assert(
     bundle: &CompiledDogwoodBundle,
-    env_bundle: &CompiledEnvBundle,
-    plan: &CedarAnchorPlan,
     index: &CedarScriptIndex,
     meta: &Tier3EncodedMeta,
     bridge: &CedarBridge,
@@ -2657,24 +3644,27 @@ fn emit_flow_tier3_violation_assert(
     spec: &FlowQuerySpec,
     config: &AnalysisConfig,
     em: &mut SmtEmitter,
-) {
+) -> Tier3ApprovalSlotMeta {
     let n = meta.slots.len() - 1;
     let cur = &meta.slots[n];
     let mut o_flags = Vec::with_capacity(n);
     let mut approved_flags = Vec::with_capacity(n);
+    let mut slot_env_sels = Vec::with_capacity(n);
+    let mut slot_deny_bypasses = Vec::with_capacity(n);
+    let mut has_uncomp_approval_provider = false;
     for (j, s) in meta.slots.iter().enumerate().take(n) {
-        let ap_decs = bridge_approval_blocks_for_slot(
+        let ap_res = bridge_approval_blocks_for_slot(
             bundle,
-            env_bundle,
-            plan,
-            index,
-            bridge,
+            universe,
             &s.event_slot,
             &ap_blocks[j],
             all_literals,
+            &spec.approval_trusted_orgs,
+            spec.approval_trusted_org_attr.as_deref(),
             config,
             em,
         );
+        has_uncomp_approval_provider |= ap_res.has_uncomp_provider;
         let o_j = side_event_ok(&s.event_slot, 0, universe, config.mirror, None, em);
         let active_ok = smt_and_many(&[&s.active_var, &o_j]);
         o_flags.push(active_ok.clone());
@@ -2690,12 +3680,16 @@ fn emit_flow_tier3_violation_assert(
             bridge,
             universe,
             index,
+            Some(bundle.augmented_schema().as_ref()),
             approval_sigs,
             approval_permit_envs,
             approval_has_temporal,
-            &ap_decs,
+            &ap_res,
             spec,
+            em,
         );
+        slot_env_sels.push(ap_res.env_sel_vars);
+        slot_deny_bypasses.push(ap_res.deny_bypass_vars);
         let is_ap = smt_and_many(&[&active_ok, &in_life, &bound]);
         approved_flags.push(em.define_fun(&format!("fl_ap_{j}"), "Bool", &is_ap));
     }
@@ -2704,7 +3698,11 @@ fn emit_flow_tier3_violation_assert(
         for ap in &approved_flags {
             em.assert(format!("(not {ap})"));
         }
-        return;
+        return Tier3ApprovalSlotMeta {
+            env_sels: slot_env_sels,
+            deny_bypasses: slot_deny_bypasses,
+            has_uncomp_provider: has_uncomp_approval_provider,
+        };
     }
 
     let mut branches = Vec::new();
@@ -2728,6 +3726,11 @@ fn emit_flow_tier3_violation_assert(
     }
     let refs: Vec<&str> = branches.iter().map(String::as_str).collect();
     em.assert(smt_or_many(&refs));
+    Tier3ApprovalSlotMeta {
+        env_sels: slot_env_sels,
+        deny_bypasses: slot_deny_bypasses,
+        has_uncomp_provider: has_uncomp_approval_provider,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2736,6 +3739,7 @@ fn replay_and_verify_flow(
     env_bundle: &CompiledEnvBundle,
     query: &CustomEnvQuery,
     provider_tier: ProviderModelTier,
+    has_uncomp_approval_provider: bool,
     events: &[Event],
     universe: &EventUniverse,
     approval_permit_envs: &BTreeMap<usize, Vec<&CompiledEnvBundle>>,
@@ -2788,7 +3792,8 @@ fn replay_and_verify_flow(
     match res {
         Ok(witness) => Ok(CheckOutcome::Counterexample { witness }),
         Err(Error::ReplayMismatch { detail, .. })
-            if provider_tier == ProviderModelTier::UninterpretedCongruence =>
+            if provider_tier == ProviderModelTier::UninterpretedCongruence
+                || has_uncomp_approval_provider =>
         {
             Ok(CheckOutcome::Unknown {
                 reason: format!(
@@ -2826,43 +3831,55 @@ fn event_request_ctx_field(ev: &Event, path: &[String]) -> Option<Value> {
     None
 }
 
-fn uid_entity_type(uid_str: &str) -> Option<&str> {
-    uid_str.rsplit_once("::").map(|(ty, _)| ty)
+fn format_entity_uid_canonical(ty: &str, id: &str) -> String {
+    format!("{ty}::\"{}\"", id.escape_debug())
+}
+
+fn uid_matches_trusted_org(uid_canonical: &str, trusted_orgs: &[String]) -> bool {
+    trusted_orgs.iter().any(|org| {
+        org == uid_canonical
+            || EntityUid::from_str(org).is_ok_and(|parsed| {
+                format_entity_uid_canonical(
+                    &parsed.type_name().to_string(),
+                    parsed.id().unescaped(),
+                ) == uid_canonical
+            })
+    })
 }
 
 fn concrete_principal_in_trusted_orgs(
     ev: &Event,
-    cur: &Event,
+    cur: Option<&Event>,
     trusted_orgs: &[String],
     trusted_org_attr: Option<&str>,
 ) -> bool {
     let principal_uid =
         ev.principal().or_else(
             || match event_logged_field(ev, &["callerPrincipal".to_string()]) {
-                Some(Value::Entity { ty, id }) => Some(format!("{ty}::\"{id}\"")),
+                Some(Value::Entity { ty, id }) => Some(format_entity_uid_canonical(ty, id)),
                 _ => None,
             },
         );
     let Some(p_uid) = principal_uid else {
         return false;
     };
-    if trusted_orgs.iter().any(|org| org == &p_uid) {
+    if uid_matches_trusted_org(&p_uid, trusted_orgs) {
         return true;
     }
-    // 遍历实体父级图（同时检查 ev 与 cur 携带的共享实体存储）。
+    // 遍历实体父级图（决策类审批仅读自身实体存储，非决策类回退检查末端 `cur`）。
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut stack: Vec<String> = vec![p_uid.clone()];
     while let Some(node) = stack.pop() {
         if !visited.insert(node.clone()) {
             continue;
         }
-        if trusted_orgs.iter().any(|org| org == &node) {
+        if uid_matches_trusted_org(&node, trusted_orgs) {
             return true;
         }
-        for holder in [ev, cur] {
+        for holder in [Some(ev), cur].into_iter().flatten() {
             for parent in holder.entity_parents(&node) {
                 if let Value::Entity { ty, id } = parent {
-                    stack.push(format!("{ty}::\"{id}\""));
+                    stack.push(format_entity_uid_canonical(ty, id));
                 }
             }
         }
@@ -2871,7 +3888,7 @@ fn concrete_principal_in_trusted_orgs(
         Some(a) => vec![a],
         None => vec!["org", "organization", "tenant"],
     };
-    for holder in [ev, cur] {
+    for holder in [Some(ev), cur].into_iter().flatten() {
         for (k, v) in holder.entity_attributes(&p_uid) {
             if !attr_candidates.contains(&k) {
                 continue;
@@ -2879,8 +3896,7 @@ fn concrete_principal_in_trusted_orgs(
             let matched = match v {
                 Value::String(s) => trusted_orgs.iter().any(|org| org == s),
                 Value::Entity { ty, id } => {
-                    let s = format!("{ty}::\"{id}\"");
-                    trusted_orgs.iter().any(|org| org == &s)
+                    uid_matches_trusted_org(&format_entity_uid_canonical(ty, id), trusted_orgs)
                 }
                 _ => false,
             };
@@ -2921,9 +3937,8 @@ fn is_concrete_bound_approval(
     {
         return false;
     }
-    if concrete_event_requires_allow(ev, universe, approval_permit_envs)
-        && step_decisions.get(step).copied().flatten() != Some(DecisionKind::Allow)
-    {
+    let requires_allow = concrete_event_requires_allow(ev, universe, approval_permit_envs);
+    if requires_allow && step_decisions.get(step).copied().flatten() != Some(DecisionKind::Allow) {
         return false;
     }
     let diff = i128::from(cur.timestamp()) - i128::from(ev.timestamp());
@@ -2940,22 +3955,52 @@ fn is_concrete_bound_approval(
             return false;
         }
     } else {
+        let cp_key = vec!["callerPrincipal".to_string()];
         if spec.approval_trusted_orgs.is_empty()
-            && !events_same_keys(ev, cur, &[vec!["callerPrincipal".to_string()]])
+            && (!universe.tracked_fields.contains_key(&cp_key)
+                || !events_same_keys(ev, cur, std::slice::from_ref(&cp_key)))
         {
             return false;
         }
-        if let (Some(er), Some(cr)) = (ev.resource(), cur.resource())
-            && uid_entity_type(&er) == uid_entity_type(&cr)
-            && er != cr
-        {
-            return false;
+        let cr_key = vec!["callerResource".to_string()];
+        let ev_sig = universe.signatures.iter().find(|s| {
+            s.namespace.as_slice() == ev.namespace()
+                && s.action == ev.action()
+                && s.kind == ev.kind()
+        });
+        let check_logged_cr = ev_sig.is_some_and(|sig| {
+            sig_has_compatible_resource(sig, universe)
+                && universe.tracked_fields.contains_key(&cr_key)
+        });
+        if check_logged_cr {
+            if !events_same_keys(ev, cur, std::slice::from_ref(&cr_key)) {
+                return false;
+            }
+        } else if ev_sig.is_none() || !universe.tracked_fields.contains_key(&cr_key) {
+            let ev_res = event_logged_field(ev, &cr_key)
+                .and_then(|v| match v {
+                    Value::Entity { ty, id } => Some(format_entity_uid_canonical(ty, id)),
+                    _ => None,
+                })
+                .or_else(|| ev.resource());
+            let cur_res = event_logged_field(cur, &cr_key)
+                .and_then(|v| match v {
+                    Value::Entity { ty, id } => Some(format_entity_uid_canonical(ty, id)),
+                    _ => None,
+                })
+                .or_else(|| cur.resource());
+            if let (Some(er), Some(cr)) = (ev_res, cur_res)
+                && er != cr
+            {
+                return false;
+            }
         }
     }
+    let cur_entities = (!requires_allow).then_some(cur);
     if !spec.approval_trusted_orgs.is_empty()
         && !concrete_principal_in_trusted_orgs(
             ev,
-            cur,
+            cur_entities,
             &spec.approval_trusted_orgs,
             spec.approval_trusted_org_attr.as_deref(),
         )
@@ -3087,6 +4132,155 @@ enum QuotaStepKind {
     InflightIntermediate,
 }
 
+fn shared_current_decision_weight_context_target<'a>(
+    universe: &'a EventUniverse,
+    wf: &[String],
+) -> Option<&'a [String]> {
+    if universe.current_decision_sigs.is_empty() {
+        return None;
+    }
+    let mut common: Option<&'a [String]> = None;
+    for &sig_id in &universe.current_decision_sigs {
+        let sig = universe.signatures.get(sig_id)?;
+        if !sig.side_valid.first().copied().unwrap_or(false) {
+            continue;
+        }
+        let target = sig_context_pin_target(sig, 0, wf)?;
+        match common {
+            None => common = Some(target),
+            Some(prev) if prev == target => {}
+            Some(_) => return None,
+        }
+    }
+    common
+}
+
+fn all_current_decision_sigs_pin_weight(universe: &EventUniverse, wf: &[String]) -> bool {
+    shared_current_decision_weight_context_target(universe, wf).is_some()
+}
+
+fn witness_last_logged_int_positive(witness: &TraceWitness, path: &[String]) -> bool {
+    let Some(last) = witness.events.last() else {
+        return false;
+    };
+    let mut cur = &last.logged;
+    for seg in path {
+        let Some(next) = cur.get(seg.as_str()) else {
+            return false;
+        };
+        cur = next;
+    }
+    cur.as_i64().is_some_and(|n| n > 0)
+}
+
+fn has_other_permitted_action_env(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    universe: &EventUniverse,
+    config: &AnalysisConfig,
+) -> bool {
+    bundle.envs().iter().any(|other| {
+        !std::ptr::eq(other, env_bundle)
+            && universe.current_decision_sigs.iter().any(|&sid| {
+                sig_matches_action_spec(&universe.signatures[sid], &other.env_summary().action)
+            })
+            && *other.decision_term(config.decision_mode) != Term::from(false)
+    })
+}
+
+fn build_context_path_positive_term(symenv: &SymEnv, path: &[String]) -> Option<Term> {
+    let mut cur = symenv.request.context.clone();
+    let mut pres_cond: Option<Term> = None;
+    for seg in path {
+        if let TermType::Option { ty } = cur.type_of() {
+            let is_s = term_factory::is_some(cur.clone());
+            pres_cond = Some(match pres_cond {
+                Some(p) => term_factory::and(p, is_s),
+                None => is_s,
+            });
+            cur = term_factory::ite(
+                term_factory::is_some(cur.clone()),
+                term_factory::option_get(cur),
+                ty.default_literal(symenv),
+            );
+        }
+        let TermType::Record { rty } = cur.type_of() else {
+            return None;
+        };
+        if !rty.contains_key(seg.as_str()) {
+            return None;
+        }
+        cur = term_factory::record_get(cur, &SmolStr::new(seg));
+    }
+    if let TermType::Option { ty } = cur.type_of() {
+        let is_s = term_factory::is_some(cur.clone());
+        pres_cond = Some(match pres_cond {
+            Some(p) => term_factory::and(p, is_s),
+            None => is_s,
+        });
+        cur = term_factory::ite(
+            term_factory::is_some(cur.clone()),
+            term_factory::option_get(cur),
+            ty.default_literal(symenv),
+        );
+    }
+    match cur.type_of() {
+        TermType::Bitvec { n } if n.get() == 64 => {
+            let pos = term_factory::bvslt(Term::from(0i64), cur);
+            Some(match pres_cond {
+                Some(p) => term_factory::and(p, pos),
+                None => pos,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn assert_pinned_input_mirrors(
+    slot: &SymEventSlot,
+    bridge: &CedarBridge,
+    universe: &EventUniverse,
+    input_mirror_paths: &[Vec<String>],
+    mirror: MirrorMode,
+    guard: &str,
+    em: &mut SmtEmitter,
+) {
+    if mirror != MirrorMode::Strict || guard == "false" {
+        return;
+    }
+    for &sig_id in &universe.current_decision_sigs {
+        let Some(sig) = universe.signatures.get(sig_id) else {
+            continue;
+        };
+        let is_sig = slot.matches_sig(sig_id);
+        if is_sig == "false" {
+            continue;
+        }
+        let prem = smt_and_many(&[guard, &is_sig]);
+        for path in input_mirror_paths {
+            let Some(target) = sig_context_pin_target(sig, 0, path) else {
+                continue;
+            };
+            let Some(fv) = slot.fields.get(path) else {
+                continue;
+            };
+            let cv = bridge.resolve_context_path(target);
+            prefer_int2bv_for_symval(&cv, em);
+            if !cv.is_statically_absent() && cv.unsupported_reason().is_none() {
+                let eq = sym_opt_dom_eq(Some(&fv.as_sym_val()), Some(&cv));
+                if eq == "true" {
+                    continue;
+                }
+                if prem == "true" {
+                    em.assert(eq);
+                } else {
+                    em.assert(format!("(=> {prem} {eq})"));
+                }
+            }
+        }
+    }
+}
+
 /// 以“Tier-2 闭合历史重数槽 + 末端并发在途请求槽”混合编码快速检索完成事件配额竞态反例；
 /// 仅当无限制异构归纳过近似（所有前置槽主体/资源/上下文/nonce/权重完全独立）证明 UNSAT 时才签发 `Proved`。
 pub async fn solve_quota_race_query(
@@ -3115,14 +4309,78 @@ pub async fn solve_quota_race_query(
     }
 
     if spec.intended_limit == 0 {
+        let dec_term = env_bundle.decision_term(config.decision_mode);
+        if *dec_term == Term::from(false) {
+            return Ok(CheckOutcome::Proved {
+                scope: ProofScope::from_config(config, provider_tier, TierLevel::Tier0ZeroHistory)
+                    .with_bound_certificate(Some(BoundCertificate::ZeroHistory)),
+            });
+        }
+        let mut target_terms = vec![dec_term.clone()];
+        if let Some(wf) = &spec.weight_field {
+            let pin_target = shared_current_decision_weight_context_target(&universe, wf);
+            let Some(ctx_wf) = (config.mirror == MirrorMode::Strict)
+                .then_some(pin_target)
+                .flatten()
+            else {
+                let probe_wf = pin_target.unwrap_or(wf.as_slice());
+                if let Some(pos_term) =
+                    build_context_path_positive_term(env_bundle.symenv(), probe_wf)
+                {
+                    let q = CustomEnvQuery {
+                        target_terms: vec![dec_term.clone(), pos_term],
+                        mode: EnvQueryMode::ExactOrBounded,
+                        expected_decision: Some(DecisionKind::Allow),
+                        expect_error: false,
+                        expected_leaves: BTreeMap::new(),
+                    };
+                    let out =
+                        crate::verifier::solve_env_custom_query(bundle, env_bundle, &q, config)
+                            .await?;
+                    if matches!(
+                        &out,
+                        CheckOutcome::Counterexample { witness }
+                            if witness_last_logged_int_positive(witness, wf)
+                    ) {
+                        return Ok(out);
+                    }
+                }
+                return Ok(CheckOutcome::Unknown {
+                    reason: format!(
+                        "保守回退：intended_limit == 0 加权配额要求 MirrorMode::Strict 且全部目标决策签名将 `{}` 对称 pin 至同一 `context.<target>`（当前 mirror={:?}）",
+                        wf.join("."),
+                        config.mirror
+                    ),
+                });
+            };
+            let Some(pos_term) = build_context_path_positive_term(env_bundle.symenv(), ctx_wf)
+            else {
+                return Ok(CheckOutcome::Unknown {
+                    reason: format!(
+                        "保守回退：intended_limit == 0 下无法在当前请求上下文解析 64 位整数权重字段 `{}`",
+                        ctx_wf.join(".")
+                    ),
+                });
+            };
+            target_terms.push(pos_term);
+        }
         let q = CustomEnvQuery {
-            target_terms: vec![env_bundle.decision_term(config.decision_mode).clone()],
+            target_terms,
             mode: EnvQueryMode::ExactOrBounded,
             expected_decision: Some(DecisionKind::Allow),
             expect_error: false,
             expected_leaves: BTreeMap::new(),
         };
-        return crate::verifier::solve_env_custom_query(bundle, env_bundle, &q, config).await;
+        let out = crate::verifier::solve_env_custom_query(bundle, env_bundle, &q, config).await?;
+        if spec.weight_field.is_some()
+            && matches!(out, CheckOutcome::Proved { .. })
+            && has_other_permitted_action_env(bundle, env_bundle, &universe, config)
+        {
+            return Ok(CheckOutcome::Unknown {
+                reason: "保守回退：intended_limit == 0 存在其他可放行角色环境，非正权重末端请求无法独立排除跨角色前置超额".into(),
+            });
+        }
+        return Ok(out);
     }
 
     let completion_resp_sigs: Vec<usize> = universe
@@ -3333,12 +4591,25 @@ async fn prepare_quota_hybrid_blocks(
     let mut input_mirror_paths: Vec<Vec<String>> = Vec::new();
     for path in universe.tracked_fields.keys() {
         if path.first().map(String::as_str) == Some("input") {
-            extra_ctx.insert(path.clone());
-            input_mirror_paths.push(path.clone());
+            let mut pinned = false;
+            for &sid in &universe.current_decision_sigs {
+                if let Some(sig) = universe.signatures.get(sid)
+                    && let Some(target) = sig_context_pin_target(sig, 0, path)
+                {
+                    extra_ctx.insert(target.to_vec());
+                    pinned = true;
+                }
+            }
+            if pinned {
+                input_mirror_paths.push(path.clone());
+            }
         }
     }
     if let Some(wf) = &spec.weight_field {
-        extra_ctx.insert(wf.clone());
+        let ctx_wf = shared_current_decision_weight_context_target(universe, wf)
+            .map(<[String]>::to_vec)
+            .unwrap_or_else(|| wf.clone());
+        extra_ctx.insert(ctx_wf);
     }
     let num_blocks = if use_closed { 3usize } else { 2usize };
     let block_prefixes = ["", "inf_last_", "cl_req_"];
@@ -3820,10 +5091,16 @@ async fn try_prove_quota_race_free_heterogeneous(
             spec.intended_limit, config.tier2.max_phys_history
         )));
     }
-    if let Some(wf) = &spec.weight_field
-        && universe.tracked_fields.get(wf) != Some(&TemporalSort::Int)
-    {
-        return Ok(Err(format!("配额权重字段 `{}` 非整数类型", wf.join("."))));
+    if let Some(wf) = &spec.weight_field {
+        if universe.tracked_fields.get(wf) != Some(&TemporalSort::Int) {
+            return Ok(Err(format!("配额权重字段 `{}` 非整数类型", wf.join("."))));
+        }
+        if !all_current_decision_sigs_pin_weight(universe, wf) {
+            return Ok(Err(format!(
+                "配额权重字段 `{}` 未在全部目标决策签名上对称 pin 至同一 `context.<target>`",
+                wf.join("."),
+            )));
+        }
     }
     let Some(synth_leaves) = build_synthetic_quota_leaves(universe, spec) else {
         return Ok(Err("无法为目标决策签名构造异构配额归纳槽界".into()));
@@ -3841,18 +5118,16 @@ async fn try_prove_quota_race_free_heterogeneous(
         return Ok(Err("配额规则不在可判定扁平重数片段内".into()));
     };
     let full_slots_j = hetero_schedule.full_slots_j.max(1);
-    if full_slots_j > MAX_QUOTA_HETERO_PROOF_SLOTS {
-        return Ok(Err(format!(
-            "异构归纳完备槽界 {full_slots_j} 超出上限 {MAX_QUOTA_HETERO_PROOF_SLOTS}"
-        )));
-    }
 
     let mut extra_ctx = collect_pin_context_paths(universe);
     for key in &spec.isolation_keys {
         extra_ctx.insert(key.clone());
     }
     if let Some(wf) = &spec.weight_field {
-        extra_ctx.insert(wf.clone());
+        let ctx_wf = shared_current_decision_weight_context_target(universe, wf)
+            .map(<[String]>::to_vec)
+            .unwrap_or_else(|| wf.clone());
+        extra_ctx.insert(ctx_wf);
     }
     let anchor_plan =
         build_cedar_anchor_plan(bundle, env_bundle, &extra_ctx, &BTreeSet::new(), false);
@@ -3918,6 +5193,12 @@ async fn try_prove_quota_race_free_heterogeneous(
         }));
     }
 
+    if full_slots_j > MAX_QUOTA_HETERO_PROOF_SLOTS {
+        return Ok(Err(format!(
+            "异构归纳完备槽界 {full_slots_j} 超出上限 {MAX_QUOTA_HETERO_PROOF_SLOTS}"
+        )));
+    }
+
     // 先以 2 槽快筛 SAT 情形（如 nonce 去重、跨主体共享租户、未守卫负权重），UNSAT 后再验证完备界 full_slots_j。
     let mut probe_stages = vec![2usize.min(full_slots_j)];
     if full_slots_j > 2 {
@@ -3929,6 +5210,7 @@ async fn try_prove_quota_race_free_heterogeneous(
         let mut frame = proxy.begin_frame();
         let mut em = SmtEmitter::new(frame.frame_id);
         let bridge = CedarBridge::build(&anchor_plan, &cedar_index, &mut em);
+        prefer_int2bv_for_bridge(&anchor_plan, &bridge, &mut em);
 
         let current_ts_var = em.declare_const("qh_sn", "Int");
         em.assert(format!("(>= {current_ts_var} {I64_MIN_STR})"));
@@ -4078,10 +5360,13 @@ async fn try_prove_quota_race_free_heterogeneous(
                 let SymPayload::Int { smt: cur_w_smt, .. } = &cur_w.payload else {
                     return Ok(Err(format!("当前槽权重字段 `{}` 非整数类型", wf.join("."))));
                 };
-                em.assert(cur_w.pres.clone());
-                em.assert(format!("(> {cur_w_smt} 0)"));
+                let cur_w_pos = em.define_fun(
+                    "qh_cur_wpos",
+                    "Int",
+                    &format!("(ite (and {} (> {cur_w_smt} 0)) {cur_w_smt} 0)", cur_w.pres),
+                );
                 let mut w_terms = Vec::with_capacity(slots.len() + 1);
-                w_terms.push(cur_w_smt.clone());
+                w_terms.push(cur_w_pos);
                 for (l, sv) in slots.iter().enumerate() {
                     let w_fv = sv.event_slot.field_val(wf);
                     let SymPayload::Int { smt: w_l, .. } = &w_fv.payload else {
@@ -4357,6 +5642,14 @@ async fn try_prove_quota_single_slot_dominance(
     pks: &[Vec<String>],
     config: &AnalysisConfig,
 ) -> Result<bool> {
+    if config.mirror != MirrorMode::Strict {
+        return Ok(false);
+    }
+    if let Some(wf) = &spec.weight_field
+        && !all_current_decision_sigs_pin_weight(universe, wf)
+    {
+        return Ok(false);
+    }
     let want_sum = spec.weight_field.is_some();
     let mut candidates = Vec::new();
     let empty_bound = BTreeSet::new();
@@ -4387,6 +5680,7 @@ async fn try_prove_quota_single_slot_dominance(
         let mut frame_a = proxy.begin_frame();
         let mut em_a = SmtEmitter::new(frame_a.frame_id);
         let bridge_a = CedarBridge::build(anchor_plan, cedar_index, &mut em_a);
+        prefer_int2bv_for_bridge(anchor_plan, &bridge_a, &mut em_a);
         let cur_slot_a = declare_event_slot(
             &mut em_a,
             universe,
@@ -4475,13 +5769,16 @@ async fn try_prove_quota_single_slot_dominance(
                 let SymPayload::Int { smt: s0_w_smt, .. } = &s0_w.payload else {
                     continue;
                 };
-                em_a.assert(cur_w.pres.clone());
-                em_a.assert(format!("(> {cur_w_smt} 0)"));
+                let cur_w_pos = em_a.define_fun(
+                    "qd_cur_wpos",
+                    "Int",
+                    &format!("(ite (and {} (> {cur_w_smt} 0)) {cur_w_smt} 0)", cur_w.pres),
+                );
                 let w_pos = format!("(> {s0_w_smt} 0)");
                 let q_match =
                     smt_and_many(&[&s0_ok, &is_call, &in_w, &same_iso, &s0_w.pres, &w_pos]);
                 format!(
-                    "(or (< {c_s0} 0) (and {q_match} (< {c_s0} {s0_w_smt})) (< {c_cur} {cur_w_smt}))"
+                    "(or (< {c_s0} 0) (and {q_match} (< {c_s0} {s0_w_smt})) (< {c_cur} {cur_w_pos}))"
                 )
             }
         };
@@ -4507,6 +5804,7 @@ async fn try_prove_quota_single_slot_dominance(
         let mut frame_b = proxy.begin_frame();
         let mut em_b = SmtEmitter::new(frame_b.frame_id);
         let bridge_b = CedarBridge::build(anchor_plan, cedar_index, &mut em_b);
+        prefer_int2bv_for_bridge(anchor_plan, &bridge_b, &mut em_b);
         let cur_slot_b = declare_event_slot(
             &mut em_b,
             universe,
@@ -4541,9 +5839,11 @@ async fn try_prove_quota_single_slot_dominance(
                 let SymPayload::Int { smt: cur_w_smt, .. } = &cur_w.payload else {
                     continue;
                 };
-                em_b.assert(cur_w.pres.clone());
-                em_b.assert(format!("(> {cur_w_smt} 0)"));
-                cur_w_smt.clone()
+                em_b.define_fun(
+                    "qdb_cur_wpos",
+                    "Int",
+                    &format!("(ite (and {} (> {cur_w_smt} 0)) {cur_w_smt} 0)", cur_w.pres),
+                )
             }
         };
         let q_hist = em_b.declare_const("qdb_qhist", "Int");
@@ -4634,14 +5934,20 @@ async fn run_quota_hybrid_tier2(
         &prep.literal_entities,
         &mut em,
     );
+    if use_closed {
+        add_root_value_queries(
+            &prep.plans[2],
+            &prep.indices[2],
+            &prep.literal_entities,
+            &mut em,
+        );
+    }
 
     let mut bridges = Vec::with_capacity(num_blocks);
     for r in 0..num_blocks {
-        bridges.push(CedarBridge::build(
-            &prep.plans[r],
-            &prep.indices[r],
-            &mut em,
-        ));
+        let bridge = CedarBridge::build(&prep.plans[r], &prep.indices[r], &mut em);
+        prefer_int2bv_for_bridge(&prep.plans[r], &bridge, &mut em);
+        bridges.push(bridge);
     }
     // 首尾并发在途块共享完全相同的请求与实体状态。
     emit_dual_side_cedar_bridge(
@@ -4735,16 +6041,15 @@ async fn run_quota_hybrid_tier2(
         &mut em,
     );
     if use_closed {
-        // 混合反例模板中 `build_closed_pair` 复用 `plans[0]` 的非权重上下文，故同步同构输入字段以确保重放一致。
-        for path in &prep.input_mirror_paths {
-            let Some(fv) = current_slot.fields.get(path) else {
-                continue;
-            };
-            let cv = bridges[0].resolve_context_path(path);
-            if !cv.is_statically_absent() && cv.unsupported_reason().is_none() {
-                em.assert(sym_opt_dom_eq(Some(&fv.as_sym_val()), Some(&cv)));
-            }
-        }
+        assert_pinned_input_mirrors(
+            &current_slot,
+            &bridges[0],
+            universe,
+            &prep.input_mirror_paths,
+            config.mirror,
+            "true",
+            &mut em,
+        );
     }
 
     // 声明任意前置非配额历史事件重数槽（支持 Approve/Login 等前置条件）。
@@ -4840,13 +6145,15 @@ async fn run_quota_hybrid_tier2(
         let resp_ok = side_event_ok(&c_resp, 0, universe, config.mirror, None, &mut em);
         em.assert(format!("(=> {m_pos} (and {req_ok} {resp_ok}))"));
         constrain_closed_pair_fields(&c_req, &c_resp, &current_slot, spec, &m_pos, &mut em);
-        for path in &prep.input_mirror_paths {
-            let cv = bridges[2].resolve_context_path(path);
-            if !cv.is_statically_absent() && cv.unsupported_reason().is_none() {
-                let eq = sym_opt_dom_eq(Some(&c_req.field_val(path)), Some(&cv));
-                em.assert(format!("(=> {m_pos} {eq})"));
-            }
-        }
+        assert_pinned_input_mirrors(
+            &c_req,
+            &bridges[2],
+            universe,
+            &prep.input_mirror_paths,
+            config.mirror,
+            &m_pos,
+            &mut em,
+        );
         if let Some(ref dec_cl) = dec_cl_smt {
             em.assert(format!("(=> {m_pos} {dec_cl})"));
         }
@@ -4863,6 +6170,7 @@ async fn run_quota_hybrid_tier2(
             &c_req,
             &current_slot,
             &bridges[0],
+            universe,
             spec,
             &mut em,
         );
@@ -4880,6 +6188,7 @@ async fn run_quota_hybrid_tier2(
             &current_slot,
             &current_slot,
             &bridges[0],
+            universe,
             spec,
             &mut em,
         );
@@ -5100,7 +6409,7 @@ async fn run_quota_hybrid_tier2(
         } => {
             let map = values_to_map(&extracted_values);
             let raw_model = proxy.last_raw_model().unwrap_or("");
-            let cedar = decode_cedar_state(
+            let mut cedar = decode_cedar_state(
                 raw_model,
                 &map,
                 &prep.plans[0],
@@ -5109,9 +6418,35 @@ async fn run_quota_hybrid_tier2(
                 bundle,
                 env_bundle,
             )?;
+            let closed_active = closed_info
+                .as_ref()
+                .and_then(|(mv, _, _, _)| map.get(mv))
+                .and_then(|s| decode_smt_int(s))
+                .is_some_and(|v| v > 0);
+            let cedar_closed = if use_closed && closed_active {
+                let mut cc = decode_cedar_state(
+                    raw_model,
+                    &map,
+                    &prep.plans[2],
+                    &prep.indices[2],
+                    &prep.literal_entities,
+                    bundle,
+                    env_bundle,
+                )?;
+                for (k, v) in &cc.entities {
+                    cedar.entities.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                for (k, v) in &cedar.entities {
+                    cc.entities.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                Some(cc)
+            } else {
+                None
+            };
             match materialize_and_replay_quota_race(
                 bundle,
                 &cedar,
+                cedar_closed.as_ref(),
                 universe,
                 buckets,
                 &current_ts_var,
@@ -5254,6 +6589,135 @@ fn condition_mentions_sig(
     }
 }
 
+fn condition_requires_positive_non_call_predicate(
+    cond: &dogwood_language::temporal_ast::Condition,
+    call_sigs: &[&EventSigInfo],
+) -> bool {
+    use dogwood_language::temporal_ast::ConditionKind;
+    match &cond.kind {
+        ConditionKind::Predicate(p) => !call_sigs.iter().any(|sig| {
+            p.namespace == sig.namespace && p.action == sig.action && p.kind == sig.kind
+        }),
+        ConditionKind::Refine { base, .. } | ConditionKind::Exists { body: base, .. } => {
+            condition_requires_positive_non_call_predicate(base, call_sigs)
+        }
+        ConditionKind::And { left, right } => {
+            condition_requires_positive_non_call_predicate(left, call_sigs)
+                || condition_requires_positive_non_call_predicate(right, call_sigs)
+        }
+        ConditionKind::Or { left, right } => {
+            condition_requires_positive_non_call_predicate(left, call_sigs)
+                && condition_requires_positive_non_call_predicate(right, call_sigs)
+        }
+        ConditionKind::Not { .. }
+        | ConditionKind::Formerly { .. }
+        | ConditionKind::Previous { .. }
+        | ConditionKind::Since { .. }
+        | ConditionKind::Comparison { .. }
+        | ConditionKind::Tp { .. }
+        | ConditionKind::Call(_)
+        | ConditionKind::SigilRef { .. } => false,
+    }
+}
+
+fn term_may_depend_on_call(
+    term: &dogwood_language::temporal_ast::Term,
+    call_sigs: &[&EventSigInfo],
+) -> bool {
+    use dogwood_language::temporal_ast::{AggExprKind, Term as TTerm};
+    match term {
+        TTerm::Agg(agg) => match &agg.kind {
+            AggExprKind::Count { body, .. } | AggExprKind::Sum { body, .. } => {
+                condition_may_depend_on_call(body, call_sigs, false)
+            }
+            AggExprKind::Call(_) => true,
+        },
+        TTerm::Arith { left, right, .. } => {
+            term_may_depend_on_call(left, call_sigs) || term_may_depend_on_call(right, call_sigs)
+        }
+        TTerm::Array(items) => items
+            .iter()
+            .any(|item| term_may_depend_on_call(item, call_sigs)),
+        TTerm::Entity { .. }
+        | TTerm::Integer(_)
+        | TTerm::Decimal(_)
+        | TTerm::String(_)
+        | TTerm::Bool(_)
+        | TTerm::ContextField(_)
+        | TTerm::ScopeField(_)
+        | TTerm::Var(_)
+        | TTerm::Wildcard
+        | TTerm::ParamRef(_)
+        | TTerm::BinderRef(_) => false,
+    }
+}
+
+fn condition_may_depend_on_call(
+    cond: &dogwood_language::temporal_ast::Condition,
+    call_sigs: &[&EventSigInfo],
+    guarded_by_non_call: bool,
+) -> bool {
+    use dogwood_language::temporal_ast::ConditionKind;
+    match &cond.kind {
+        ConditionKind::Predicate(p) => {
+            call_sigs.iter().any(|sig| {
+                p.namespace == sig.namespace && p.action == sig.action && p.kind == sig.kind
+            }) || p
+                .args
+                .iter()
+                .any(|a| term_may_depend_on_call(&a.value, call_sigs))
+        }
+        ConditionKind::And { left, right } => {
+            let guarded = guarded_by_non_call
+                || condition_requires_positive_non_call_predicate(left, call_sigs)
+                || condition_requires_positive_non_call_predicate(right, call_sigs);
+            condition_may_depend_on_call(left, call_sigs, guarded)
+                || condition_may_depend_on_call(right, call_sigs, guarded)
+        }
+        ConditionKind::Or { left, right } => {
+            condition_may_depend_on_call(left, call_sigs, guarded_by_non_call)
+                || condition_may_depend_on_call(right, call_sigs, guarded_by_non_call)
+        }
+        ConditionKind::Formerly { body, .. } => {
+            let inner_guarded = condition_requires_positive_non_call_predicate(body, call_sigs);
+            !inner_guarded || condition_may_depend_on_call(body, call_sigs, inner_guarded)
+        }
+        ConditionKind::Exists { body, .. } => {
+            let inner_guarded = guarded_by_non_call
+                || condition_requires_positive_non_call_predicate(body, call_sigs);
+            condition_may_depend_on_call(body, call_sigs, inner_guarded)
+        }
+        ConditionKind::Refine { base, fields, .. } => {
+            let guarded = guarded_by_non_call
+                || condition_requires_positive_non_call_predicate(base, call_sigs);
+            condition_may_depend_on_call(base, call_sigs, guarded)
+                || fields
+                    .iter()
+                    .any(|f| term_may_depend_on_call(&f.value, call_sigs))
+        }
+        ConditionKind::Comparison { left, right, .. } => {
+            term_may_depend_on_call(left, call_sigs) || term_may_depend_on_call(right, call_sigs)
+        }
+        ConditionKind::Tp { .. } => !guarded_by_non_call,
+        ConditionKind::Not { .. }
+        | ConditionKind::Previous { .. }
+        | ConditionKind::Since { .. }
+        | ConditionKind::Call(_)
+        | ConditionKind::SigilRef { .. } => true,
+    }
+}
+
+fn leaves_depend_on_call(leaves: &[ExecutableTemporalLeaf], universe: &EventUniverse) -> bool {
+    let call_sigs: Vec<&EventSigInfo> = universe
+        .current_decision_sigs
+        .iter()
+        .filter_map(|&sid| universe.signatures.get(sid))
+        .collect();
+    leaves
+        .iter()
+        .any(|leaf| condition_may_depend_on_call(&leaf.condition, &call_sigs, false))
+}
+
 #[derive(Default)]
 struct QuotaProductCache {
     closed_prod: Option<(String, String)>,
@@ -5268,6 +6732,7 @@ fn emit_quota_overflow_constraint(
     c_req: &SymEventSlot,
     cur: &SymEventSlot,
     bridge: &CedarBridge,
+    universe: &EventUniverse,
     spec: &QuotaRaceQuerySpec,
     em: &mut SmtEmitter,
 ) -> QuotaProductCache {
@@ -5288,7 +6753,10 @@ fn emit_quota_overflow_constraint(
         }
         Some(wf) => {
             let cur_w = cur.field_val(wf);
-            let ctx_w = bridge.resolve_context_path(wf);
+            let ctx_wf = shared_current_decision_weight_context_target(universe, wf)
+                .unwrap_or(wf.as_slice());
+            let ctx_w = bridge.resolve_context_path(ctx_wf);
+            prefer_int2bv_for_symval(&ctx_w, em);
             if !ctx_w.is_statically_absent() {
                 em.assert(sym_dom_eq(&cur_w, &ctx_w));
             }
@@ -5338,6 +6806,7 @@ fn emit_quota_overflow_constraint(
 fn materialize_and_replay_quota_race(
     bundle: &CompiledDogwoodBundle,
     cedar: &DecodedCedarState,
+    cedar_closed: Option<&DecodedCedarState>,
     universe: &EventUniverse,
     buckets: &[Tier2Bucket],
     current_ts_var: &str,
@@ -5415,6 +6884,22 @@ fn materialize_and_replay_quota_race(
                 ),
             });
         }
+        let leaves_depend_on_call = leaves_depend_on_call(bundle.executable_leaves(), universe);
+        let has_unverified_inflight = m_inf >= 3
+            && (leaves_depend_on_call
+                || (config.clock == ClockDiscipline::StrictTicks
+                    && (hist_total > 0 || m_closed > 0)));
+        let has_unverified_closed = m_closed >= 2
+            || (m_closed >= 1
+                && config.clock == ClockDiscipline::StrictTicks
+                && active_hist.iter().any(|&(_, mh, _)| mh >= 2));
+        if has_unverified_inflight || has_unverified_closed {
+            return Ok(CheckOutcome::Unknown {
+                reason: format!(
+                    "保守回退：配额竞态超重放预算模型（required_len={required_len}, m_inf={m_inf}, m_closed={m_closed}）含未验证中间步，无法在不重放的前提下签发 SymbolicSat"
+                ),
+            });
+        }
         let mut rep = Vec::new();
         for &(hi, _, _) in &active_hist {
             rep.push(build_event_from_slot(
@@ -5435,11 +6920,11 @@ fn materialize_and_replay_quota_race(
                 s_n,
                 c_req,
                 extracted,
-                Some(cedar),
+                Some(cedar_closed.unwrap_or(cedar)),
                 universe,
                 vs,
                 config.mirror,
-                false,
+                true,
             )?);
             rep.push(build_event_from_slot(
                 s_n,
@@ -5484,7 +6969,7 @@ fn materialize_and_replay_quota_race(
             ts,
             c_req,
             extracted,
-            Some(cedar),
+            Some(cedar_closed.unwrap_or(cedar)),
             universe,
             vs,
             config.mirror,
@@ -5500,23 +6985,6 @@ fn materialize_and_replay_quota_race(
             config.mirror,
             false,
         )?;
-        let base_req = if let Some(wf) = &spec.weight_field
-            && let Some(wv) = event_logged_field(&base_req, wf).cloned()
-            && wf.len() == 2
-            && wf[0] == "input"
-        {
-            let mut inp = match event_request_ctx_field(&base_req, &["input".to_string()]) {
-                Some(Value::Object(m)) => m,
-                _ => BTreeMap::new(),
-            };
-            inp.insert(wf[1].clone(), wv);
-            base_req
-                .into_builder()
-                .request_context_field("input", Value::Object(inp))
-                .build()
-        } else {
-            base_req
-        };
         Ok(Some((base_req, base_resp)))
     };
 
@@ -5778,7 +7246,7 @@ fn materialize_and_replay_quota_race(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dogwood_language::{PolicySchema, ServiceSchema, dummy_span};
+    use dogwood_language::{PolicySchema, ProviderDeclarations, ServiceSchema, dummy_span};
 
     fn compile_with(
         policy_src: &str,
@@ -6050,17 +7518,19 @@ mod tests {
         );
         let decs = bridge_approval_blocks_for_slot(
             &bundle,
-            transfer_env,
-            &plan,
-            &idx,
-            &bridge,
+            &universe,
             &slot,
             &slot_blocks,
             &BTreeSet::new(),
+            &spec.approval_trusted_orgs,
+            spec.approval_trusted_org_attr.as_deref(),
             &cfg,
             &mut em,
         );
-        assert_eq!(decs.get(&ap_sig).map(String::as_str), Some("false"));
+        assert_eq!(
+            decs.dec_by_sig.get(&ap_sig).map(String::as_str),
+            Some("false")
+        );
         let mut ap_envs: BTreeMap<usize, Vec<&CompiledEnvBundle>> = BTreeMap::new();
         ap_envs.insert(ap_sig, Vec::new());
         let bound = slot_is_bound_approval(
@@ -6069,11 +7539,13 @@ mod tests {
             &bridge,
             &universe,
             &idx,
+            Some(bundle.augmented_schema().as_ref()),
             &[ap_sig],
             &ap_envs,
             false,
             &decs,
             &spec,
+            &mut em,
         );
         assert_eq!(bound, "false");
 
@@ -6386,6 +7858,7 @@ mod tests {
             "unguarded weighted sum (vulnerable to negative amount) must be Unknown: {out_w_unguarded:?}"
         );
 
+        // Unpinned `...inputs(A)` positive-guarded weighted sum must NOT be falsely Proved (C4).
         let w_guarded_src = r#"
             permit(principal, action == S6::Action::"Call", resource)
             when {
@@ -6401,10 +7874,65 @@ mod tests {
         let out_w_guarded =
             solve_quota_race_query(&b_w_guarded, find_env(&b_w_guarded, "Call"), &w_spec, &cfg)
                 .await
-                .expect("s6e guarded weighted query");
+                .expect("s6e unpinned guarded weighted query");
         assert!(
-            matches!(out_w_guarded, CheckOutcome::Proved { .. }),
-            "positive-guarded weighted sum <= 100 must be genuinely Proved: {out_w_guarded:?}"
+            !matches!(out_w_guarded, CheckOutcome::Proved { .. }),
+            "unpinned weighted sum under ...inputs(A) must NOT be falsely Proved: {out_w_guarded:?}"
+        );
+
+        // Symmetrically pinned `pin amount: Long = context.amount` with matching isolation keys -> fast Proved.
+        let pinned_schema_src = r#"
+            namespace S6p {
+                entity Agent;
+                entity Tool;
+                action "Call" appliesTo {
+                    principal: [Agent],
+                    resource: [Tool],
+                    context: { amount: Long }
+                };
+            }
+        "#;
+        let pinned_events_src = r#"
+            decision event <A>::request {
+                pin callerPrincipal: principalType(A) = principal,
+                callerResource: resourceType(A),
+                pin amount: Long = context.amount,
+            }
+            event <A>::response {
+                pin callerPrincipal: principalType(A) = principal,
+                callerResource: resourceType(A),
+            }
+        "#;
+        let w_pinned_src = r#"
+            permit(principal, action == S6p::Action::"Call", resource)
+            when {
+                context.amount <= 40
+                && temporal {
+                    (sum a for (t: Timepoint), (a: Long). where (
+                        formerly within 1h ((S6p::Action::"Call"::request{ amount: a } && a > 0) && tp(t))
+                    )) <= 100
+                }
+            };
+        "#;
+        let b_w_pinned = compile_with(w_pinned_src, pinned_schema_src, pinned_events_src, &cfg);
+        let w_pinned_spec = QuotaRaceQuerySpec {
+            completion_action: "S6p::Action::\"Call\"::response".into(),
+            intended_limit: 100,
+            window_secs: 3600,
+            weight_field: Some(vec!["amount".into()]),
+            isolation_keys: vec![vec!["callerPrincipal".into()], vec!["amount".into()]],
+        };
+        let out_w_pinned = solve_quota_race_query(
+            &b_w_pinned,
+            find_env(&b_w_pinned, "Call"),
+            &w_pinned_spec,
+            &cfg,
+        )
+        .await
+        .expect("s6e pinned guarded weighted query");
+        assert!(
+            matches!(out_w_pinned, CheckOutcome::Proved { .. }),
+            "symmetrically pinned positive-guarded weighted sum <= 100 must be Proved: {out_w_pinned:?}"
         );
     }
 
@@ -6650,6 +8178,1879 @@ mod tests {
         assert!(
             matches!(e2e, CheckOutcome::Counterexample { .. }),
             "expected Counterexample for unlogged-key bleed, got {e2e:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ap_d_c2_approval_pin_mirroring_and_uncompiled_provider() {
+        let cfg = AnalysisConfig::default();
+
+        // (a) ServiceSchema::defaults() unpinned `input.ok`: Approve denied with request ok=false while logged ok=true.
+        let schema_unpinned = r#"
+            namespace C2u {
+                entity User;
+                entity Account;
+                action "Approve" appliesTo {
+                    principal: [User],
+                    resource: [Account],
+                    context: { input: { ok: Bool } }
+                };
+                action "Transfer" appliesTo { principal: [User], resource: [Account] };
+            }
+        "#;
+        let pol_unpinned = r#"
+            permit(principal is C2u::User, action == C2u::Action::"Approve", resource is C2u::Account)
+            when { context.input.ok == true };
+            permit(principal is C2u::User, action == C2u::Action::"Transfer", resource is C2u::Account)
+            when {
+                temporal {
+                    formerly within 1h C2u::Action::"Approve"::request{
+                        callerPrincipal: C2u::User::"a1",
+                        callerResource: resource,
+                        input.ok: true
+                    }
+                }
+            };
+        "#;
+        let ps_u = PolicySchema::from_cedarschema_str(schema_unpinned).expect("c2u schema");
+        let ss_u = ServiceSchema::defaults();
+        let b_u =
+            CompiledDogwoodBundle::from_source(pol_unpinned, &ss_u, &ps_u, &cfg).expect("c2u b");
+        let spec_u = FlowQuerySpec {
+            untrusted_sources: Vec::new(),
+            trusted_approvals: vec!["C2u::Action::\"Approve\"".into()],
+            critical_params: Vec::new(),
+            approval_lifetime_secs: Some(3600),
+            expected_isolation_keys: vec![vec!["callerResource".into()]],
+            extra_cedar_terms: Vec::new(),
+            approval_trusted_orgs: Vec::new(),
+            approval_trusted_org_attr: None,
+        };
+        let out_u = solve_flow_perimeter_query(&b_u, find_env(&b_u, "Transfer"), &spec_u, &cfg)
+            .await
+            .expect("c2u query");
+        assert!(
+            matches!(
+                &out_u,
+                CheckOutcome::Counterexample { witness }
+                    if witness.status == WitnessStatus::VerifiedReplay
+            ),
+            "unpinned approval input.ok must yield VerifiedReplay Counterexample, got {out_u:?}"
+        );
+
+        // (b) Pinned `pin ok: Bool = context.ok`: Proved under Strict, Counterexample under Unchecked.
+        let schema_pinned = r#"
+            namespace C2p {
+                entity Admin;
+                entity Agent;
+                entity Account;
+                action "Approve" appliesTo {
+                    principal: [Admin],
+                    resource: [Account],
+                    context: { ok: Bool }
+                };
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { ok: Bool }
+                };
+            }
+        "#;
+        let events_pinned = r#"
+            decision event <A>::request {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+                pin ok: Bool = context.ok,
+            }
+        "#;
+        let pol_pinned = r#"
+            permit(principal is C2p::Admin, action == C2p::Action::"Approve", resource is C2p::Account)
+            when { context.ok == true };
+            permit(principal is C2p::Agent, action == C2p::Action::"Transfer", resource is C2p::Account)
+            when {
+                context.ok == true
+                && temporal {
+                    formerly within 1h C2p::Action::"Approve"::request{
+                        callerPrincipal: C2p::Admin::"a1",
+                        callerResource: resource,
+                        ok: true
+                    }
+                }
+            };
+        "#;
+        let b_p = compile_with(pol_pinned, schema_pinned, events_pinned, &cfg);
+        let spec_p = FlowQuerySpec {
+            trusted_approvals: vec!["C2p::Action::\"Approve\"".into()],
+            ..spec_u.clone()
+        };
+        let out_strict =
+            solve_flow_perimeter_query(&b_p, find_env(&b_p, "Transfer"), &spec_p, &cfg)
+                .await
+                .expect("c2p strict query");
+        assert!(
+            matches!(out_strict, CheckOutcome::Proved { .. }),
+            "pinned approval under Strict must be Proved, got {out_strict:?}"
+        );
+        let mut unchecked_cfg = cfg.clone();
+        unchecked_cfg.mirror = MirrorMode::Unchecked;
+        let out_unchecked =
+            solve_flow_perimeter_query(&b_p, find_env(&b_p, "Transfer"), &spec_p, &unchecked_cfg)
+                .await
+                .expect("c2p unchecked query");
+        assert!(
+            matches!(
+                &out_unchecked,
+                CheckOutcome::Counterexample { witness }
+                    if witness.status == WitnessStatus::VerifiedReplay
+            ),
+            "MirrorMode::Unchecked must not bridge approval fields, got {out_unchecked:?}"
+        );
+
+        // (c) Asymmetric `pin callerPrincipal = principal.delegate` must not equate principal == logged.callerPrincipal.
+        let schema_asym = r#"
+            namespace C2a {
+                entity User = { delegate: User };
+                entity Account;
+                action "Approve" appliesTo { principal: [User], resource: [Account] };
+                action "Transfer" appliesTo { principal: [User], resource: [Account] };
+            }
+        "#;
+        let events_asym = r#"
+            decision event <A>::request {
+                pin callerPrincipal: principalType(A) = principal.delegate,
+                callerResource: resourceType(A),
+            }
+        "#;
+        let pol_asym = r#"
+            permit(principal == C2a::User::"admin", action == C2a::Action::"Approve", resource is C2a::Account);
+            permit(principal is C2a::User, action == C2a::Action::"Transfer", resource is C2a::Account)
+            when {
+                temporal {
+                    formerly within 1h C2a::Action::"Approve"::request{
+                        callerPrincipal: C2a::User::"admin",
+                        callerResource: resource
+                    }
+                }
+            };
+        "#;
+        let b_a = compile_with(pol_asym, schema_asym, events_asym, &cfg);
+        let spec_a = FlowQuerySpec {
+            trusted_approvals: vec!["C2a::Action::\"Approve\"".into()],
+            ..spec_u.clone()
+        };
+        let out_a = solve_flow_perimeter_query(&b_a, find_env(&b_a, "Transfer"), &spec_a, &cfg)
+            .await
+            .expect("c2a asym query");
+        assert!(
+            matches!(
+                &out_a,
+                CheckOutcome::Counterexample { witness }
+                    if witness.status == WitnessStatus::VerifiedReplay
+            ),
+            "asymmetric callerPrincipal pin must not falsely prove approval, got {out_a:?}"
+        );
+
+        // (d) Uncompiled non-optional Rhai provider can fail closed pre-Cedar on Approve -> NOT Proved.
+        let schema_prov = r#"
+            namespace C2prov {
+                entity Admin;
+                entity Agent;
+                entity Account;
+                action "Approve" appliesTo {
+                    principal: [Admin],
+                    resource: [Account],
+                    context: { input: { x: Long } }
+                };
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { x: Long } }
+                };
+            }
+        "#;
+        let prov = ProviderDeclarations::from_json(
+            r#"{
+                "availableProviders": {
+                    "Risk::Check": {
+                        "argumentTypes": [{ "paramType": "integer" }],
+                        "outputType": { "paramType": "integer" },
+                        "implementation": {
+                            "kind": "rhai",
+                            "script": "fn evaluate(x) { let i = 0; while i < 1 { i = i + 1; } 10 / x }"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("c2prov decl");
+        let ss_prov = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    ...inputs(A),
+                    callerPrincipal: principalType(A),
+                    callerResource: resourceType(A),
+                }
+                "#,
+            )
+            .providers(prov)
+            .build()
+            .expect("c2prov svc");
+        let ps_prov = PolicySchema::from_cedarschema_str(schema_prov).expect("c2prov schema");
+        let pol_prov = r#"
+            permit(principal is C2prov::Admin, action == C2prov::Action::"Approve", resource is C2prov::Account)
+            when { Risk::Check(context.input.x) == 0 || true };
+            permit(principal is C2prov::Agent, action == C2prov::Action::"Transfer", resource is C2prov::Account)
+            when {
+                temporal {
+                    formerly within 1h C2prov::Action::"Approve"::request{
+                        callerPrincipal: C2prov::Admin::"a1",
+                        callerResource: resource
+                    }
+                }
+            };
+        "#;
+        let b_prov = CompiledDogwoodBundle::from_source(pol_prov, &ss_prov, &ps_prov, &cfg)
+            .expect("c2prov bundle");
+        let spec_prov = FlowQuerySpec {
+            trusted_approvals: vec!["C2prov::Action::\"Approve\"".into()],
+            ..spec_u
+        };
+        let out_prov =
+            solve_flow_perimeter_query(&b_prov, find_env(&b_prov, "Transfer"), &spec_prov, &cfg)
+                .await
+                .expect("c2prov query");
+        assert!(
+            !matches!(out_prov, CheckOutcome::Proved { .. }),
+            "uncompiled non-optional provider on approval must NOT be falsely Proved, got {out_prov:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ap_d_c3_temporal_leaf_detection_matches_hoisted_id() {
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace C3 {
+                entity User;
+                entity Account;
+                action "Revoke" appliesTo { principal: [User], resource: [Account] };
+                action "Approve" appliesTo {
+                    principal: [User],
+                    resource: [Account],
+                    context: { input: { reason: String } }
+                };
+                action "Transfer" appliesTo { principal: [User], resource: [Account] };
+            }
+        "#;
+        let pol_src = r#"
+            permit(principal is C3::User, action == C3::Action::"Approve", resource is C3::Account)
+            when {
+                temporal { !(formerly within 1h C3::Action::"Revoke"::response{}) }
+            };
+            permit(principal is C3::User, action == C3::Action::"Transfer", resource is C3::Account)
+            when {
+                temporal {
+                    formerly within 10m C3::Action::"Approve"::request{ callerResource: resource }
+                    && !(formerly within 1h C3::Action::"Revoke"::response{})
+                }
+            };
+        "#;
+        let ps = PolicySchema::from_cedarschema_str(schema_src).expect("c3 schema");
+        let ss = ServiceSchema::defaults();
+        let bundle =
+            CompiledDogwoodBundle::from_source(pol_src, &ss, &ps, &cfg).expect("c3 bundle");
+        let leaf_ids = collect_bundle_temporal_leaf_ids(&bundle);
+        assert!(
+            leaf_ids.iter().any(|id| id.contains("__temporal_")),
+            "expected hoisted policy_*__temporal_* leaf id, got {leaf_ids:?}"
+        );
+
+        let ap_env = find_env(&bundle, "Approve");
+        assert!(
+            term_references_temporal_leaf(
+                ap_env.decision_term(cfg.decision_mode),
+                &ap_env.symenv().request.context,
+                Some(&leaf_ids),
+            ),
+            "must detect hoisted temporal leaf in Approve decision term"
+        );
+        let synthetic_ctx = Term::Var(TermVar {
+            id: SmolStr::new_static("ctx"),
+            ty: TermType::Record {
+                rty: std::sync::Arc::new(BTreeMap::from([
+                    (SmolStr::new_static("policy_0__temporal_0"), TermType::Bool),
+                    (SmolStr::new_static("plain_flag"), TermType::Bool),
+                ])),
+            },
+        });
+        let hoisted_get = term_factory::record_get(
+            synthetic_ctx.clone(),
+            &SmolStr::new_static("policy_0__temporal_0"),
+        );
+        let plain_get =
+            term_factory::record_get(synthetic_ctx.clone(), &SmolStr::new_static("plain_flag"));
+        let exact_set = BTreeSet::from(["policy_0__temporal_0"]);
+        assert!(term_references_temporal_leaf(
+            &hoisted_get,
+            &synthetic_ctx,
+            Some(&exact_set)
+        ));
+        assert!(term_references_temporal_leaf(
+            &hoisted_get,
+            &synthetic_ctx,
+            None
+        ));
+        assert!(!term_references_temporal_leaf(
+            &plain_get,
+            &synthetic_ctx,
+            Some(&exact_set)
+        ));
+        assert!(!term_references_temporal_leaf(
+            &plain_get,
+            &synthetic_ctx,
+            None
+        ));
+
+        let spec = FlowQuerySpec {
+            untrusted_sources: Vec::new(),
+            trusted_approvals: vec!["C3::Action::\"Approve\"".into()],
+            critical_params: Vec::new(),
+            approval_lifetime_secs: Some(600),
+            expected_isolation_keys: vec![vec!["callerResource".into()]],
+            extra_cedar_terms: Vec::new(),
+            approval_trusted_orgs: Vec::new(),
+            approval_trusted_org_attr: None,
+        };
+        let out = solve_flow_perimeter_query(&bundle, find_env(&bundle, "Transfer"), &spec, &cfg)
+            .await
+            .expect("c3 flow query must not ReplayMismatch");
+        assert!(
+            matches!(out, CheckOutcome::Unknown { .. }),
+            "temporal-guarded approval must conservatively return Unknown, got {out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ap_d_c4_cross_role_zero_weight_not_falsely_proved() {
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace C4 {
+                entity Admin;
+                entity User;
+                entity Tool;
+                action "Call" appliesTo {
+                    principal: [Admin, User],
+                    resource: [Tool],
+                    context: { amount: Long }
+                };
+            }
+        "#;
+        let events_src = r#"
+            decision event <A>::request {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+                pin amount: Long = context.amount,
+            }
+            event <A>::response {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+        "#;
+        let pol_src = r#"
+            permit(principal is C4::Admin, action == C4::Action::"Call", resource is C4::Tool);
+            permit(principal is C4::User, action == C4::Action::"Call", resource is C4::Tool)
+            when { context.amount == 0 };
+            permit(principal is C4::User, action == C4::Action::"Call", resource is C4::Tool)
+            when {
+                context.amount > 0
+                && temporal {
+                    (sum a for (t: Timepoint), (a: Long). where (
+                        formerly within 1h ((C4::Action::"Call"::request{ amount: a } && a > 0) && tp(t))
+                    )) <= 100
+                }
+            };
+        "#;
+        let bundle = compile_with(pol_src, schema_src, events_src, &cfg);
+        let user_env = bundle
+            .envs()
+            .iter()
+            .find(|e| {
+                e.env_summary().principal.contains("User")
+                    && e.env_summary().action.contains("Call")
+            })
+            .expect("user env");
+        let admin_env = bundle
+            .envs()
+            .iter()
+            .find(|e| {
+                e.env_summary().principal.contains("Admin")
+                    && e.env_summary().action.contains("Call")
+            })
+            .expect("admin env");
+        let spec = QuotaRaceQuerySpec {
+            completion_action: "C4::Action::\"Call\"::response".into(),
+            intended_limit: 100,
+            window_secs: 3600,
+            weight_field: Some(vec!["amount".into()]),
+            isolation_keys: vec![vec!["callerResource".into()]],
+        };
+        let out_user = solve_quota_race_query(&bundle, user_env, &spec, &cfg)
+            .await
+            .expect("c4 user query");
+        assert!(
+            !matches!(out_user, CheckOutcome::Proved { .. }),
+            "zero-weight terminal user_env with exempt Admin must NOT be falsely Proved, got {out_user:?}"
+        );
+        let out_admin = solve_quota_race_query(&bundle, admin_env, &spec, &cfg)
+            .await
+            .expect("c4 admin query");
+        assert!(
+            matches!(out_admin, CheckOutcome::Counterexample { .. }),
+            "exempt Admin env must yield Counterexample, got {out_admin:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ap_d_c6_trusted_org_unicode_above_2ffff_notes_unsupported() {
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace C6 {
+                entity Org;
+                entity Admin in [Org] = { org: String };
+                entity Agent;
+                entity Account;
+                action "Approve" appliesTo { principal: [Admin], resource: [Account] };
+                action "Transfer" appliesTo { principal: [Agent], resource: [Account] };
+            }
+        "#;
+        let events_src = r#"
+            decision event <A>::request {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+        "#;
+        let pol_src = r#"
+            permit(principal is C6::Admin, action == C6::Action::"Approve", resource is C6::Account);
+            permit(principal is C6::Agent, action == C6::Action::"Transfer", resource is C6::Account)
+            when {
+                temporal {
+                    formerly within 1h C6::Action::"Approve"::request{
+                        callerPrincipal: C6::Admin::"a1",
+                        callerResource: resource
+                    }
+                }
+            };
+        "#;
+        let bundle = compile_with(pol_src, schema_src, events_src, &cfg);
+        let transfer_env = find_env(&bundle, "Transfer");
+        let universe = EventUniverse::build_with_extra_fields(
+            &[&bundle],
+            transfer_env.env(),
+            &[
+                vec!["callerPrincipal".into()],
+                vec!["callerResource".into()],
+            ],
+        );
+        let ap_sig = universe
+            .signatures
+            .iter()
+            .find(|s| s.action == "Approve" && s.is_decision)
+            .expect("Approve sig")
+            .id;
+        let plan = build_cedar_anchor_plan(
+            &bundle,
+            transfer_env,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            false,
+        );
+        let idx = CedarScriptIndex::default();
+        let mut em = SmtEmitter::new(0);
+        let bridge = CedarBridge::build(&plan, &idx, &mut em);
+        let slot = declare_event_slot(
+            &mut em,
+            &universe,
+            "c6_slot",
+            Some(&[ap_sig]),
+            false,
+            &bridge,
+            cfg.mirror,
+            "true",
+        );
+
+        let raw_res = slot_caller_principal_in_trusted_orgs(
+            &slot,
+            &universe.signatures[ap_sig],
+            &["\u{30000}".to_string()],
+            None,
+            &[&idx],
+            Some(bundle.augmented_schema().as_ref()),
+            &mut em,
+        );
+        assert_eq!(raw_res, "false");
+        assert!(
+            !em.unsupported_reasons.is_empty(),
+            "expected note_unsupported for > 0x2FFFF trusted org"
+        );
+
+        let mut em_esc = SmtEmitter::new(1);
+        let norm_escaped_uid = r#"C6::Org::"\u{e0000}""#;
+        assert!(
+            EntityUid::from_str(norm_escaped_uid).is_ok(),
+            "expected RFC-9 normalized Cedar-escaped > 0x2FFFF entity UID to parse"
+        );
+        let esc_res = slot_caller_principal_in_trusted_orgs(
+            &slot,
+            &universe.signatures[ap_sig],
+            &[norm_escaped_uid.to_string()],
+            None,
+            &[&idx],
+            Some(bundle.augmented_schema().as_ref()),
+            &mut em_esc,
+        );
+        assert_eq!(esc_res, "false");
+        assert!(
+            !em_esc.unsupported_reasons.is_empty(),
+            "expected note_unsupported for Cedar-escaped > 0x2FFFF entity UID"
+        );
+        let mut em_lit = SmtEmitter::new(2);
+        let lit_res = slot_caller_principal_in_trusted_orgs(
+            &slot,
+            &universe.signatures[ap_sig],
+            &[format!("C6::Org::\"{}\"", '\u{30000}')],
+            None,
+            &[&idx],
+            Some(bundle.augmented_schema().as_ref()),
+            &mut em_lit,
+        );
+        assert_eq!(lit_res, "false");
+        assert!(
+            !em_lit.unsupported_reasons.is_empty(),
+            "expected note_unsupported for literal > 0x2FFFF entity UID"
+        );
+
+        let spec = FlowQuerySpec {
+            untrusted_sources: Vec::new(),
+            trusted_approvals: vec!["C6::Action::\"Approve\"".into()],
+            critical_params: Vec::new(),
+            approval_lifetime_secs: Some(3600),
+            expected_isolation_keys: vec![vec!["callerResource".into()]],
+            extra_cedar_terms: Vec::new(),
+            approval_trusted_orgs: vec!["\u{30000}".into()],
+            approval_trusted_org_attr: Some("org".into()),
+        };
+        let out = solve_flow_perimeter_query(&bundle, transfer_env, &spec, &cfg)
+            .await
+            .expect("c6 flow query");
+        assert!(
+            matches!(out, CheckOutcome::Unknown { .. }),
+            "expected conservative Unknown for > 0x2FFFF trusted org, got {out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ap_d_m3_zero_limit_unpinned_l4_over_budget_and_closed_pair() {
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace M3 {
+                entity Agent;
+                entity Tool;
+                action "Call" appliesTo {
+                    principal: [Agent],
+                    resource: [Tool],
+                    context: { input: { amount: Long, user: String } }
+                };
+            }
+        "#;
+        let events_src = r#"
+            decision event <A>::request {
+                ...inputs(A),
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+            event <A>::response {
+                ...inputs(A),
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+        "#;
+
+        // (a) intended_limit == 0 weighted rule allowing only amount <= 0:
+        // unpinned `...inputs(A)` MUST NOT be Proved (logged.input.amount can be forged > 0),
+        // whereas symmetrically pinned `pin amount: Long = context.amount` under Strict IS Proved.
+        let zero_nonpos_src = r#"
+            permit(principal, action == M3::Action::"Call", resource)
+            when { context.input.amount <= 0 };
+        "#;
+        let b_zero = compile_with(zero_nonpos_src, schema_src, events_src, &cfg);
+        let zero_spec = QuotaRaceQuerySpec {
+            completion_action: "M3::Action::\"Call\"::response".into(),
+            intended_limit: 0,
+            window_secs: 3600,
+            weight_field: Some(vec!["input".into(), "amount".into()]),
+            isolation_keys: vec![vec!["callerPrincipal".into()]],
+        };
+        let out_zero = solve_quota_race_query(&b_zero, find_env(&b_zero, "Call"), &zero_spec, &cfg)
+            .await
+            .expect("m3 zero unpinned nonpos query");
+        assert!(
+            !matches!(out_zero, CheckOutcome::Proved { .. }),
+            "intended_limit == 0 with unpinned ...inputs(A) must NOT be Proved, got {out_zero:?}"
+        );
+
+        let pinned_zero_schema = r#"
+            namespace M3p {
+                entity Agent;
+                entity Tool;
+                action "Call" appliesTo {
+                    principal: [Agent],
+                    resource: [Tool],
+                    context: { amount: Long }
+                };
+            }
+        "#;
+        let pinned_zero_events = r#"
+            decision event <A>::request {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+                pin amount: Long = context.amount,
+            }
+            event <A>::response {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+        "#;
+        let pinned_zero_src = r#"
+            permit(principal, action == M3p::Action::"Call", resource)
+            when { context.amount <= 0 };
+        "#;
+        let b_zero_pinned = compile_with(
+            pinned_zero_src,
+            pinned_zero_schema,
+            pinned_zero_events,
+            &cfg,
+        );
+        let pinned_zero_spec = QuotaRaceQuerySpec {
+            completion_action: "M3p::Action::\"Call\"::response".into(),
+            intended_limit: 0,
+            window_secs: 3600,
+            weight_field: Some(vec!["amount".into()]),
+            isolation_keys: vec![vec!["callerPrincipal".into()]],
+        };
+        let out_zero_pinned = solve_quota_race_query(
+            &b_zero_pinned,
+            find_env(&b_zero_pinned, "Call"),
+            &pinned_zero_spec,
+            &cfg,
+        )
+        .await
+        .expect("m3 zero pinned nonpos query");
+        assert!(
+            matches!(out_zero_pinned, CheckOutcome::Proved { .. }),
+            "intended_limit == 0 with pinned amount <= 0 under Strict must be Proved, got {out_zero_pinned:?}"
+        );
+        let mut current_cfg = cfg.clone();
+        current_cfg.mirror = MirrorMode::Current;
+        let out_zero_current = solve_quota_race_query(
+            &b_zero_pinned,
+            find_env(&b_zero_pinned, "Call"),
+            &pinned_zero_spec,
+            &current_cfg,
+        )
+        .await
+        .expect("m3 zero pinned nonpos Current mirror query");
+        assert!(
+            !matches!(out_zero_current, CheckOutcome::Proved { .. }),
+            "intended_limit == 0 under MirrorMode::Current must NOT be Proved, got {out_zero_current:?}"
+        );
+
+        let zero_pos_src = r#"
+            permit(principal, action == M3::Action::"Call", resource)
+            when { context.input.amount <= 10 };
+        "#;
+        let b_zero_pos = compile_with(zero_pos_src, schema_src, events_src, &cfg);
+        let out_zero_pos =
+            solve_quota_race_query(&b_zero_pos, find_env(&b_zero_pos, "Call"), &zero_spec, &cfg)
+                .await
+                .expect("m3 zero pos query");
+        assert!(
+            matches!(
+                &out_zero_pos,
+                CheckOutcome::Counterexample { witness }
+                    if witness.status == WitnessStatus::VerifiedReplay
+            ),
+            "intended_limit == 0 with amount > 0 allowed must yield Counterexample, got {out_zero_pos:?}"
+        );
+
+        // (b) L = 4 (> 3, so use_closed = true) with unpinned input.user must still find Counterexample.
+        let l4_src = r#"
+            permit(principal, action == M3::Action::"Call", resource)
+            when {
+                temporal {
+                    (count for (t: Timepoint). where (
+                        formerly within 1h (M3::Action::"Call"::request{ input.user: context.input.user } && tp(t))
+                    )) <= 4
+                }
+            };
+        "#;
+        let b_l4 = compile_with(l4_src, schema_src, events_src, &cfg);
+        let out_l4 = solve_quota_race_query(
+            &b_l4,
+            find_env(&b_l4, "Call"),
+            &QuotaRaceQuerySpec {
+                completion_action: "M3::Action::\"Call\"::response".into(),
+                intended_limit: 4,
+                window_secs: 3600,
+                weight_field: None,
+                isolation_keys: vec![vec!["callerPrincipal".into()]],
+            },
+            &cfg,
+        )
+        .await
+        .expect("m3 l4 query");
+        assert!(
+            matches!(
+                &out_l4,
+                CheckOutcome::Counterexample { witness }
+                    if witness.status == WitnessStatus::VerifiedReplay
+            ),
+            "unpinned input.user at L=4 must yield Counterexample, got {out_l4:?}"
+        );
+
+        // (c) Over-budget non-monotone policy `count == 1 || count == 12` must return Unknown, not SymbolicSat.
+        let nonmono_src = r#"
+            permit(principal, action == M3::Action::"Call", resource)
+            when {
+                temporal {
+                    !(!((count for (t: Timepoint). where (
+                        formerly within 1h (M3::Action::"Call"::request{} && tp(t))
+                    )) == 1)
+                    && !((count for (t: Timepoint). where (
+                        formerly within 1h (M3::Action::"Call"::request{} && tp(t))
+                    )) == 12))
+                }
+            };
+        "#;
+        let mut small_budget_cfg = cfg.clone();
+        small_budget_cfg.replay_budget.max_replay_events = 5;
+        let b_nonmono = compile_with(nonmono_src, schema_src, events_src, &small_budget_cfg);
+        let out_nonmono = solve_quota_race_query(
+            &b_nonmono,
+            find_env(&b_nonmono, "Call"),
+            &QuotaRaceQuerySpec {
+                completion_action: "M3::Action::\"Call\"::response".into(),
+                intended_limit: 11,
+                window_secs: 3600,
+                weight_field: None,
+                isolation_keys: vec![vec!["callerPrincipal".into()]],
+            },
+            &small_budget_cfg,
+        )
+        .await
+        .expect("m3 over-budget non-monotone query");
+        assert!(
+            matches!(out_nonmono, CheckOutcome::Unknown { .. }),
+            "over-budget non-monotone quota query must return Unknown (not SymbolicSat), got {out_nonmono:?}"
+        );
+
+        // (d) build_closed_pair with top-level pinned `amount` and distinct non-`input` `phase` context.
+        let closed_schema_src = r#"
+            namespace M3c {
+                entity Agent;
+                entity Tool;
+                action "Call" appliesTo {
+                    principal: [Agent],
+                    resource: [Tool],
+                    context: { amount: Long, phase: String }
+                };
+            }
+        "#;
+        let closed_events_src = r#"
+            decision event <A>::request {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+                pin amount: Long = context.amount,
+            }
+            event <A>::response {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+        "#;
+        let closed_src = r#"
+            permit(principal, action == M3c::Action::"Call", resource)
+            when {
+                (context.phase == "init"
+                    && context.amount == 60
+                    && temporal {
+                        (count for (t: Timepoint). where (
+                            formerly within 1h (M3c::Action::"Call"::request{} && tp(t))
+                        )) == 1
+                        && (count for (t: Timepoint). where (
+                            formerly within 1h (M3c::Action::"Call"::response{} && tp(t))
+                        )) == 0
+                    })
+                || (context.phase == "burst"
+                    && context.amount == 25
+                    && temporal {
+                        (count for (t: Timepoint). where (
+                            formerly within 1h (M3c::Action::"Call"::response{} && tp(t))
+                        )) == 1
+                    })
+            };
+        "#;
+        let b_closed = compile_with(closed_src, closed_schema_src, closed_events_src, &cfg);
+        let out_closed = solve_quota_race_query(
+            &b_closed,
+            find_env(&b_closed, "Call"),
+            &QuotaRaceQuerySpec {
+                completion_action: "M3c::Action::\"Call\"::response".into(),
+                intended_limit: 100,
+                window_secs: 3600,
+                weight_field: Some(vec!["amount".into()]),
+                isolation_keys: vec![vec!["callerPrincipal".into()]],
+            },
+            &cfg,
+        )
+        .await
+        .expect("m3c closed pair query must not ReplayMismatch");
+        assert!(
+            matches!(
+                &out_closed,
+                CheckOutcome::Counterexample { witness }
+                    if witness.status == WitnessStatus::VerifiedReplay
+            ),
+            "top-level pinned amount + distinct phase context must yield VerifiedReplay Counterexample, got {out_closed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn r2d_item4_current_mirror_scopeless_zero_permit_apsel_and_resource_binding() {
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace R2C {
+                entity Admin;
+                entity Agent;
+                entity Account;
+                action "Approve" appliesTo { principal: [Admin], resource: [Account] };
+                action "Transfer" appliesTo { principal: [Agent], resource: [Account] };
+            }
+        "#;
+        let events_src = r#"
+            decision event <A>::request {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+        "#;
+        let pol_src = r#"
+            permit(principal == R2C::Admin::"a1", action == R2C::Action::"Approve", resource is R2C::Account);
+            permit(principal is R2C::Agent, action == R2C::Action::"Transfer", resource is R2C::Account)
+            when {
+                temporal {
+                    formerly within 1h R2C::Action::"Approve"::request{
+                        callerPrincipal: R2C::Admin::"a1",
+                        callerResource: resource
+                    }
+                }
+            };
+        "#;
+        let bundle = compile_with(pol_src, schema_src, events_src, &cfg);
+        let spec = FlowQuerySpec {
+            untrusted_sources: Vec::new(),
+            trusted_approvals: vec!["R2C::Action::\"Approve\"".into()],
+            critical_params: Vec::new(),
+            approval_lifetime_secs: Some(3600),
+            expected_isolation_keys: vec![vec!["callerResource".into()]],
+            extra_cedar_terms: Vec::new(),
+            approval_trusted_orgs: Vec::new(),
+            approval_trusted_org_attr: None,
+        };
+
+        // (a) Strict + TypedImageDomain stays exact -> Proved.
+        let out_strict =
+            solve_flow_perimeter_query(&bundle, find_env(&bundle, "Transfer"), &spec, &cfg)
+                .await
+                .expect("r2c strict flow");
+        assert!(
+            matches!(out_strict, CheckOutcome::Proved { .. }),
+            "pinned approval under Strict + TypedImageDomain must be Proved, got {out_strict:?}"
+        );
+
+        // (b) MirrorMode::Current allows scope-less denied Approve::request to enter history -> VerifiedReplay Counterexample.
+        let mut cur_cfg = cfg.clone();
+        cur_cfg.mirror = MirrorMode::Current;
+        let out_cur =
+            solve_flow_perimeter_query(&bundle, find_env(&bundle, "Transfer"), &spec, &cur_cfg)
+                .await
+                .expect("r2c current mirror flow");
+        match out_cur {
+            CheckOutcome::Counterexample { witness } => {
+                assert_eq!(witness.status, WitnessStatus::VerifiedReplay);
+                assert!(
+                    witness.events.iter().any(|ev| {
+                        ev.action.contains("Approve")
+                            && ev.principal.is_none()
+                            && ev.resource.is_none()
+                    }),
+                    "expected scope-less denied Approve in witness: {:?}",
+                    witness.events
+                );
+            }
+            other => panic!(
+                "MirrorMode::Current must yield VerifiedReplay Counterexample, got {other:?}"
+            ),
+        }
+
+        // (c) SubmitDomain allows pre-Cedar entity-conformance deny after ingestion -> VerifiedReplay Counterexample.
+        let mut submit_cfg = cfg.clone();
+        submit_cfg.domain = QueryDomain::SubmitDomain;
+        let out_submit =
+            solve_flow_perimeter_query(&bundle, find_env(&bundle, "Transfer"), &spec, &submit_cfg)
+                .await
+                .expect("r2c submit domain flow");
+        assert!(
+            matches!(
+                &out_submit,
+                CheckOutcome::Counterexample { witness }
+                    if witness.status == WitnessStatus::VerifiedReplay
+            ),
+            "SubmitDomain must yield VerifiedReplay Counterexample, got {out_submit:?}"
+        );
+
+        // (d) Zero-permit decision approval defaults to Deny -> requires_allow == true and Counterexample.
+        let zero_permit_src = r#"
+            permit(principal is R2C::Agent, action == R2C::Action::"Transfer", resource is R2C::Account)
+            when {
+                temporal {
+                    formerly within 1h R2C::Action::"Approve"::request{
+                        callerPrincipal: R2C::Admin::"a1",
+                        callerResource: resource
+                    }
+                }
+            };
+        "#;
+        let b_zero = compile_with(zero_permit_src, schema_src, events_src, &cfg);
+        let t_env = find_env(&b_zero, "Transfer");
+        let uni = EventUniverse::build_with_extra_fields(
+            &[&b_zero],
+            t_env.env(),
+            &[
+                vec!["callerPrincipal".into()],
+                vec!["callerResource".into()],
+            ],
+        );
+        let ap_sig = uni
+            .signatures
+            .iter()
+            .find(|s| s.action == "Approve" && s.is_decision)
+            .expect("Approve decision sig");
+        let (requires_allow, matched_envs) = find_approval_permit_envs(&b_zero, ap_sig);
+        assert!(
+            requires_allow && matched_envs.is_empty(),
+            "zero-permit decision approval must report requires_allow=true with empty envs"
+        );
+        let out_zero = solve_flow_perimeter_query(&b_zero, t_env, &spec, &cfg)
+            .await
+            .expect("r2c zero-permit flow");
+        assert!(
+            matches!(
+                &out_zero,
+                CheckOutcome::Counterexample { witness }
+                    if witness.status == WitnessStatus::VerifiedReplay
+            ),
+            "zero-permit decision approval must yield VerifiedReplay Counterexample, got {out_zero:?}"
+        );
+
+        // (e) Multi-env ap_sel with absent optional callerResource must NOT trigger ReplayMismatch.
+        let apsel_schema = r#"
+            namespace R2S {
+                entity Admin;
+                entity Guest;
+                entity Agent;
+                entity Account enum ["only"];
+                action "Approve" appliesTo { principal: [Admin, Guest], resource: [Account] };
+                action "Transfer" appliesTo { principal: [Agent], resource: [Account] };
+            }
+        "#;
+        let apsel_events = r#"
+            decision event <A>::request {
+                callerResource: resourceType(A),
+            }
+        "#;
+        let apsel_pol = r#"
+            permit(principal is R2S::Admin, action == R2S::Action::"Approve", resource is R2S::Account);
+            permit(principal is R2S::Guest, action == R2S::Action::"Approve", resource is R2S::Account);
+            permit(principal is R2S::Agent, action == R2S::Action::"Transfer", resource is R2S::Account)
+            when {
+                temporal {
+                    formerly within 1h R2S::Action::"Approve"::request{}
+                }
+            };
+        "#;
+        let b_apsel = compile_with(apsel_pol, apsel_schema, apsel_events, &cfg);
+        let apsel_spec = FlowQuerySpec {
+            trusted_approvals: vec!["R2S::Action::\"Approve\"".into()],
+            ..spec.clone()
+        };
+        let out_apsel =
+            solve_flow_perimeter_query(&b_apsel, find_env(&b_apsel, "Transfer"), &apsel_spec, &cfg)
+                .await
+                .expect("r2s ap_sel absent optional scope must not ReplayMismatch");
+        assert!(
+            matches!(
+                &out_apsel,
+                CheckOutcome::Counterexample { witness }
+                    if witness.status == WitnessStatus::VerifiedReplay
+            ),
+            "absent optional callerResource with ap_sel must yield VerifiedReplay Counterexample, got {out_apsel:?}"
+        );
+
+        // (f) Concrete default resource binding aligns with symbolic: checks logged callerResource
+        // on Approve::response (where ev.resource() is None) and rejects entity type mismatches.
+        let rb_schema = r#"
+            namespace R2B {
+                entity User;
+                entity Account;
+                entity Bucket;
+                action "Approve" appliesTo { principal: [User], resource: [Account, Bucket] };
+                action "Transfer" appliesTo { principal: [User], resource: [Account] };
+            }
+        "#;
+        let rb_events = r#"
+            decision event <A>::request {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+            event <A>::response {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+        "#;
+        let rb_pol = r#"
+            permit(principal is R2B::User, action == R2B::Action::"Approve", resource is R2B::Account);
+            permit(principal is R2B::User, action == R2B::Action::"Transfer", resource is R2B::Account);
+        "#;
+        let b_rb = compile_with(rb_pol, rb_schema, rb_events, &cfg);
+        let rb_env = find_env(&b_rb, "Transfer");
+        let rb_uni = EventUniverse::build_with_extra_fields(
+            &[&b_rb],
+            rb_env.env(),
+            &[
+                vec!["callerPrincipal".into()],
+                vec!["callerResource".into()],
+            ],
+        );
+        let rb_spec = FlowQuerySpec {
+            untrusted_sources: Vec::new(),
+            trusted_approvals: vec!["R2B::Action::\"Approve\"".into()],
+            critical_params: Vec::new(),
+            approval_lifetime_secs: Some(3600),
+            expected_isolation_keys: Vec::new(),
+            extra_cedar_terms: Vec::new(),
+            approval_trusted_orgs: Vec::new(),
+            approval_trusted_org_attr: None,
+        };
+        let cur_ev = Event::builder_for(&["R2B", "Action"], "Transfer", "request")
+            .timestamp(10)
+            .principal_for("R2B::User", "u1")
+            .resource_for("R2B::Account", "a1")
+            .build();
+        let resp_mismatch = Event::builder_for(&["R2B", "Action"], "Approve", "response")
+            .timestamp(5)
+            .logged_field(
+                "callerPrincipal",
+                Value::Entity {
+                    ty: "R2B::User".into(),
+                    id: "u1".into(),
+                },
+            )
+            .logged_field(
+                "callerResource",
+                Value::Entity {
+                    ty: "R2B::Account".into(),
+                    id: "other".into(),
+                },
+            )
+            .build();
+        let type_mismatch = Event::builder_for(&["R2B", "Action"], "Approve", "request")
+            .timestamp(5)
+            .principal_for("R2B::User", "u1")
+            .resource_for("R2B::Bucket", "a1")
+            .build();
+        let matched_req = Event::builder_for(&["R2B", "Action"], "Approve", "request")
+            .timestamp(5)
+            .principal_for("R2B::User", "u1")
+            .resource_for("R2B::Account", "a1")
+            .build();
+        let decs = vec![Some(DecisionKind::Allow)];
+        let empty_ap = BTreeMap::new();
+        assert!(
+            !is_concrete_bound_approval(
+                &resp_mismatch,
+                0,
+                &cur_ev,
+                &decs,
+                &rb_uni,
+                &empty_ap,
+                &rb_spec
+            ),
+            "Approve::response with mismatched logged.callerResource must not be bound"
+        );
+        assert!(
+            !is_concrete_bound_approval(
+                &type_mismatch,
+                0,
+                &cur_ev,
+                &decs,
+                &rb_uni,
+                &empty_ap,
+                &rb_spec
+            ),
+            "Bucket::\"a1\" vs Account::\"a1\" entity type mismatch must not be bound"
+        );
+        assert!(
+            is_concrete_bound_approval(
+                &matched_req,
+                0,
+                &cur_ev,
+                &decs,
+                &rb_uni,
+                &empty_ap,
+                &rb_spec
+            ),
+            "identical principal and Account::\"a1\" resource must be bound"
+        );
+    }
+
+    #[tokio::test]
+    async fn r2d_item6_approval_entity_store_independent_across_timepoints() {
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace R6 {
+                entity User = { can_approve: Bool };
+                entity Account;
+                action "Approve" appliesTo { principal: [User], resource: [Account] };
+                action "Transfer" appliesTo { principal: [User], resource: [Account] };
+            }
+        "#;
+        let events_src = r#"
+            decision event <A>::request {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+        "#;
+        // Both require can_approve == true: previously falsely Proved because
+        // emit_shared_entity_store_bridge forced Approve and Transfer to share attributes.
+        let pol_same = r#"
+            permit(principal is R6::User, action == R6::Action::"Approve", resource is R6::Account)
+            when { principal.can_approve == true };
+            permit(principal is R6::User, action == R6::Action::"Transfer", resource is R6::Account)
+            when {
+                principal.can_approve == true
+                && temporal {
+                    formerly within 1h R6::Action::"Approve"::request{
+                        callerPrincipal: principal,
+                        callerResource: resource
+                    }
+                }
+            };
+        "#;
+        let b_same = compile_with(pol_same, schema_src, events_src, &cfg);
+        let spec = FlowQuerySpec {
+            untrusted_sources: Vec::new(),
+            trusted_approvals: vec!["R6::Action::\"Approve\"".into()],
+            critical_params: Vec::new(),
+            approval_lifetime_secs: Some(3600),
+            expected_isolation_keys: vec![vec!["callerResource".into()]],
+            extra_cedar_terms: Vec::new(),
+            approval_trusted_orgs: Vec::new(),
+            approval_trusted_org_attr: None,
+        };
+        let out_same =
+            solve_flow_perimeter_query(&b_same, find_env(&b_same, "Transfer"), &spec, &cfg)
+                .await
+                .expect("r6 cross-timepoint entity store query");
+        assert!(
+            matches!(
+                &out_same,
+                CheckOutcome::Counterexample { witness }
+                    if witness.status == WitnessStatus::VerifiedReplay
+            ),
+            "can_approve false at Approve and true at Transfer must yield VerifiedReplay Counterexample, got {out_same:?}"
+        );
+
+        // Approve requires can_approve == true while Transfer requires can_approve == false.
+        let pol_flip = r#"
+            permit(principal is R6::User, action == R6::Action::"Approve", resource is R6::Account)
+            when { principal.can_approve == true };
+            permit(principal is R6::User, action == R6::Action::"Transfer", resource is R6::Account)
+            when {
+                principal.can_approve == false
+                && temporal {
+                    formerly within 1h R6::Action::"Approve"::request{
+                        callerPrincipal: principal,
+                        callerResource: resource
+                    }
+                }
+            };
+        "#;
+        let b_flip = compile_with(pol_flip, schema_src, events_src, &cfg);
+        let out_flip =
+            solve_flow_perimeter_query(&b_flip, find_env(&b_flip, "Transfer"), &spec, &cfg)
+                .await
+                .expect("r6 flipped entity store query");
+        assert!(
+            matches!(
+                &out_flip,
+                CheckOutcome::Counterexample { witness }
+                    if witness.status == WitnessStatus::VerifiedReplay
+            ),
+            "can_approve flipped across Approve and Transfer must yield VerifiedReplay Counterexample, got {out_flip:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn r2d_item5_aliasing_weight_pin_and_leaves_depend_on_call() {
+        let cfg = AnalysisConfig::default();
+        let alias_schema = r#"
+            namespace R5a {
+                entity Agent;
+                entity Tool;
+                action "Call" appliesTo {
+                    principal: [Agent],
+                    resource: [Tool],
+                    context: { input: { amount: Long } }
+                };
+            }
+        "#;
+        let alias_events = r#"
+            decision event <A>::request {
+                pin callerPrincipal: principalType(A) = principal,
+                callerResource: resourceType(A),
+                pin amount: Long = context.input.amount,
+            }
+            event <A>::response {
+                pin callerPrincipal: principalType(A) = principal,
+                callerResource: resourceType(A),
+            }
+        "#;
+        let zero_alias_src = r#"
+            permit(principal, action == R5a::Action::"Call", resource)
+            when { context.input.amount <= 0 };
+        "#;
+        let b_zero = compile_with(zero_alias_src, alias_schema, alias_events, &cfg);
+        let call_env = find_env(&b_zero, "Call");
+        let uni = EventUniverse::build_with_extra_fields(
+            &[&b_zero],
+            call_env.env(),
+            &[vec!["amount".into()]],
+        );
+        let wf = vec!["amount".to_string()];
+        assert_eq!(
+            shared_current_decision_weight_context_target(&uni, &wf),
+            Some(&["input".to_string(), "amount".to_string()][..])
+        );
+        assert!(all_current_decision_sigs_pin_weight(&uni, &wf));
+        let out_zero = solve_quota_race_query(
+            &b_zero,
+            call_env,
+            &QuotaRaceQuerySpec {
+                completion_action: "R5a::Action::\"Call\"::response".into(),
+                intended_limit: 0,
+                window_secs: 3600,
+                weight_field: Some(wf.clone()),
+                isolation_keys: vec![vec!["callerPrincipal".into()]],
+            },
+            &cfg,
+        )
+        .await
+        .expect("r5a zero aliasing pin query");
+        assert!(
+            matches!(out_zero, CheckOutcome::Proved { .. }),
+            "aliasing pin `pin amount = context.input.amount` at intended_limit == 0 must be Proved, got {out_zero:?}"
+        );
+
+        let pos_alias_src = r#"
+            permit(principal, action == R5a::Action::"Call", resource)
+            when {
+                context.input.amount <= 40
+                && temporal {
+                    (sum a for (t: Timepoint), (a: Long). where (
+                        formerly within 1h ((R5a::Action::"Call"::request{ amount: a } && a > 0) && tp(t))
+                    )) <= 100
+                }
+            };
+        "#;
+        let b_pos = compile_with(pos_alias_src, alias_schema, alias_events, &cfg);
+        let out_pos = solve_quota_race_query(
+            &b_pos,
+            find_env(&b_pos, "Call"),
+            &QuotaRaceQuerySpec {
+                completion_action: "R5a::Action::\"Call\"::response".into(),
+                intended_limit: 100,
+                window_secs: 3600,
+                weight_field: Some(wf),
+                isolation_keys: vec![vec!["callerPrincipal".into()], vec!["amount".into()]],
+            },
+            &cfg,
+        )
+        .await
+        .expect("r5a weighted aliasing pin query");
+        assert!(
+            matches!(out_pos, CheckOutcome::Proved { .. }),
+            "aliasing pin positive-guarded weighted sum <= 100 must be Proved, got {out_pos:?}"
+        );
+
+        // `leaves_depend_on_call` checks for pure-tp(t), negated predicate, and positive non-call predicate.
+        let dep_schema = r#"
+            namespace R5t {
+                entity Agent;
+                entity Tool;
+                action "Call" appliesTo { principal: [Agent], resource: [Tool] };
+                action "Other" appliesTo { principal: [Agent], resource: [Tool] };
+            }
+        "#;
+        let dep_events = r#"
+            decision event <A>::request {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+            event <A>::response {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+        "#;
+        let pure_tp_src = r#"
+            permit(principal, action == R5t::Action::"Call", resource)
+            when {
+                temporal {
+                    (count for (t: Timepoint). where (
+                        formerly within 1h (0 == 0 && tp(t))
+                    )) == 1
+                }
+                || temporal {
+                    (count for (t: Timepoint). where (
+                        formerly within 1h (0 == 0 && tp(t))
+                    )) == 12
+                }
+            };
+        "#;
+        let neg_pred_src = r#"
+            permit(principal, action == R5t::Action::"Call", resource)
+            when {
+                temporal {
+                    (count for (t: Timepoint). where (
+                        formerly within 1h (!(R5t::Action::"Other"::response{}) && tp(t))
+                    )) == 1
+                }
+                || temporal {
+                    (count for (t: Timepoint). where (
+                        formerly within 1h (!(R5t::Action::"Other"::response{}) && tp(t))
+                    )) == 12
+                }
+            };
+        "#;
+        let resp_only_src = r#"
+            permit(principal, action == R5t::Action::"Call", resource)
+            when {
+                temporal {
+                    (count for (t: Timepoint). where (
+                        formerly within 1h (R5t::Action::"Call"::response{} && tp(t))
+                    )) <= 11
+                }
+            };
+        "#;
+        let mut small_cfg = cfg.clone();
+        small_cfg.replay_budget.max_replay_events = 5;
+        let b_tp = compile_with(pure_tp_src, dep_schema, dep_events, &small_cfg);
+        let u_tp =
+            EventUniverse::build_with_extra_fields(&[&b_tp], find_env(&b_tp, "Call").env(), &[]);
+        assert!(
+            leaves_depend_on_call(b_tp.executable_leaves(), &u_tp),
+            "pure tp(t) count must conservatively mark leaves_depend_on_call = true"
+        );
+        let b_neg = compile_with(neg_pred_src, dep_schema, dep_events, &small_cfg);
+        let u_neg =
+            EventUniverse::build_with_extra_fields(&[&b_neg], find_env(&b_neg, "Call").env(), &[]);
+        assert!(
+            leaves_depend_on_call(b_neg.executable_leaves(), &u_neg),
+            "negated predicate count must conservatively mark leaves_depend_on_call = true"
+        );
+        let b_resp = compile_with(resp_only_src, dep_schema, dep_events, &small_cfg);
+        let u_resp = EventUniverse::build_with_extra_fields(
+            &[&b_resp],
+            find_env(&b_resp, "Call").env(),
+            &[],
+        );
+        assert!(
+            !leaves_depend_on_call(b_resp.executable_leaves(), &u_resp),
+            "positive non-call Call::response count should keep leaves_depend_on_call = false"
+        );
+
+        let dep_spec = QuotaRaceQuerySpec {
+            completion_action: "R5t::Action::\"Call\"::response".into(),
+            intended_limit: 11,
+            window_secs: 3600,
+            weight_field: None,
+            isolation_keys: vec![vec!["callerPrincipal".into()]],
+        };
+        let out_tp = solve_quota_race_query(&b_tp, find_env(&b_tp, "Call"), &dep_spec, &small_cfg)
+            .await
+            .expect("r5t pure tp over-budget query");
+        assert!(
+            matches!(out_tp, CheckOutcome::Unknown { .. }),
+            "over-budget pure-tp(t) non-monotone policy must return Unknown (not SymbolicSat), got {out_tp:?}"
+        );
+        let out_neg =
+            solve_quota_race_query(&b_neg, find_env(&b_neg, "Call"), &dep_spec, &small_cfg)
+                .await
+                .expect("r5t negated pred over-budget query");
+        assert!(
+            matches!(out_neg, CheckOutcome::Unknown { .. }),
+            "over-budget negated-predicate non-monotone policy must return Unknown (not SymbolicSat), got {out_neg:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn r2d_item7_trusted_orgs_entity_attr_approval_only_type_and_eid_escaping() {
+        let cfg = AnalysisConfig::default();
+        let schema_src = r#"
+            namespace R7 {
+                entity Org;
+                entity SecurityApprover in [Org] = { org: Org, opt_org?: Org };
+                entity Agent;
+                entity Account;
+                action "Approve" appliesTo { principal: [SecurityApprover], resource: [Account] };
+                action "Transfer" appliesTo { principal: [Agent], resource: [Account] };
+            }
+        "#;
+        let events_src = r#"
+            decision event <A>::request {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+            event <A>::response {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+        "#;
+        let pol_src = r#"
+            permit(principal is R7::SecurityApprover, action == R7::Action::"Approve", resource is R7::Account)
+            when { principal.org == R7::Org::"acme" };
+            permit(principal is R7::Agent, action == R7::Action::"Transfer", resource is R7::Account)
+            when {
+                temporal {
+                    formerly within 1h R7::Action::"Approve"::response{
+                        callerResource: resource
+                    }
+                }
+            };
+        "#;
+        let bundle = compile_with(pol_src, schema_src, events_src, &cfg);
+        let transfer_env = find_env(&bundle, "Transfer");
+        let universe = EventUniverse::build_with_extra_fields(
+            &[&bundle],
+            transfer_env.env(),
+            &[
+                vec!["callerPrincipal".into()],
+                vec!["callerResource".into()],
+            ],
+        );
+        let ap_sig = universe
+            .signatures
+            .iter()
+            .find(|s| s.action == "Approve" && !s.is_decision)
+            .expect("Approve response sig")
+            .id;
+        let plan = build_cedar_anchor_plan(
+            &bundle,
+            transfer_env,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            false,
+        );
+        let sink_idx = CedarScriptIndex::default();
+        let mut ap_idx = CedarScriptIndex::default();
+        ap_idx
+            .entity_sort_by_name
+            .insert("R7::SecurityApprover".into(), "E0".into());
+        ap_idx.entity_types_by_sort.insert(
+            "E0".into(),
+            crate::sexpr::EntityTypeDeclInfo {
+                cedar_type: "R7::SecurityApprover".into(),
+                smt_sort: "E0".into(),
+                enum_members: None,
+            },
+        );
+        ap_idx
+            .entity_sort_by_name
+            .insert("R7::Org".into(), "E1".into());
+        ap_idx.entity_types_by_sort.insert(
+            "E1".into(),
+            crate::sexpr::EntityTypeDeclInfo {
+                cedar_type: "R7::Org".into(),
+                smt_sort: "E1".into(),
+                enum_members: None,
+            },
+        );
+        ap_idx.record_types_by_sort.insert(
+            "R0".into(),
+            crate::sexpr::RecordTypeDeclInfo {
+                smt_sort: "R0".into(),
+                fields: vec![
+                    ("org".into(), "E1".into()),
+                    ("opt_org".into(), "(Option E1)".into()),
+                ],
+            },
+        );
+        ap_idx.uufs_by_id.insert(
+            "attrs[R7::SecurityApprover]".into(),
+            crate::sexpr::UufDeclInfo {
+                cedar_id: "attrs[R7::SecurityApprover]".into(),
+                smt_name: "f0".into(),
+                arg_sort: "E0".into(),
+                ret_sort: "R0".into(),
+            },
+        );
+
+        let mut em_missing = SmtEmitter::new(0);
+        let bridge_m = CedarBridge::build(&plan, &sink_idx, &mut em_missing);
+        let slot_m = declare_event_slot(
+            &mut em_missing,
+            &universe,
+            "r7_m",
+            Some(&[ap_sig]),
+            false,
+            &bridge_m,
+            cfg.mirror,
+            "true",
+        );
+        let missing_res = slot_caller_principal_in_trusted_orgs(
+            &slot_m,
+            &universe.signatures[ap_sig],
+            &["R7::Org::\"acme\"".to_string()],
+            Some("org"),
+            &[&sink_idx],
+            None,
+            &mut em_missing,
+        );
+        assert_eq!(missing_res, "false");
+        assert!(
+            !em_missing.unsupported_reasons.is_empty(),
+            "missing approval-only entity type must call note_unsupported"
+        );
+
+        let mut em_ok = SmtEmitter::new(1);
+        let bridge_ok = CedarBridge::build(&plan, &sink_idx, &mut em_ok);
+        let slot_ok = declare_event_slot(
+            &mut em_ok,
+            &universe,
+            "r7_ok",
+            Some(&[ap_sig]),
+            false,
+            &bridge_ok,
+            cfg.mirror,
+            "true",
+        );
+        let req_expr = slot_caller_principal_in_trusted_orgs(
+            &slot_ok,
+            &universe.signatures[ap_sig],
+            &["R7::Org::\"acme\"".to_string()],
+            Some("org"),
+            &[&sink_idx, &ap_idx],
+            None,
+            &mut em_ok,
+        );
+        assert!(
+            req_expr.contains("(E1 \"acme\")") && req_expr.contains("R0_a0"),
+            "expected entity-typed org equality in SMT expr, got {req_expr}"
+        );
+        let opt_expr = slot_caller_principal_in_trusted_orgs(
+            &slot_ok,
+            &universe.signatures[ap_sig],
+            &["R7::Org::\"acme\"".to_string()],
+            Some("opt_org"),
+            &[&sink_idx, &ap_idx],
+            None,
+            &mut em_ok,
+        );
+        assert!(
+            opt_expr.contains("(some (E1 \"acme\"))") && opt_expr.contains("R0_a1"),
+            "expected optional entity-typed org equality in SMT expr, got {opt_expr}"
+        );
+        assert!(
+            em_ok.unsupported_reasons.is_empty(),
+            "resolved approval-only entity type should have no unsupported reasons: {:?}",
+            em_ok.unsupported_reasons
+        );
+
+        // End-to-end non-decision approval with approval-only principal type absent from sink index -> Unknown.
+        let out_unk = solve_flow_perimeter_query(
+            &bundle,
+            transfer_env,
+            &FlowQuerySpec {
+                untrusted_sources: Vec::new(),
+                trusted_approvals: vec!["R7::Action::\"Approve\"::response".into()],
+                critical_params: Vec::new(),
+                approval_lifetime_secs: Some(3600),
+                expected_isolation_keys: vec![vec!["callerResource".into()]],
+                extra_cedar_terms: Vec::new(),
+                approval_trusted_orgs: vec!["R7::Org::\"acme\"".into()],
+                approval_trusted_org_attr: Some("org".into()),
+            },
+            &cfg,
+        )
+        .await
+        .expect("r7 non-decision approval query");
+        assert!(
+            matches!(out_unk, CheckOutcome::Unknown { .. }),
+            "unresolvable approval-only principal type must return Unknown, got {out_unk:?}"
+        );
+
+        // Concrete EID escaping for callerPrincipal, parent Org, and entity-typed org attribute.
+        let ev_escaped = Event::builder_for(&["R7", "Action"], "Approve", "response")
+            .logged_field(
+                "callerPrincipal",
+                Value::Entity {
+                    ty: "R7::SecurityApprover".into(),
+                    id: "a\"b\\c".into(),
+                },
+            )
+            .entity_for(
+                "R7::SecurityApprover",
+                "a\"b\\c",
+                [(
+                    "org",
+                    Value::Entity {
+                        ty: "R7::Org".into(),
+                        id: "o\"1\\2".into(),
+                    },
+                )],
+            )
+            .parents_for("R7::SecurityApprover", "a\"b\\c", [("R7::Org", "p\"x\\y")])
+            .build();
+        assert!(concrete_principal_in_trusted_orgs(
+            &ev_escaped,
+            None,
+            &[r#"R7::SecurityApprover::"a\"b\\c""#.to_string()],
+            None,
+        ));
+        assert!(concrete_principal_in_trusted_orgs(
+            &ev_escaped,
+            None,
+            &[r#"R7::Org::"p\"x\\y""#.to_string()],
+            None,
+        ));
+        assert!(concrete_principal_in_trusted_orgs(
+            &ev_escaped,
+            None,
+            &[r#"R7::Org::"o\"1\\2""#.to_string()],
+            Some("org"),
+        ));
+        assert!(!concrete_principal_in_trusted_orgs(
+            &ev_escaped,
+            None,
+            &[r#"R7::Org::"other""#.to_string()],
+            Some("org"),
+        ));
+    }
+
+    #[test]
+    fn r2d_item9_term_references_temporal_leaf_shared_dag_linear() {
+        let synthetic_ctx = Term::Var(TermVar {
+            id: SmolStr::new_static("ctx"),
+            ty: TermType::Record {
+                rty: std::sync::Arc::new(BTreeMap::from([
+                    (SmolStr::new_static("policy_0__temporal_0"), TermType::Bool),
+                    (SmolStr::new_static("plain_flag"), TermType::Bool),
+                ])),
+            },
+        });
+        let plain_get =
+            term_factory::record_get(synthetic_ctx.clone(), &SmolStr::new_static("plain_flag"));
+        let hoisted_get = term_factory::record_get(
+            synthetic_ctx.clone(),
+            &SmolStr::new_static("policy_0__temporal_0"),
+        );
+        let mut dag_plain = plain_get;
+        for _ in 0..60 {
+            dag_plain = Term::Record(std::sync::Arc::new(BTreeMap::from([
+                (SmolStr::new_static("l"), dag_plain.clone()),
+                (SmolStr::new_static("r"), dag_plain),
+            ])));
+        }
+        let exact_set = BTreeSet::from(["policy_0__temporal_0"]);
+        assert!(!term_references_temporal_leaf(
+            &dag_plain,
+            &synthetic_ctx,
+            Some(&exact_set),
+        ));
+        let dag_with_leaf = Term::Record(std::sync::Arc::new(BTreeMap::from([
+            (SmolStr::new_static("l"), dag_plain),
+            (SmolStr::new_static("r"), hoisted_get),
+        ])));
+        assert!(term_references_temporal_leaf(
+            &dag_with_leaf,
+            &synthetic_ctx,
+            Some(&exact_set),
+        ));
+    }
+
+    #[tokio::test]
+    async fn r3_finding2_and_5_undeclared_caller_resource_and_missing_attrs_uuf_note_unsupported() {
+        let cfg = AnalysisConfig::default();
+        // Finding 2: undeclared `callerResource` with empty `expected_isolation_keys` must NOT return false Proved.
+        let schema_f2 = r#"
+            namespace F2 {
+                entity User;
+                entity Account;
+                action "Approve" appliesTo { principal: [User], resource: [Account] };
+                action "Transfer" appliesTo { principal: [User], resource: [Account] };
+            }
+        "#;
+        let events_f2 = r#"
+            decision event <A>::request {
+                pin callerPrincipal: principalType(A) = principal,
+            }
+        "#;
+        let pol_f2 = r#"
+            permit(principal is F2::User, action == F2::Action::"Approve", resource is F2::Account);
+            permit(principal is F2::User, action == F2::Action::"Transfer", resource is F2::Account)
+            when { temporal { formerly within 1h F2::Action::"Approve"::request{} } };
+        "#;
+        let b_f2 = compile_with(pol_f2, schema_f2, events_f2, &cfg);
+        let spec_f2 = FlowQuerySpec {
+            untrusted_sources: Vec::new(),
+            trusted_approvals: vec!["F2::Action::\"Approve\"".into()],
+            critical_params: Vec::new(),
+            approval_lifetime_secs: Some(3600),
+            expected_isolation_keys: Vec::new(),
+            extra_cedar_terms: Vec::new(),
+            approval_trusted_orgs: Vec::new(),
+            approval_trusted_org_attr: None,
+        };
+        let out_f2 = solve_flow_perimeter_query(&b_f2, find_env(&b_f2, "Transfer"), &spec_f2, &cfg)
+            .await
+            .expect("f2 query");
+        assert!(
+            !matches!(out_f2, CheckOutcome::Proved { .. }),
+            "undeclared callerResource with default resource binding must not return false Proved: {out_f2:?}"
+        );
+
+        // Non-decision `Approve::response` omitting `callerResource` (with `pin target = resource`) must also NOT yield false Proved.
+        let events_f2_resp = r#"
+            event <A>::response {
+                pin callerPrincipal: principalType(A) = principal,
+                pin target: resourceType(A) = resource,
+            }
+            decision event <A>::request {
+                pin callerPrincipal: principalType(A) = principal,
+            }
+        "#;
+        let pol_f2_resp = r#"
+            permit(principal is F2::User, action == F2::Action::"Transfer", resource is F2::Account)
+            when { temporal { formerly within 1h F2::Action::"Approve"::response{} } };
+        "#;
+        let b_f2_resp = compile_with(pol_f2_resp, schema_f2, events_f2_resp, &cfg);
+        let spec_f2_resp = FlowQuerySpec {
+            trusted_approvals: vec!["F2::Action::\"Approve\"::response".into()],
+            ..spec_f2.clone()
+        };
+        let out_f2_resp = solve_flow_perimeter_query(
+            &b_f2_resp,
+            find_env(&b_f2_resp, "Transfer"),
+            &spec_f2_resp,
+            &cfg,
+        )
+        .await
+        .expect("f2 resp query");
+        assert!(
+            !matches!(out_f2_resp, CheckOutcome::Proved { .. }),
+            "non-decision approval omitting callerResource must not return false Proved: {out_f2_resp:?}"
+        );
+
+        // Finding 5: `Approver` entity sort is indexed in `sink_idx` without `attrs[Approver]` UUF -> `note_unsupported`.
+        let schema_f5 = r#"
+            namespace F5 {
+                entity Org enum ["acme"];
+                entity Approver = { org: Org };
+                entity User;
+                entity Account = { designated_approver: Approver };
+                action "Approve" appliesTo { principal: [Approver], resource: [Account] };
+                action "Transfer" appliesTo { principal: [User], resource: [Account] };
+            }
+        "#;
+        let events_f5 = r#"
+            event <A>::notice {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+            decision event <A>::request {
+                callerPrincipal: principalType(A),
+                callerResource: resourceType(A),
+            }
+        "#;
+        let pol_f5 = r#"
+            permit(principal is F5::User, action == F5::Action::"Transfer", resource is F5::Account)
+            when {
+                temporal {
+                    formerly within 1h F5::Action::"Approve"::notice{ callerResource: resource }
+                }
+            };
+        "#;
+        let b_f5 = compile_with(pol_f5, schema_f5, events_f5, &cfg);
+        let t_env = find_env(&b_f5, "Transfer");
+        let univ_f5 = EventUniverse::build_with_extra_fields(
+            &[&b_f5],
+            t_env.env(),
+            &[
+                vec!["callerPrincipal".into()],
+                vec!["callerResource".into()],
+            ],
+        );
+        let ap_sig = univ_f5
+            .signatures
+            .iter()
+            .find(|s| s.action == "Approve" && s.kind == "notice")
+            .expect("Approve::notice")
+            .id;
+        let plan = build_cedar_anchor_plan(&b_f5, t_env, &BTreeSet::new(), &BTreeSet::new(), false);
+        let mut sink_idx = CedarScriptIndex::default();
+        sink_idx
+            .entity_sort_by_name
+            .insert("F5::Approver".into(), "E_approver".into());
+        sink_idx.entity_types_by_sort.insert(
+            "E_approver".into(),
+            crate::sexpr::EntityTypeDeclInfo {
+                cedar_type: "F5::Approver".into(),
+                smt_sort: "E_approver".into(),
+                enum_members: None,
+            },
+        );
+        let mut em = SmtEmitter::new(0);
+        let bridge = CedarBridge::build(&plan, &sink_idx, &mut em);
+        let slot = declare_event_slot(
+            &mut em,
+            &univ_f5,
+            "f5_slot",
+            Some(&[ap_sig]),
+            false,
+            &bridge,
+            cfg.mirror,
+            "true",
+        );
+        let expr = slot_caller_principal_in_trusted_orgs(
+            &slot,
+            &univ_f5.signatures[ap_sig],
+            &["F5::Org::\"acme\"".to_string()],
+            Some("org"),
+            &[&sink_idx],
+            Some(b_f5.augmented_schema().as_ref()),
+            &mut em,
+        );
+        assert_eq!(expr, "false");
+        assert!(
+            !em.unsupported_reasons.is_empty(),
+            "missing attrs[F5::Approver] UUF when schema declares org must call note_unsupported"
         );
     }
 }

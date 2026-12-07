@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cedar_policy::RequestEnv;
-use cedar_policy_core::validator::types::{Attributes, Type as ValType};
+use cedar_policy_core::validator::types::{Attributes, EntityKind, Type as ValType};
 use cedar_policy_symcc::term::{Term, TermVar};
 use cedar_policy_symcc::term_type::TermType;
 use cedar_policy_symcc::{SymEnv, term_factory};
@@ -482,6 +482,8 @@ pub struct SmtEmitter {
     next_id: usize,
     bv_to_int: BTreeMap<String, String>,
     int_to_bv: BTreeMap<String, String>,
+    int_bridge_line_idx: BTreeMap<String, usize>,
+    bridged_int_peers: BTreeMap<String, Vec<String>>,
     shared_event_contexts: BTreeSet<(String, String)>,
 }
 
@@ -495,6 +497,8 @@ impl SmtEmitter {
             next_id: 0,
             bv_to_int: BTreeMap::new(),
             int_to_bv: BTreeMap::new(),
+            int_bridge_line_idx: BTreeMap::new(),
+            bridged_int_peers: BTreeMap::new(),
             shared_event_contexts: BTreeSet::new(),
         }
     }
@@ -527,6 +531,26 @@ impl SmtEmitter {
             .insert(int_var.to_string(), bv_expr.to_string());
     }
 
+    fn record_bv_int_bridge_at(&mut self, bv_expr: &str, int_var: &str, line_idx: usize) {
+        self.record_bv_int_bridge(bv_expr, int_var);
+        self.int_bridge_line_idx
+            .insert(int_var.to_string(), line_idx);
+    }
+
+    fn record_int_bridge_peer(&mut self, a: &str, b: &str) {
+        if a == b {
+            return;
+        }
+        let ea = self.bridged_int_peers.entry(a.to_string()).or_default();
+        if !ea.iter().any(|x| x == b) {
+            ea.push(b.to_string());
+        }
+        let eb = self.bridged_int_peers.entry(b.to_string()).or_default();
+        if !eb.iter().any(|x| x == a) {
+            eb.push(a.to_string());
+        }
+    }
+
     pub fn bridged_int_of_bv(&self, bv_expr: &str) -> Option<&str> {
         self.bv_to_int.get(bv_expr).map(String::as_str)
     }
@@ -536,17 +560,46 @@ impl SmtEmitter {
     }
 
     /// 将已发出的 `(= iv (sbv_to_int bv))` 桥接断言切换为逻辑等价的 `(= bv ((_ int2bv 64) iv))`
-    /// （二者在 `[i64::MIN, i64::MAX]` 上为精确补码双射），专用于纯 Rhai 静态编译入参，
-    /// 以匹配 `int2bv` 输出桥接并避免 `cvc5 1.4.2` 混合 `sbv_to_int` 与条件算术时超时。
+    /// （二者在 `[i64::MIN, i64::MAX]` 上为精确补码双射），用于纯 Rhai 静态编译入参与绑定 `pin`
+    /// 的 `Long`/`Decimal` 字段，并同步切换跨侧配对的整型桥接变量，避免 `cvc5 1.4.2` 混合
+    /// `sbv_to_int` 与整数算术时超时，同时保持未引用字段沿用默认 `sbv_to_int`。
     pub fn prefer_int2bv_bridge(&mut self, int_var: &str) {
-        let Some(bv_expr) = self.int_to_bv.get(int_var).cloned() else {
-            return;
-        };
-        let old_line = format!("(assert (= {int_var} (sbv_to_int {bv_expr})))");
-        let new_line = format!("(assert (= {bv_expr} ((_ int2bv 64) {int_var})))");
-        for line in &mut self.lines {
-            if *line == old_line {
-                *line = new_line.clone();
+        let mut stack = vec![int_var.to_string()];
+        let mut visited = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(bv_expr) = self.int_to_bv.get(&cur).cloned() {
+                let old_line = format!("(assert (= {cur} (sbv_to_int {bv_expr})))");
+                let new_line = format!("(assert (= {bv_expr} ((_ int2bv 64) {cur})))");
+                let updated_fast = self
+                    .int_bridge_line_idx
+                    .get(&cur)
+                    .copied()
+                    .and_then(|idx| self.lines.get_mut(idx))
+                    .is_some_and(|slot| {
+                        if *slot == old_line {
+                            *slot = new_line.clone();
+                            true
+                        } else {
+                            *slot == new_line
+                        }
+                    });
+                if !updated_fast {
+                    for line in &mut self.lines {
+                        if *line == old_line {
+                            *line = new_line.clone();
+                        }
+                    }
+                }
+            }
+            if let Some(peers) = self.bridged_int_peers.get(&cur) {
+                for p in peers {
+                    if !visited.contains(p) {
+                        stack.push(p.clone());
+                    }
+                }
             }
         }
     }
@@ -688,7 +741,11 @@ impl EventUniverse {
             side_enum_entities.insert(side_idx, side_enums);
         }
 
+        type RawFieldMeta = (Option<ValType>, String, bool);
+        let is_multi_bundle = bundles.len() > 1;
         let mut signatures = Vec::new();
+        let mut sig_raw_fields: Vec<BTreeMap<usize, BTreeMap<Vec<String>, RawFieldMeta>>> =
+            Vec::new();
         for (id, key) in sig_keys.into_iter().enumerate() {
             let mut fields: BTreeMap<Vec<String>, (TemporalSort, bool)> = BTreeMap::new();
             let mut is_decision = false;
@@ -697,6 +754,8 @@ impl EventUniverse {
             let mut dynamic_any_fields: BTreeSet<Vec<String>> = BTreeSet::new();
             let mut side_required_fields: BTreeMap<usize, BTreeSet<Vec<String>>> = BTreeMap::new();
             let mut side_field_sorts: BTreeMap<usize, BTreeMap<Vec<String>, TemporalSort>> =
+                BTreeMap::new();
+            let mut raw_by_side: BTreeMap<usize, BTreeMap<Vec<String>, RawFieldMeta>> =
                 BTreeMap::new();
             let mut valid_sides: Vec<usize> = Vec::with_capacity(bundles.len());
 
@@ -713,9 +772,28 @@ impl EventUniverse {
                     let action_ctx = find_action_context_attrs(vs, &key.0, &key.1);
                     for f in sig.fields() {
                         let path = f.path().to_vec();
-                        let (sort, is_dynamic_any) = field_type_to_sort(f.field_type(), &key.0, vs);
+                        let spliced =
+                            matches!(path.first().map(String::as_str), Some("input" | "output"));
+                        let spliced_vt = spliced
+                            .then(|| action_ctx.and_then(|a| lookup_attrs_valtype(a, &path)))
+                            .flatten();
+                        // 对齐 `dogwood_language::conformance::event_fields` (`conformance.rs:901-904`)：
+                        // 凡 `input.*` / `output.*` 在动作 Cedar `context` 中存在对应属性，一律以其已展开
+                        // common-type 别名的 `ValType` 覆盖 `.dwschema` 声明类型（即便未写 `...inputs(A)`）。
+                        let (sort, is_dynamic_any) = match spliced_vt {
+                            Some(vt) => valtype_to_sort(vt),
+                            None => field_type_to_sort(f.field_type(), &key.0, vs),
+                        };
                         if is_dynamic_any {
                             dynamic_any_fields.insert(path.clone());
+                        }
+                        if is_multi_bundle {
+                            let canon_ft =
+                                canonicalize_cedar_field_type(f.field_type(), &key.0, vs);
+                            raw_by_side.entry(s_idx).or_default().insert(
+                                path.clone(),
+                                (spliced_vt.cloned(), canon_ft, is_dynamic_any),
+                            );
                         }
                         sort_map.insert(path.clone(), sort.clone());
                         let req =
@@ -761,6 +839,9 @@ impl EventUniverse {
                 side_required_fields,
                 side_field_sorts,
             });
+            if is_multi_bundle {
+                sig_raw_fields.push(raw_by_side);
+            }
         }
 
         // 收集所有时序叶谓词引用的字段、所有 pin 字段及分区键字段。
@@ -787,6 +868,105 @@ impl EventUniverse {
             }
             if sig.fields.contains_key(&vec!["callerResource".to_string()]) {
                 referenced_paths.insert(vec!["callerResource".to_string()]);
+            }
+        }
+        // 双侧/多侧对比时，将任一签名上存在跨侧必填性、sort、动态/扩展类型或引用枚举成员差异的
+        // 未引用字段纳入 `tracked_fields`，使 `side_event_ok` 与 `declare_event_slot` 完整捕捉合规差异；
+        // 单侧（`bundles.len() == 1`）保持紧凑以避免槽位膨胀。
+        if is_multi_bundle {
+            let mut diff_enum_types: BTreeSet<String> = BTreeSet::new();
+            for ety in enum_entities.keys() {
+                let first_members: Option<BTreeSet<&str>> = side_enum_entities
+                    .get(&0)
+                    .and_then(|m| m.get(ety))
+                    .map(|v| v.iter().map(String::as_str).collect());
+                let differs = (1..bundles.len()).any(|s_idx| {
+                    let cur: Option<BTreeSet<&str>> = side_enum_entities
+                        .get(&s_idx)
+                        .and_then(|m| m.get(ety))
+                        .map(|v| v.iter().map(String::as_str).collect());
+                    cur != first_members
+                });
+                if differs {
+                    diff_enum_types.insert(ety.clone());
+                }
+            }
+            for (sig, raw_by_side) in signatures.iter_mut().zip(sig_raw_fields.iter()) {
+                let valid_sides = sig_valid_sides(sig);
+                if valid_sides.len() <= 1 {
+                    continue;
+                }
+                let first_s = valid_sides[0];
+                let rest_s = &valid_sides[1..];
+                let paths: Vec<Vec<String>> = sig.fields.keys().cloned().collect();
+                for path in paths {
+                    let first_req = sig
+                        .side_required_fields
+                        .get(&first_s)
+                        .is_some_and(|set| set.contains(&path));
+                    let req_diff = rest_s.iter().any(|s| {
+                        sig.side_required_fields
+                            .get(s)
+                            .is_some_and(|set| set.contains(&path))
+                            != first_req
+                    });
+
+                    let first_sort = sig
+                        .side_field_sorts
+                        .get(&first_s)
+                        .and_then(|m| m.get(&path));
+                    let sort_diff = rest_s.iter().any(|s| {
+                        let cur = sig.side_field_sorts.get(s).and_then(|m| m.get(&path));
+                        !opt_temporal_sorts_eq(first_sort, cur)
+                    });
+
+                    let first_raw = raw_by_side.get(&first_s).and_then(|m| m.get(&path));
+                    let is_any_dynamic = sig.dynamic_any_fields.contains(&path);
+                    let dyn_diff = rest_s.iter().any(|s| {
+                        let cur = raw_by_side.get(s).and_then(|m| m.get(&path));
+                        let flag_diff = first_raw.map(|r| r.2) != cur.map(|r| r.2);
+                        let raw_type_diff = is_any_dynamic
+                            && match (first_raw, cur) {
+                                (Some((Some(lvt), _, _)), Some((Some(rvt), _, _))) => {
+                                    !valtypes_structurally_eq(lvt, rvt)
+                                }
+                                (Some((None, lc, _)), Some((None, rc, _))) => lc != rc,
+                                (None, None) => false,
+                                _ => true,
+                            };
+                        flag_diff || raw_type_diff
+                    }) || (is_any_dynamic
+                        && !diff_enum_types.is_empty()
+                        && valid_sides.iter().any(|s| {
+                            raw_by_side.get(s).and_then(|m| m.get(&path)).is_some_and(
+                                |(vt_opt, _, is_dyn)| {
+                                    *is_dyn
+                                        && vt_opt.as_ref().is_none_or(|vt| {
+                                            valtype_mentions_any_entity(vt, &diff_enum_types)
+                                        })
+                                },
+                            )
+                        }));
+
+                    let enum_diff = !diff_enum_types.is_empty()
+                        && valid_sides.iter().any(|s| {
+                            matches!(
+                                sig.side_field_sorts.get(s).and_then(|m| m.get(&path)),
+                                Some(TemporalSort::Entity { allowed_types })
+                                    if allowed_types.is_empty()
+                                        || allowed_types
+                                            .iter()
+                                            .any(|t| diff_enum_types.contains(t))
+                            )
+                        });
+
+                    if req_diff || sort_diff || dyn_diff || enum_diff {
+                        if dyn_diff {
+                            sig.dynamic_any_fields.insert(path.clone());
+                        }
+                        referenced_paths.insert(path);
+                    }
+                }
             }
         }
         for extra in extra_fields {
@@ -877,6 +1057,12 @@ impl EventUniverse {
                         && std::mem::discriminant(side_sort) != tracked_disc
                     {
                         has_collision = true;
+                        let side_disc = std::mem::discriminant(side_sort);
+                        if !decls.iter().any(|(sid, s)| {
+                            *sid == sig.id && std::mem::discriminant(s) == side_disc
+                        }) {
+                            decls.push((sig.id, side_sort.clone()));
+                        }
                     }
                 }
             }
@@ -885,6 +1071,42 @@ impl EventUniverse {
             }
         }
         out
+    }
+}
+
+fn opt_temporal_sorts_eq(a: Option<&TemporalSort>, b: Option<&TemporalSort>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (
+            Some(TemporalSort::Entity { allowed_types: at }),
+            Some(TemporalSort::Entity { allowed_types: bt }),
+        ) => {
+            let sa: BTreeSet<&str> = at.iter().map(String::as_str).collect();
+            let sb: BTreeSet<&str> = bt.iter().map(String::as_str).collect();
+            sa == sb
+        }
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn valtype_mentions_any_entity(vt: &ValType, targets: &BTreeSet<String>) -> bool {
+    if targets.is_empty() {
+        return false;
+    }
+    match vt {
+        ValType::Entity(EntityKind::Entity(lub)) => lub
+            .get_single_entity()
+            .is_none_or(|ety| targets.contains(&ety.to_string())),
+        ValType::Entity(EntityKind::AnyEntity) => true,
+        ValType::Set {
+            element_type: Some(elem),
+        } => valtype_mentions_any_entity(elem.as_ref(), targets),
+        ValType::Set { element_type: None } => true,
+        ValType::Record { attrs, .. } => attrs
+            .iter()
+            .any(|(_, a)| valtype_mentions_any_entity(a.attr_type.as_ref(), targets)),
+        _ => false,
     }
 }
 
@@ -958,15 +1180,138 @@ fn field_type_to_sort(
     }
 }
 
+fn valtype_to_sort(vt: &ValType) -> (TemporalSort, bool) {
+    match vt {
+        ValType::Bool(_) => (TemporalSort::Bool, false),
+        ValType::Long => (TemporalSort::Int, false),
+        ValType::String => (TemporalSort::String, false),
+        ValType::ExtensionType { name } => match name.basename().as_ref() {
+            "decimal" => (TemporalSort::Decimal, false),
+            _ => (TemporalSort::String, true),
+        },
+        ValType::Entity(EntityKind::Entity(lub)) => match lub.get_single_entity() {
+            Some(ety) => (
+                TemporalSort::Entity {
+                    allowed_types: vec![ety.to_string()],
+                },
+                false,
+            ),
+            None => (
+                TemporalSort::Entity {
+                    allowed_types: Vec::new(),
+                },
+                false,
+            ),
+        },
+        ValType::Entity(EntityKind::AnyEntity) => (
+            TemporalSort::Entity {
+                allowed_types: Vec::new(),
+            },
+            false,
+        ),
+        ValType::Never | ValType::Set { .. } | ValType::Record { .. } => {
+            (TemporalSort::String, true)
+        }
+    }
+}
+
+fn valtypes_structurally_eq(a: &ValType, b: &ValType) -> bool {
+    match (a, b) {
+        (ValType::Never, ValType::Never)
+        | (ValType::Bool(_), ValType::Bool(_))
+        | (ValType::Long, ValType::Long)
+        | (ValType::String, ValType::String)
+        | (ValType::Entity(EntityKind::AnyEntity), ValType::Entity(EntityKind::AnyEntity)) => true,
+        (ValType::ExtensionType { name: na }, ValType::ExtensionType { name: nb }) => na == nb,
+        (ValType::Entity(EntityKind::Entity(la)), ValType::Entity(EntityKind::Entity(lb))) => {
+            la == lb
+        }
+        (ValType::Set { element_type: ea }, ValType::Set { element_type: eb }) => match (ea, eb) {
+            (Some(ta), Some(tb)) => valtypes_structurally_eq(ta.as_ref(), tb.as_ref()),
+            (None, None) => true,
+            _ => false,
+        },
+        (
+            ValType::Record {
+                attrs: aa,
+                open_attributes: oa,
+            },
+            ValType::Record {
+                attrs: ab,
+                open_attributes: ob,
+            },
+        ) => {
+            oa == ob
+                && aa.iter().all(|(k, fa)| {
+                    ab.get_attr(k.as_str()).is_some_and(|fb| {
+                        fa.is_required() == fb.is_required()
+                            && valtypes_structurally_eq(
+                                fa.attr_type.as_ref(),
+                                fb.attr_type.as_ref(),
+                            )
+                    })
+                })
+                && ab.iter().all(|(k, _)| aa.get_attr(k.as_str()).is_some())
+        }
+        _ => false,
+    }
+}
+
+fn canonicalize_cedar_field_type(
+    ft: &EventFieldType,
+    ns: &[String],
+    vs: &cedar_policy_core::validator::ValidatorSchema,
+) -> String {
+    match ft {
+        EventFieldType::EntityTypes(names) => {
+            let resolved: BTreeSet<String> = names
+                .iter()
+                .map(|n| resolve_entity_name(n, ns, vs))
+                .collect();
+            format!(
+                "Entities({})",
+                resolved.into_iter().collect::<Vec<_>>().join("|")
+            )
+        }
+        EventFieldType::Cedar(text) => canonicalize_cedar_text(text, ns, vs),
+    }
+}
+
+fn canonicalize_cedar_text(
+    text: &str,
+    ns: &[String],
+    vs: &cedar_policy_core::validator::ValidatorSchema,
+) -> String {
+    let t = text.trim();
+    match t {
+        "String" | "Long" | "decimal" | "ipaddr" | "datetime" | "duration" => t.to_string(),
+        "Bool" | "Boolean" => "Bool".to_string(),
+        _ => {
+            if let Some(inner) = t
+                .strip_prefix("Set")
+                .map(str::trim)
+                .and_then(|rest| rest.strip_prefix('<'))
+                .and_then(|rest| rest.strip_suffix('>'))
+            {
+                return format!("Set<{}>", canonicalize_cedar_text(inner, ns, vs));
+            }
+            let resolved = resolve_entity_name(t, ns, vs);
+            if vs.entity_types().any(|e| e.name().to_string() == resolved) {
+                format!("Entity({resolved})")
+            } else {
+                format!("Unknown({t})")
+            }
+        }
+    }
+}
+
 fn resolve_entity_name(
     raw: &str,
     action_ns: &[String],
     vs: &cedar_policy_core::validator::ValidatorSchema,
 ) -> String {
-    if vs.entity_types().any(|e| e.name().to_string() == raw) {
-        return raw.to_string();
-    }
-    // 动作命名空间形如 ["Demo", "Action"]，去掉末段 Action 后拼接相对实体名。
+    // 对齐 `dogwood_language::conformance::resolve_entity_type` (`conformance.rs:285-297`)：
+    // 先按动作所属命名空间（去掉末段 `Action`）查找限定实体名，再回退到未限定原始名。
     let ns_prefix = action_ns
         .split_last()
         .filter(|(last, _)| last.as_str() == "Action")
@@ -1002,14 +1347,7 @@ pub(crate) fn find_action_context_attrs<'a>(
     None
 }
 
-/// 按路径从动作上下文 Schema 中查找精确的 Cedar `ValType`（用于补齐 Set/Record/扩展类型默认 logged 字段）。
-pub(crate) fn lookup_action_context_valtype<'a>(
-    vs: &'a cedar_policy_core::validator::ValidatorSchema,
-    ns: &[String],
-    action: &str,
-    path: &[String],
-) -> Option<&'a ValType> {
-    let mut attrs = find_action_context_attrs(vs, ns, action)?;
+fn lookup_attrs_valtype<'a>(mut attrs: &'a Attributes, path: &[String]) -> Option<&'a ValType> {
     let (last, init) = path.split_last()?;
     for seg in init {
         let a = attrs.get_attr(seg)?;
@@ -1019,6 +1357,17 @@ pub(crate) fn lookup_action_context_valtype<'a>(
         }
     }
     attrs.get_attr(last).map(|a| a.attr_type.as_ref())
+}
+
+/// 按路径从动作上下文 Schema 中查找精确的 Cedar `ValType`（用于补齐 Set/Record/扩展类型默认 logged 字段）。
+pub(crate) fn lookup_action_context_valtype<'a>(
+    vs: &'a cedar_policy_core::validator::ValidatorSchema,
+    ns: &[String],
+    action: &str,
+    path: &[String],
+) -> Option<&'a ValType> {
+    let attrs = find_action_context_attrs(vs, ns, action)?;
+    lookup_attrs_valtype(attrs, path)
 }
 
 fn is_path_required(mut attrs: &Attributes, path: &[String]) -> bool {
@@ -1343,7 +1692,9 @@ fn collect_record_leaf_paths(
     out: &mut Vec<Vec<String>>,
 ) {
     for (k, v) in rty {
-        if prefix.is_empty() && skip_top.contains(k.as_str()) {
+        if prefix.is_empty()
+            && (skip_top.contains(k.as_str()) || is_hoisted_context_attr(k.as_str()))
+        {
             continue;
         }
         prefix.push(k.to_string());
@@ -1626,8 +1977,9 @@ fn bridge_bv64_to_int(
     let iv = em.declare_const("bvint", "Int");
     em.assert(format!("(>= {iv} {I64_MIN_STR})"));
     em.assert(format!("(<= {iv} {I64_MAX_STR})"));
+    let line_idx = em.lines.len();
     em.assert(format!("(= {iv} (sbv_to_int {bv_expr}))"));
-    em.record_bv_int_bridge(bv_expr, &iv);
+    em.record_bv_int_bridge_at(bv_expr, &iv, line_idx);
     cache.insert(bv_expr.to_string(), iv.clone());
     iv
 }
@@ -1807,12 +2159,34 @@ pub fn emit_dual_side_cedar_bridge(
     ) {
         em.record_shared_event_contexts(lc, rc);
     }
-    if let Some(peq) = sym_dom_eq_checked(&lhs_bridge.principal, &rhs_bridge.principal) {
+    let mut p_enum_ok = true;
+    if lhs_plan.principal_ty == rhs_plan.principal_ty
+        && let (Some((_, lsort)), Some((_, rsort))) = (
+            lhs_idx.var_smt(&lhs_plan.principal_var),
+            rhs_idx.var_smt(&rhs_plan.principal_var),
+        )
+    {
+        p_enum_ok =
+            check_entity_enum_compat(&lhs_plan.principal_ty, lsort, lhs_idx, rsort, rhs_idx, em);
+    }
+    if p_enum_ok && let Some(peq) = sym_dom_eq_checked(&lhs_bridge.principal, &rhs_bridge.principal)
+    {
         em.assert(peq);
     }
-    if let Some(req) = sym_dom_eq_checked(&lhs_bridge.resource, &rhs_bridge.resource) {
+    let mut r_enum_ok = true;
+    if lhs_plan.resource_ty == rhs_plan.resource_ty
+        && let (Some((_, lsort)), Some((_, rsort))) = (
+            lhs_idx.var_smt(&lhs_plan.resource_var),
+            rhs_idx.var_smt(&rhs_plan.resource_var),
+        )
+    {
+        r_enum_ok =
+            check_entity_enum_compat(&lhs_plan.resource_ty, lsort, lhs_idx, rsort, rhs_idx, em);
+    }
+    if r_enum_ok && let Some(req) = sym_dom_eq_checked(&lhs_bridge.resource, &rhs_bridge.resource) {
         em.assert(req);
     }
+    check_dual_context_schema_compat(lhs_env, lhs_plan, rhs_env, rhs_plan, em);
 
     // 收集各实体类型的候选跨块句柄对 `(lhs_smt, rhs_smt)`（含字面实体、枚举成员与作用域实体）。
     let mut candidates_by_ty: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
@@ -1861,17 +2235,48 @@ pub fn emit_dual_side_cedar_bridge(
     }
 
     // 对齐共享的非提升 context 叶路径与 scope 路径（直接递归桥接 Cedar SMT 值，覆盖 Record/Option/Set/Ext）。
+    let is_lhs_hoisted_path = |path: &[String]| {
+        path.first()
+            .is_some_and(|k| is_hoisted_context_attr(k) || lhs_plan.leaf_vars.contains_key(k))
+    };
+    let is_rhs_hoisted_path = |path: &[String]| {
+        path.first()
+            .is_some_and(|k| is_hoisted_context_attr(k) || rhs_plan.leaf_vars.contains_key(k))
+    };
     for path in &lhs_plan.base_context_leaf_paths {
-        if let (Some(lap), Some(rap)) = (
+        if is_lhs_hoisted_path(path) {
+            continue;
+        }
+        match (
             lhs_plan.context_paths.get(path),
             rhs_plan.context_paths.get(path),
         ) {
-            bridge_anchored_path_pair(lap, lhs_idx, rap, rhs_idx, &candidates_by_ty, em);
+            (Some(lap), Some(rap)) => {
+                bridge_anchored_path_pair(lap, lhs_idx, rap, rhs_idx, em);
+            }
+            (Some(_), None) => {
+                em.note_unsupported(format!(
+                    "双侧 Cedar 上下文叶路径 `{}` 仅在左侧存在，封闭记录语义下无法无损桥接",
+                    path.join(".")
+                ));
+            }
+            _ => {}
+        }
+    }
+    for path in &rhs_plan.base_context_leaf_paths {
+        if is_rhs_hoisted_path(path) {
+            continue;
+        }
+        if rhs_plan.context_paths.contains_key(path) && !lhs_plan.context_paths.contains_key(path) {
+            em.note_unsupported(format!(
+                "双侧 Cedar 上下文叶路径 `{}` 仅在右侧存在，封闭记录语义下无法无损桥接",
+                path.join(".")
+            ));
         }
     }
     for (path, lap) in &lhs_plan.scope_paths {
         if let Some(rap) = rhs_plan.scope_paths.get(path) {
-            bridge_anchored_path_pair(lap, lhs_idx, rap, rhs_idx, &candidates_by_ty, em);
+            bridge_anchored_path_pair(lap, lhs_idx, rap, rhs_idx, em);
         }
     }
 
@@ -1913,7 +2318,6 @@ pub fn emit_dual_side_cedar_bridge(
         lhs_idx,
         rhs_plan.principal_attrs_var.as_ref(),
         rhs_idx,
-        &candidates_by_ty,
         em,
     );
     bridge_entity_attrs_var_pair(
@@ -1921,7 +2325,6 @@ pub fn emit_dual_side_cedar_bridge(
         lhs_idx,
         rhs_plan.resource_attrs_var.as_ref(),
         rhs_idx,
-        &candidates_by_ty,
         em,
     );
 
@@ -1934,27 +2337,33 @@ pub fn emit_dual_side_cedar_bridge(
         };
         bridge_entity_ancestors_for_pair(&ls, &rs, ety, lhs_idx, rhs_idx, &candidates_by_ty, em);
         let attrs_key = format!("attrs[{ety}]");
-        if let (Some(lu), Some(ru)) = (
-            lhs_idx.uufs_by_id.get(&attrs_key),
-            rhs_idx.uufs_by_id.get(&attrs_key),
-        ) && let (Some(lty), Some(rty)) = (
+        if let (Some(lty), Some(rty)) = (
             lookup_entity_attrs_term_type(lhs_env, ety),
             lookup_entity_attrs_term_type(rhs_env, ety),
         ) {
-            let l_expr = format!("({} {ls})", lu.smt_name);
-            let r_expr = format!("({} {rs})", ru.smt_name);
-            if let Some(eq) = bridge_smt_values(
-                &l_expr,
-                &lu.ret_sort,
-                &lty,
-                lhs_idx,
-                &r_expr,
-                &ru.ret_sort,
-                &rty,
-                rhs_idx,
-                &candidates_by_ty,
+            if let (Some(lu), Some(ru)) = (
+                lhs_idx.uufs_by_id.get(&attrs_key),
+                rhs_idx.uufs_by_id.get(&attrs_key),
             ) {
-                em.assert(eq);
+                let l_expr = format!("({} {ls})", lu.smt_name);
+                let r_expr = format!("({} {rs})", ru.smt_name);
+                if let Some(eq) = bridge_smt_values(
+                    &l_expr,
+                    &lu.ret_sort,
+                    &lty,
+                    lhs_idx,
+                    &r_expr,
+                    &ru.ret_sort,
+                    &rty,
+                    rhs_idx,
+                    em,
+                ) {
+                    em.assert(eq);
+                }
+            } else if !is_action_entity_type(ety) && lty != rty {
+                em.note_unsupported(format!(
+                    "双侧字面实体 `{ety}` 属性记录类型不一致（{lty:?} vs {rty:?}），无法无损桥接"
+                ));
             }
         }
     }
@@ -2030,7 +2439,7 @@ pub(crate) fn emit_shared_entity_store_bridge(
                 &ru.ret_sort,
                 &rty,
                 rhs_idx,
-                &candidates_by_ty,
+                em,
             ) {
                 em.assert(eq);
             }
@@ -2052,13 +2461,14 @@ pub(crate) fn emit_shared_entity_store_bridge(
             lhs_idx,
             rhs_idx,
             &candidates_by_ty,
+            em,
         );
         if let Some(eq) = collect_entity_attrs_var_eq(
             lhs_plan.principal_attrs_var.as_ref(),
             lhs_idx,
             rhs_plan.principal_attrs_var.as_ref(),
             rhs_idx,
-            &candidates_by_ty,
+            em,
         ) {
             eqs.push(eq);
         }
@@ -2081,13 +2491,14 @@ pub(crate) fn emit_shared_entity_store_bridge(
             lhs_idx,
             rhs_idx,
             &candidates_by_ty,
+            em,
         );
         if let Some(eq) = collect_entity_attrs_var_eq(
             lhs_plan.resource_attrs_var.as_ref(),
             lhs_idx,
             rhs_plan.resource_attrs_var.as_ref(),
             rhs_idx,
-            &candidates_by_ty,
+            em,
         ) {
             eqs.push(eq);
         }
@@ -2107,17 +2518,239 @@ fn lookup_entity_attrs_term_type(env_bundle: &CompiledEnvBundle, ety: &str) -> O
         .map(|(_, data)| data.attrs.out_type().clone())
 }
 
+fn is_hoisted_context_attr(name: &str) -> bool {
+    name == "providers"
+        || name.rsplit_once("__temporal_").is_some_and(|(_, suffix)| {
+            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+fn is_action_entity_type(ety: &str) -> bool {
+    ety == "Action" || ety.ends_with("::Action")
+}
+
+fn term_type_contains_entity(ty: &TermType) -> bool {
+    match ty {
+        TermType::Entity { .. } => true,
+        TermType::Option { ty } | TermType::Set { ty } => term_type_contains_entity(ty),
+        TermType::Record { rty } => rty.values().any(term_type_contains_entity),
+        _ => false,
+    }
+}
+
+fn check_entity_enum_compat(
+    ety: &str,
+    l_sort: &str,
+    lhs_idx: &CedarScriptIndex,
+    r_sort: &str,
+    rhs_idx: &CedarScriptIndex,
+    em: &mut SmtEmitter,
+) -> bool {
+    let lm = lhs_idx
+        .entity_types_by_sort
+        .get(l_sort)
+        .and_then(|i| i.enum_members.as_ref());
+    let rm = rhs_idx
+        .entity_types_by_sort
+        .get(r_sort)
+        .and_then(|i| i.enum_members.as_ref());
+    match (lm, rm) {
+        (None, None) => true,
+        (Some(l_members), Some(r_members)) => {
+            let l_set: BTreeSet<&str> = l_members.iter().map(String::as_str).collect();
+            let r_set: BTreeSet<&str> = r_members.iter().map(String::as_str).collect();
+            if l_set == r_set && l_members.len() == l_set.len() && r_members.len() == r_set.len() {
+                true
+            } else {
+                em.note_unsupported(format!(
+                    "双侧封闭枚举实体 `{ety}` 成员集合不一致（左侧 {} 项，右侧 {} 项），无法无损桥接",
+                    l_set.len(),
+                    r_set.len()
+                ));
+                false
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            em.note_unsupported(format!(
+                "双侧实体 `{ety}` 一侧为封闭枚举而另一侧为开放实体，无法无损桥接"
+            ));
+            false
+        }
+    }
+}
+
+fn same_ordered_enum_defs(
+    l_sort: &str,
+    ty: &TermType,
+    lhs_idx: &CedarScriptIndex,
+    r_sort: &str,
+    rhs_idx: &CedarScriptIndex,
+) -> bool {
+    match ty {
+        TermType::Entity { .. } => {
+            let lm = lhs_idx
+                .entity_types_by_sort
+                .get(l_sort)
+                .and_then(|i| i.enum_members.as_ref());
+            let rm = rhs_idx
+                .entity_types_by_sort
+                .get(r_sort)
+                .and_then(|i| i.enum_members.as_ref());
+            lm == rm
+        }
+        TermType::Option { ty: inner } => {
+            let (Some(ls), Some(rs)) = (unwrap_option_sort(l_sort), unwrap_option_sort(r_sort))
+            else {
+                return false;
+            };
+            same_ordered_enum_defs(ls, inner, lhs_idx, rs, rhs_idx)
+        }
+        TermType::Set { ty: inner } => {
+            let (Some(ls), Some(rs)) = (unwrap_set_sort(l_sort), unwrap_set_sort(r_sort)) else {
+                return false;
+            };
+            same_ordered_enum_defs(ls, inner, lhs_idx, rs, rhs_idx)
+        }
+        TermType::Record { rty } => {
+            if rty.is_empty() {
+                return true;
+            }
+            let (Some(lr), Some(rr)) = (
+                lhs_idx.record_types_by_sort.get(l_sort),
+                rhs_idx.record_types_by_sort.get(r_sort),
+            ) else {
+                return false;
+            };
+            lr.fields.len() == rty.len()
+                && rr.fields.len() == rty.len()
+                && rty.values().enumerate().all(|(i, fty)| {
+                    same_ordered_enum_defs(&lr.fields[i].1, fty, lhs_idx, &rr.fields[i].1, rhs_idx)
+                })
+        }
+        _ => true,
+    }
+}
+
+fn check_term_type_schema_compat(
+    path: &str,
+    l_ty: &TermType,
+    r_ty: &TermType,
+    em: &mut SmtEmitter,
+) {
+    if l_ty == r_ty {
+        return;
+    }
+    match (l_ty, r_ty) {
+        (TermType::Option { ty: lt }, TermType::Option { ty: rt }) => {
+            check_term_type_schema_compat(path, lt, rt, em);
+        }
+        (TermType::Option { .. }, _) | (_, TermType::Option { .. }) => {
+            em.note_unsupported(format!(
+                "双侧 Cedar 上下文属性 `{path}` 必填性不一致（一侧可选、一侧必填），无法无损桥接"
+            ));
+        }
+        (TermType::Record { rty: l_rty }, TermType::Record { rty: r_rty }) => {
+            for (k, lt) in l_rty.iter() {
+                let sub = format!("{path}.{k}");
+                match r_rty.get(k) {
+                    Some(rt) => check_term_type_schema_compat(&sub, lt, rt, em),
+                    None => em.note_unsupported(format!(
+                        "双侧 Cedar 上下文封闭记录属性 `{sub}` 仅在左侧声明，无法无损桥接"
+                    )),
+                }
+            }
+            for k in r_rty.keys() {
+                if !l_rty.contains_key(k) {
+                    em.note_unsupported(format!(
+                        "双侧 Cedar 上下文封闭记录属性 `{path}.{k}` 仅在右侧声明，无法无损桥接"
+                    ));
+                }
+            }
+        }
+        _ => {
+            em.note_unsupported(format!(
+                "双侧 Cedar 上下文属性 `{path}` 类型不一致（{l_ty:?} vs {r_ty:?}），无法无损桥接"
+            ));
+        }
+    }
+}
+
+fn check_dual_context_schema_compat(
+    lhs_env: &CompiledEnvBundle,
+    lhs_plan: &CedarAnchorPlan,
+    rhs_env: &CompiledEnvBundle,
+    rhs_plan: &CedarAnchorPlan,
+    em: &mut SmtEmitter,
+) {
+    if std::ptr::eq(lhs_env, rhs_env) {
+        return;
+    }
+    let l_ctx_ty = lhs_env.symenv().request.context.type_of();
+    let r_ctx_ty = rhs_env.symenv().request.context.type_of();
+    match (&l_ctx_ty, &r_ctx_ty) {
+        (TermType::Record { rty: l_rty }, TermType::Record { rty: r_rty }) => {
+            let l_skip = |k: &str| is_hoisted_context_attr(k) || lhs_plan.leaf_vars.contains_key(k);
+            let r_skip = |k: &str| is_hoisted_context_attr(k) || rhs_plan.leaf_vars.contains_key(k);
+            for (k, lt) in l_rty.iter() {
+                if l_skip(k.as_str()) {
+                    continue;
+                }
+                let path = format!("context.{k}");
+                match r_rty.get(k) {
+                    Some(rt) if !r_skip(k.as_str()) => {
+                        check_term_type_schema_compat(&path, lt, rt, em);
+                    }
+                    _ => {
+                        em.note_unsupported(format!(
+                            "双侧 Cedar 上下文属性 `{path}` 仅在左侧声明，封闭记录语义下无法无损桥接"
+                        ));
+                    }
+                }
+            }
+            for k in r_rty.keys() {
+                if r_skip(k.as_str()) {
+                    continue;
+                }
+                if !l_rty.contains_key(k) || l_skip(k.as_str()) {
+                    em.note_unsupported(format!(
+                        "双侧 Cedar 上下文属性 `context.{k}` 仅在右侧声明，封闭记录语义下无法无损桥接"
+                    ));
+                }
+            }
+        }
+        _ => {
+            if l_ctx_ty != r_ctx_ty {
+                em.note_unsupported(format!(
+                    "双侧 Cedar 上下文根类型不一致（{l_ctx_ty:?} vs {r_ctx_ty:?}），无法无损桥接"
+                ));
+            }
+        }
+    }
+}
+
 fn bridge_anchored_path_pair(
     lap: &AnchoredPathVar,
     lhs_idx: &CedarScriptIndex,
     rap: &AnchoredPathVar,
     rhs_idx: &CedarScriptIndex,
-    candidates_by_ty: &BTreeMap<String, Vec<(String, String)>>,
     em: &mut SmtEmitter,
 ) {
+    let l_is_opt = lap.pres_var.is_some();
+    let r_is_opt = rap.pres_var.is_some();
     let (Some((ls, lsort)), Some((rs, rsort))) =
         (lhs_idx.var_smt(&lap.val_var), rhs_idx.var_smt(&rap.val_var))
     else {
+        if l_is_opt != r_is_opt {
+            em.note_unsupported(format!(
+                "双侧 Cedar 锚定路径必填性不一致（`{}` vs `{}`），无法无损桥接",
+                lap.val_var, rap.val_var
+            ));
+        } else if lap.val_ty != rap.val_ty {
+            em.note_unsupported(format!(
+                "双侧 Cedar 锚定路径类型不一致（`{}`: {:?} vs `{}`: {:?}），无法无损桥接",
+                lap.val_var, lap.val_ty, rap.val_var, rap.val_ty
+            ));
+        }
         return;
     };
     let lp = lap
@@ -2132,9 +2765,20 @@ fn bridge_anchored_path_pair(
         .and_then(|v| rhs_idx.var_smt(v))
         .map(|(s, _)| s)
         .unwrap_or("true");
-    if lp != "true" || rp != "true" {
+    let req_mismatch = l_is_opt != r_is_opt || (lp == "true") != (rp == "true");
+    if req_mismatch {
+        em.note_unsupported(format!(
+            "双侧 Cedar 锚定路径必填性不一致（`{}` vs `{}`），无法无损桥接",
+            lap.val_var, rap.val_var
+        ));
+    } else if lp != "true" || rp != "true" {
         em.assert(format!("(= {lp} {rp})"));
     }
+    let guard = if req_mismatch {
+        smt_and_many(&[lp, rp])
+    } else {
+        lp.to_string()
+    };
     if let Some(val_eq) = bridge_smt_values(
         ls,
         lsort,
@@ -2144,23 +2788,33 @@ fn bridge_anchored_path_pair(
         rsort,
         &rap.val_ty,
         rhs_idx,
-        candidates_by_ty,
+        em,
     ) {
-        if lp == "true" {
+        if guard == "true" {
             em.assert(val_eq);
         } else {
-            em.assert(format!("(=> {lp} {val_eq})"));
+            em.assert(format!("(=> {guard} {val_eq})"));
         }
     }
-    if lsort == rsort
-        && lap.val_ty == rap.val_ty
-        && let (Some(li), Some(ri)) = (em.bridged_int_of_bv(ls), em.bridged_int_of_bv(rs))
-    {
-        let ieq = format!("(= {li} {ri})");
-        if lp == "true" {
-            em.assert(ieq);
-        } else {
-            em.assert(format!("(=> {lp} {ieq})"));
+    if lsort == rsort && lap.val_ty == rap.val_ty {
+        let int_pair = em
+            .bridged_int_of_bv(ls)
+            .zip(em.bridged_int_of_bv(rs))
+            .or_else(|| {
+                let l_dec = format!("(decimalVal {ls})");
+                let r_dec = format!("(decimalVal {rs})");
+                em.bridged_int_of_bv(&l_dec)
+                    .zip(em.bridged_int_of_bv(&r_dec))
+            })
+            .map(|(li, ri)| (li.to_string(), ri.to_string()));
+        if let Some((li, ri)) = int_pair {
+            let ieq = format!("(= {li} {ri})");
+            if guard == "true" {
+                em.assert(ieq);
+            } else {
+                em.assert(format!("(=> {guard} {ieq})"));
+            }
+            em.record_int_bridge_peer(&li, &ri);
         }
     }
 }
@@ -2173,6 +2827,7 @@ fn collect_entity_ancestors_eqs(
     lhs_idx: &CedarScriptIndex,
     rhs_idx: &CedarScriptIndex,
     candidates_by_ty: &BTreeMap<String, Vec<(String, String)>>,
+    em: &mut SmtEmitter,
 ) -> Vec<String> {
     let mut eqs = Vec::new();
     let prefix = format!("ancs[{ety}, ");
@@ -2184,8 +2839,18 @@ fn collect_entity_ancestors_eqs(
             continue;
         };
         let Some(r_uuf) = rhs_idx.uufs_by_id.get(uuf_id) else {
+            em.note_unsupported(format!(
+                "双侧实体祖先关系 `{uuf_id}` 仅存在于左侧 Cedar 符号索引，无法无损桥接"
+            ));
             continue;
         };
+        if let (Some(l_es), Some(r_es)) = (
+            unwrap_set_sort(&l_uuf.ret_sort),
+            unwrap_set_sort(&r_uuf.ret_sort),
+        ) && !check_entity_enum_compat(anc_ety, l_es, lhs_idx, r_es, rhs_idx, em)
+        {
+            continue;
+        }
         let l_set = format!("({} {l_smt})", l_uuf.smt_name);
         let r_set = format!("({} {r_smt})", r_uuf.smt_name);
         if l_uuf.ret_sort == r_uuf.ret_sort {
@@ -2203,6 +2868,16 @@ fn collect_entity_ancestors_eqs(
             }
         }
     }
+    for uuf_id in rhs_idx.uufs_by_id.keys() {
+        if uuf_id.starts_with(&prefix)
+            && uuf_id.ends_with(']')
+            && !lhs_idx.uufs_by_id.contains_key(uuf_id)
+        {
+            em.note_unsupported(format!(
+                "双侧实体祖先关系 `{uuf_id}` 仅存在于右侧 Cedar 符号索引，无法无损桥接"
+            ));
+        }
+    }
     eqs
 }
 
@@ -2216,7 +2891,9 @@ fn bridge_entity_ancestors_for_pair(
     candidates_by_ty: &BTreeMap<String, Vec<(String, String)>>,
     em: &mut SmtEmitter,
 ) {
-    for eq in collect_entity_ancestors_eqs(l_smt, r_smt, ety, lhs_idx, rhs_idx, candidates_by_ty) {
+    for eq in
+        collect_entity_ancestors_eqs(l_smt, r_smt, ety, lhs_idx, rhs_idx, candidates_by_ty, em)
+    {
         em.assert(eq);
     }
 }
@@ -2226,26 +2903,40 @@ fn collect_entity_attrs_var_eq(
     lhs_idx: &CedarScriptIndex,
     rhs_attr: Option<&(String, TermType)>,
     rhs_idx: &CedarScriptIndex,
-    candidates_by_ty: &BTreeMap<String, Vec<(String, String)>>,
+    em: &mut SmtEmitter,
 ) -> Option<String> {
-    let (Some((l_var, l_ty)), Some((r_var, r_ty))) = (lhs_attr, rhs_attr) else {
-        return None;
+    let (l_var, l_ty, r_var, r_ty) = match (lhs_attr, rhs_attr) {
+        (Some((lv, lt)), Some((rv, rt))) => (lv, lt, rv, rt),
+        (None, None) => return None,
+        (Some((_, lt)), None) => {
+            if !matches!(lt, TermType::Record { rty } if rty.is_empty()) {
+                em.note_unsupported(format!(
+                    "双侧实体属性记录仅在左侧声明（{lt:?}），无法无损桥接"
+                ));
+            }
+            return None;
+        }
+        (None, Some((_, rt))) => {
+            if !matches!(rt, TermType::Record { rty } if rty.is_empty()) {
+                em.note_unsupported(format!(
+                    "双侧实体属性记录仅在右侧声明（{rt:?}），无法无损桥接"
+                ));
+            }
+            return None;
+        }
     };
     let (Some((l_smt, l_sort)), Some((r_smt, r_sort))) =
         (lhs_idx.var_smt(l_var), rhs_idx.var_smt(r_var))
     else {
+        if l_ty != r_ty {
+            em.note_unsupported(format!(
+                "双侧实体属性记录类型不一致（{l_ty:?} vs {r_ty:?}），无法无损桥接"
+            ));
+        }
         return None;
     };
     bridge_smt_values(
-        l_smt,
-        l_sort,
-        l_ty,
-        lhs_idx,
-        r_smt,
-        r_sort,
-        r_ty,
-        rhs_idx,
-        candidates_by_ty,
+        l_smt, l_sort, l_ty, lhs_idx, r_smt, r_sort, r_ty, rhs_idx, em,
     )
 }
 
@@ -2254,12 +2945,9 @@ fn bridge_entity_attrs_var_pair(
     lhs_idx: &CedarScriptIndex,
     rhs_attr: Option<&(String, TermType)>,
     rhs_idx: &CedarScriptIndex,
-    candidates_by_ty: &BTreeMap<String, Vec<(String, String)>>,
     em: &mut SmtEmitter,
 ) {
-    if let Some(eq) =
-        collect_entity_attrs_var_eq(lhs_attr, lhs_idx, rhs_attr, rhs_idx, candidates_by_ty)
-    {
+    if let Some(eq) = collect_entity_attrs_var_eq(lhs_attr, lhs_idx, rhs_attr, rhs_idx, em) {
         em.assert(eq);
     }
 }
@@ -2274,18 +2962,30 @@ fn bridge_smt_values(
     r_sort: &str,
     r_ty: &TermType,
     rhs_idx: &CedarScriptIndex,
-    candidates_by_ty: &BTreeMap<String, Vec<(String, String)>>,
+    em: &mut SmtEmitter,
 ) -> Option<String> {
-    if l_sort == r_sort && l_ty == r_ty {
+    if l_sort == r_sort
+        && l_ty == r_ty
+        && (std::ptr::eq(lhs_idx, rhs_idx)
+            || !term_type_contains_entity(l_ty)
+            || same_ordered_enum_defs(l_sort, l_ty, lhs_idx, r_sort, rhs_idx))
+    {
         return Some(format!("(= {l_expr} {r_expr})"));
     }
     match (l_ty, r_ty) {
         (TermType::Option { ty: lt }, TermType::Option { ty: rt }) => {
-            let l_inner_sort = unwrap_option_sort(l_sort)?;
-            let r_inner_sort = unwrap_option_sort(r_sort)?;
+            let (Some(l_inner_sort), Some(r_inner_sort)) =
+                (unwrap_option_sort(l_sort), unwrap_option_sort(r_sort))
+            else {
+                em.note_unsupported(format!(
+                    "双侧 Cedar 桥接无法解析 Option sort `{l_sort}` vs `{r_sort}`"
+                ));
+                return None;
+            };
             let l_is = format!("((_ is some) {l_expr})");
             let r_is = format!("((_ is some) {r_expr})");
             let pres_eq = format!("(= {l_is} {r_is})");
+            let before = em.unsupported_reasons.len();
             let inner = bridge_smt_values(
                 &format!("(val {l_expr})"),
                 l_inner_sort,
@@ -2295,22 +2995,78 @@ fn bridge_smt_values(
                 r_inner_sort,
                 rt,
                 rhs_idx,
-                candidates_by_ty,
+                em,
             );
             match inner {
                 Some(eq) => Some(smt_and_many(&[&pres_eq, &format!("(=> {l_is} {eq})")])),
-                None => Some(pres_eq),
+                None => {
+                    if em.unsupported_reasons.len() == before {
+                        em.note_unsupported(format!(
+                            "双侧 Cedar 桥接 Option 内部类型不兼容或暂不支持（`{l_inner_sort}` vs `{r_inner_sort}`）"
+                        ));
+                    }
+                    None
+                }
             }
         }
+        (TermType::Option { .. }, _) | (_, TermType::Option { .. }) => {
+            em.note_unsupported(format!(
+                "双侧 Cedar 桥接属性必填性不一致（{l_ty:?} / `{l_sort}` vs {r_ty:?} / `{r_sort}`）"
+            ));
+            None
+        }
         (TermType::Entity { ety: le }, TermType::Entity { ety: re }) if le == re => {
-            let l_eid = entity_eid_smt_checked(l_expr, l_sort, lhs_idx)?;
-            let r_eid = entity_eid_smt_checked(r_expr, r_sort, rhs_idx)?;
+            let ety_name = le.to_string();
+            if !check_entity_enum_compat(&ety_name, l_sort, lhs_idx, r_sort, rhs_idx, em) {
+                return None;
+            }
+            let (Some(l_eid), Some(r_eid)) = (
+                entity_eid_smt_checked(l_expr, l_sort, lhs_idx),
+                entity_eid_smt_checked(r_expr, r_sort, rhs_idx),
+            ) else {
+                em.note_unsupported(format!(
+                    "枚举实体 `{le}` 包含超出 SMT-LIB 2.6/2.7 范围 (> 0x2FFFF) 的成员 EID"
+                ));
+                return None;
+            };
             Some(format!("(= {l_eid} {r_eid})"))
         }
         (TermType::Record { rty: l_rty }, TermType::Record { rty: r_rty }) => {
-            let l_rec = lhs_idx.record_types_by_sort.get(l_sort)?;
-            let r_rec = rhs_idx.record_types_by_sort.get(r_sort)?;
+            if l_rty.is_empty() && r_rty.is_empty() {
+                return Some("true".to_string());
+            }
+            let mut had_mismatch = false;
+            for lname in l_rty.keys() {
+                if !r_rty.contains_key(lname) {
+                    em.note_unsupported(format!(
+                        "双侧封闭记录属性 `{lname}` 仅在左侧声明，无法无损桥接"
+                    ));
+                    had_mismatch = true;
+                }
+            }
+            for rname in r_rty.keys() {
+                if !l_rty.contains_key(rname) {
+                    em.note_unsupported(format!(
+                        "双侧封闭记录属性 `{rname}` 仅在右侧声明，无法无损桥接"
+                    ));
+                    had_mismatch = true;
+                }
+            }
+            let (Some(l_rec), Some(r_rec)) = (
+                lhs_idx.record_types_by_sort.get(l_sort),
+                rhs_idx.record_types_by_sort.get(r_sort),
+            ) else {
+                if !had_mismatch {
+                    em.note_unsupported(format!(
+                        "双侧 Cedar 桥接缺少记录 sort 元数据 `{l_sort}` vs `{r_sort}`"
+                    ));
+                }
+                return None;
+            };
             if l_rec.fields.len() != l_rty.len() || r_rec.fields.len() != r_rty.len() {
+                em.note_unsupported(format!(
+                    "双侧 Cedar 桥接记录 sort 选择器数量不匹配 `{l_sort}` vs `{r_sort}`"
+                ));
                 return None;
             }
             let mut eqs = Vec::new();
@@ -2323,42 +3079,84 @@ fn bridge_smt_values(
                 let rfsort = &r_rec.fields[ri].1;
                 let l_sel = format!("({l_sort}_a{li} {l_expr})");
                 let r_sel = format!("({r_sort}_a{ri} {r_expr})");
-                if let Some(sub) = bridge_smt_values(
-                    &l_sel,
-                    lfsort,
-                    lfty,
-                    lhs_idx,
-                    &r_sel,
-                    rfsort,
-                    rfty,
-                    rhs_idx,
-                    candidates_by_ty,
+                let before = em.unsupported_reasons.len();
+                match bridge_smt_values(
+                    &l_sel, lfsort, lfty, lhs_idx, &r_sel, rfsort, rfty, rhs_idx, em,
                 ) {
-                    eqs.push(sub);
+                    Some(sub) => eqs.push(sub),
+                    None => {
+                        if em.unsupported_reasons.len() == before {
+                            em.note_unsupported(format!(
+                                "双侧封闭记录属性 `{lname}` 类型不兼容或暂不支持（`{lfsort}` vs `{rfsort}`）"
+                            ));
+                        }
+                        had_mismatch = true;
+                    }
                 }
             }
-            let refs: Vec<&str> = eqs.iter().map(String::as_str).collect();
-            Some(smt_and_many(&refs))
+            if had_mismatch {
+                None
+            } else {
+                let refs: Vec<&str> = eqs.iter().map(String::as_str).collect();
+                Some(smt_and_many(&refs))
+            }
         }
-        (TermType::Set { ty: lt }, TermType::Set { ty: rt }) if lt == rt => {
-            if let TermType::Entity { ety } = lt.as_ref() {
-                let mut eqs = vec![format!(
-                    "(= (= {l_expr} (as set.empty {l_sort})) (= {r_expr} (as set.empty {r_sort})))"
-                )];
-                if let Some(cands) = candidates_by_ty.get(&ety.to_string()) {
-                    for (cl, cr) in cands {
+        (TermType::Set { ty: lt }, TermType::Set { ty: rt }) => {
+            if lt != rt {
+                em.note_unsupported(format!(
+                    "双侧 Cedar 桥接集合元素类型不一致（{lt:?} / `{l_sort}` vs {rt:?} / `{r_sort}`）"
+                ));
+                return None;
+            }
+            if let TermType::Entity { ety } = lt.as_ref()
+                && let (Some(l_es), Some(r_es)) = (unwrap_set_sort(l_sort), unwrap_set_sort(r_sort))
+            {
+                let ety_name = ety.to_string();
+                if !check_entity_enum_compat(&ety_name, l_es, lhs_idx, r_es, rhs_idx, em) {
+                    return None;
+                }
+                if let (Some(l_info), Some(r_info)) = (
+                    lhs_idx.entity_types_by_sort.get(l_es),
+                    rhs_idx.entity_types_by_sort.get(r_es),
+                ) && let (Some(lm), Some(rm)) = (&l_info.enum_members, &r_info.enum_members)
+                {
+                    if lm.iter().any(|m| has_unsupported_smt_unicode(m))
+                        || rm.iter().any(|m| has_unsupported_smt_unicode(m))
+                    {
+                        em.note_unsupported(format!(
+                            "枚举实体 `{ety}` 包含超出 SMT-LIB 2.6/2.7 范围 (> 0x2FFFF) 的成员 EID"
+                        ));
+                        return None;
+                    }
+                    let mut eqs = Vec::with_capacity(lm.len());
+                    for (li, m) in lm.iter().enumerate() {
+                        let cl = format!("{l_es}_m{li}");
+                        let Some(ri) = rm.iter().position(|x| x == m) else {
+                            em.note_unsupported(format!(
+                                "双侧封闭枚举实体 `{ety}` 成员集合不一致，无法无损桥接"
+                            ));
+                            return None;
+                        };
+                        let cr = format!("{r_es}_m{ri}");
                         eqs.push(format!(
                             "(= (set.member {cl} {l_expr}) (set.member {cr} {r_expr}))"
                         ));
                     }
+                    let refs: Vec<&str> = eqs.iter().map(String::as_str).collect();
+                    return Some(smt_and_many(&refs));
                 }
-                let refs: Vec<&str> = eqs.iter().map(String::as_str).collect();
-                Some(smt_and_many(&refs))
-            } else {
-                None
             }
+            em.note_unsupported(format!(
+                "双侧 Cedar 桥接暂不支持跨 sort 集合类型 `{l_sort}` vs `{r_sort}`（如 `Set<Record>` 或开放 `Set<Entity>`）"
+            ));
+            None
         }
-        _ => None,
+        _ => {
+            em.note_unsupported(format!(
+                "双侧 Cedar 桥接遇到不兼容的值类型（{l_ty:?} / `{l_sort}` vs {r_ty:?} / `{r_sort}`）"
+            ));
+            None
+        }
     }
 }
 
@@ -3447,7 +4245,8 @@ fn sym_arg_eq_prefer_bv(x: &SymVal, y: &SymVal, em: &SmtEmitter) -> Option<Strin
     }
     let both_absent = format!("(and (not {}) (not {}))", x.pres, y.pres);
     let bv_pair = match (&x.payload, &y.payload) {
-        (SymPayload::Int { smt: ix, .. }, SymPayload::Int { smt: iy, .. }) => {
+        (SymPayload::Int { smt: ix, .. }, SymPayload::Int { smt: iy, .. })
+        | (SymPayload::Decimal(ix), SymPayload::Decimal(iy)) => {
             em.bridged_bv_of_int(ix).zip(em.bridged_bv_of_int(iy))
         }
         _ => None,
@@ -3772,14 +4571,45 @@ pub fn mirror_eq_expr(fv: &SymVal, target: &SymVal, mirror: MirrorMode) -> Strin
     }
 }
 
-fn is_symmetric_pin(pin: &EventPin) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum SlotMirrorSource {
+    Principal,
+    Resource,
+    Context(Vec<String>),
+}
+
+fn pin_mirror_source(pin: &EventPin) -> Option<SlotMirrorSource> {
     match pin.root() {
-        EventPinRoot::Context => true,
-        EventPinRoot::Scope => matches!(
-            pin.target_path(),
-            [r] if r == "principal" || r == "resource"
-        ),
+        EventPinRoot::Context => Some(SlotMirrorSource::Context(pin.target_path().to_vec())),
+        EventPinRoot::Scope => match pin.target_path() {
+            [r] if r == "principal" => Some(SlotMirrorSource::Principal),
+            [r] if r == "resource" => Some(SlotMirrorSource::Resource),
+            _ => None,
+        },
     }
+}
+
+fn prefer_int2bv_for_symval(val: &SymVal, em: &mut SmtEmitter) {
+    match &val.payload {
+        SymPayload::Int { smt: iv, .. } | SymPayload::Decimal(iv) => {
+            em.prefer_int2bv_bridge(iv);
+        }
+        SymPayload::Record(fields) => {
+            for fv in fields.values() {
+                prefer_int2bv_for_symval(fv, em);
+            }
+        }
+        SymPayload::FiniteSet(items) => {
+            for item in items {
+                prefer_int2bv_for_symval(item, em);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_symmetric_pin(pin: &EventPin) -> bool {
+    pin_mirror_source(pin).is_some()
 }
 
 fn sig_valid_sides(sig: &EventSigInfo) -> Vec<usize> {
@@ -3932,12 +4762,36 @@ pub fn declare_event_slot(
         fields,
     };
 
+    // 接入 `tracked_field_sort_collisions`：对当前槽位可达签名上存在跨签名/跨侧 sort 判别式冲突的字段保守标记。
+    for (path, decls) in universe.tracked_field_sort_collisions() {
+        let tracked_disc = universe
+            .tracked_fields
+            .get(&path)
+            .map(std::mem::discriminant);
+        let hits_slot = decls.is_empty()
+            || decls.iter().any(|(sig_id, s)| {
+                slot.matches_sig(*sig_id) != "false"
+                    && Some(std::mem::discriminant(s)) != tracked_disc
+            });
+        if hits_slot {
+            em.note_unsupported(format!(
+                "被追踪字段 `{}` 存在跨签名或跨侧类型冲突",
+                path.join(".")
+            ));
+        }
+    }
+
     // 施加各签名的字段声明/必填/实体类型收窄约束。
     for sig in &universe.signatures {
         let is_sig = slot.matches_sig(sig.id);
         if is_sig == "false" {
             continue;
         }
+        let valid_sides = sig_valid_sides(sig);
+        let all_valid_have_sorts = valid_sides.len() > 1
+            && valid_sides
+                .iter()
+                .all(|s| sig.side_field_sorts.contains_key(s));
         for (path, fv) in &slot.fields {
             if sig.dynamic_any_fields.contains(path) {
                 em.note_unsupported(format!(
@@ -3970,6 +4824,37 @@ pub fn declare_event_slot(
                     sig.kind,
                     path.join(".")
                 ));
+            }
+            if all_valid_have_sorts {
+                let declared_sides: Vec<usize> = valid_sides
+                    .iter()
+                    .copied()
+                    .filter(|s| {
+                        sig.side_field_sorts
+                            .get(s)
+                            .is_some_and(|m| m.contains_key(path))
+                    })
+                    .collect();
+                if !declared_sides.is_empty() && declared_sides.len() < valid_sides.len() {
+                    let any_declaring_optional = declared_sides.iter().any(|&s| {
+                        let is_req = sig
+                            .side_required_fields
+                            .get(&s)
+                            .is_some_and(|r| r.contains(path));
+                        let is_pinned =
+                            mirror != MirrorMode::Unchecked && side_has_any_pin_for(sig, s, path);
+                        !is_req && !is_pinned
+                    });
+                    if any_declaring_optional {
+                        em.note_unsupported(format!(
+                            "事件签名 {}::{}::{} 的可选字段 `{}` 仅在部分策略版本中声明，单 sort 槽无法表达非声明侧的异类型值",
+                            sig.namespace.join("::"),
+                            sig.action,
+                            sig.kind,
+                            path.join(".")
+                        ));
+                    }
+                }
             }
             match sig.fields.get(path) {
                 None => {
@@ -4063,15 +4948,57 @@ pub fn declare_event_slot(
                     .unwrap_or_default(),
             };
             let primary_side_valid = valid_sides.contains(&0);
+            let mut deferred_pins: BTreeSet<Vec<String>> = BTreeSet::new();
             for pin in shared_pins {
                 if let Some(fv) = slot.fields.get(pin.field_path()) {
-                    emit_guarded(em, fv.pres_var.clone());
                     if primary_side_valid
                         && is_symmetric_pin(pin)
                         && bound_mirrors.insert(pin.field_path().to_vec())
                     {
                         let target = current_bridge.resolve_pin_target(pin);
-                        emit_guarded(em, mirror_eq_expr(&fv.as_sym_val(), &target, mirror));
+                        prefer_int2bv_for_symval(&target, em);
+                        if let Some(reason) = target.unsupported_reason() {
+                            em.note_unsupported(reason.to_string());
+                            deferred_pins.insert(pin.field_path().to_vec());
+                            continue;
+                        }
+                        if valid_sides.len() > 1 {
+                            if target.is_statically_absent() {
+                                if mirror == MirrorMode::Strict {
+                                    // 主侧缺少共享 pin 目标路径而其他侧可能存在该路径时，严禁全局同时断言
+                                    // `fv.pres == true` 与 `(not fv.pres)` 导致整帧空真 UNSAT；交由各侧 `side_event_ok` 判定。
+                                    em.note_unsupported(format!(
+                                        "双侧共享 pin `{}` 在主侧缺少目标路径 `{}`，交由逐侧 `side_event_ok` 判定",
+                                        pin.field_path().join("."),
+                                        pin.target_path().join(".")
+                                    ));
+                                    deferred_pins.insert(pin.field_path().to_vec());
+                                } else {
+                                    emit_guarded(em, fv.pres_var.clone());
+                                }
+                                continue;
+                            }
+                            let fv_sym = fv.as_sym_val();
+                            if matches!(
+                                sym_dom_eq_checked(&fv_sym, &target).as_deref(),
+                                None | Some("false")
+                            ) {
+                                em.note_unsupported(format!(
+                                    "双侧共享 pin `{}` 与主侧目标路径 `{}` 类型不兼容，交由逐侧 `side_event_ok` 判定",
+                                    pin.field_path().join("."),
+                                    pin.target_path().join(".")
+                                ));
+                                deferred_pins.insert(pin.field_path().to_vec());
+                                continue;
+                            }
+                            emit_guarded(em, fv.pres_var.clone());
+                            emit_guarded(em, mirror_eq_expr(&fv_sym, &target, mirror));
+                        } else {
+                            emit_guarded(em, fv.pres_var.clone());
+                            emit_guarded(em, mirror_eq_expr(&fv.as_sym_val(), &target, mirror));
+                        }
+                    } else if !deferred_pins.contains(pin.field_path()) {
+                        emit_guarded(em, fv.pres_var.clone());
                     }
                 }
             }
@@ -4083,6 +5010,13 @@ pub fn declare_event_slot(
                 if should_globally_mirror_scope_field(sig, &valid_sides, &field_path)
                     && let Some(fv) = slot.fields.get(&field_path)
                 {
+                    if let Some(reason) = scope_val.unsupported_reason() {
+                        em.note_unsupported(reason.to_string());
+                        continue;
+                    }
+                    if valid_sides.len() > 1 && scope_val.is_statically_absent() {
+                        continue;
+                    }
                     emit_guarded(em, mirror_eq_expr(&fv.as_sym_val(), scope_val, mirror));
                 }
             }
@@ -4198,7 +5132,15 @@ pub fn side_event_ok(
                             && is_symmetric_pin(pin)
                         {
                             let target = bridge.resolve_pin_target(pin);
-                            conds.push(mirror_eq_expr(&fv.as_sym_val(), &target, mirror));
+                            prefer_int2bv_for_symval(&target, em);
+                            if let Some(reason) = target.unsupported_reason() {
+                                em.note_unsupported(reason.to_string());
+                            } else if target.is_statically_absent() && mirror == MirrorMode::Strict
+                            {
+                                conds.push("false".to_string());
+                            } else {
+                                conds.push(mirror_eq_expr(&fv.as_sym_val(), &target, mirror));
+                            }
                         }
                     }
                 }
@@ -4213,12 +5155,79 @@ pub fn side_event_ok(
                     let field_path = vec![field_name.to_string()];
                     let globally_mirrored = is_cur_sig
                         && should_globally_mirror_scope_field(sig, &valid_sides, &field_path);
-                    if !globally_mirrored
+                    let need_per_side = !globally_mirrored
+                        || (valid_sides.len() > 1 && scope_val.is_statically_absent());
+                    if need_per_side
                         && side_declares_field(sig, side_idx, &field_path)
                         && !side_has_any_pin_for(sig, side_idx, &field_path)
                         && let Some(fv) = slot.fields.get(&field_path)
                     {
-                        conds.push(mirror_eq_expr(&fv.as_sym_val(), scope_val, mirror));
+                        if let Some(reason) = scope_val.unsupported_reason() {
+                            em.note_unsupported(reason.to_string());
+                        } else {
+                            conds.push(mirror_eq_expr(&fv.as_sym_val(), scope_val, mirror));
+                        }
+                    }
+                }
+            } else if mirror == MirrorMode::Strict {
+                // `dogwood-language` `conformance.rs:524-575`：在 `MirrorRule::Strict` 下，
+                // 同一签名同侧绑定到相同 `MirrorSource`（含隐式未固定 `callerPrincipal` /
+                // `callerResource` 与多个对称 `pin`）的字段在合规历史事件中必须同在场且 `dom_eq`。
+                let mut mirrors_by_source: BTreeMap<SlotMirrorSource, Vec<Vec<String>>> =
+                    BTreeMap::new();
+                if let Some(pins) = sig.side_pins.get(side_idx) {
+                    for pin in pins {
+                        if let Some(src) = pin_mirror_source(pin) {
+                            let fp = pin.field_path().to_vec();
+                            let group = mirrors_by_source.entry(src).or_default();
+                            if !group.contains(&fp) {
+                                group.push(fp);
+                            }
+                        }
+                    }
+                }
+                for (field_name, src) in [
+                    ("callerPrincipal", SlotMirrorSource::Principal),
+                    ("callerResource", SlotMirrorSource::Resource),
+                ] {
+                    let fp = vec![field_name.to_string()];
+                    if side_declares_field(sig, side_idx, &fp)
+                        && !side_has_any_pin_for(sig, side_idx, &fp)
+                    {
+                        let group = mirrors_by_source.entry(src).or_default();
+                        if !group.contains(&fp) {
+                            group.push(fp);
+                        }
+                    }
+                }
+                for group in mirrors_by_source.values() {
+                    let fvs: Vec<(&[String], &SymFieldVar)> = group
+                        .iter()
+                        .filter_map(|p| slot.fields.get(p).map(|fv| (p.as_slice(), fv)))
+                        .collect();
+                    let Some(((first_path, first_fv), rest)) = fvs.split_first() else {
+                        continue;
+                    };
+                    let first_sv = first_fv.as_sym_val();
+                    for &(other_path, other_fv) in rest {
+                        let other_sv = other_fv.as_sym_val();
+                        match sym_opt_dom_eq_checked(Some(&first_sv), Some(&other_sv)) {
+                            Some(eq) => {
+                                if eq != "true" {
+                                    conds.push(eq);
+                                }
+                            }
+                            None => {
+                                em.note_unsupported(format!(
+                                    "事件签名 {}::{}::{} 同源镜像字段 `{}` 与 `{}` 无法受检比较",
+                                    sig.namespace.join("::"),
+                                    sig.action,
+                                    sig.kind,
+                                    first_path.join("."),
+                                    other_path.join(".")
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -5050,6 +6059,1269 @@ mod tests {
                 .lines
                 .iter()
                 .any(|l| l.contains(closed_ty) && l.contains("Demo::UnusedEnum"))
+        );
+    }
+
+    #[test]
+    fn c1_dual_side_tracks_unreferenced_field_diffs_and_extension_types() {
+        let base_schema = r#"
+            namespace Demo {
+                entity Role enum ["admin", "ops"];
+                entity Agent;
+                entity Account;
+                action "Approve" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { note?: String, role?: Role } },
+                };
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { amount: Long } },
+                };
+            }
+        "#;
+        let pol_src = r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { temporal { formerly within 10m Demo::Action::"Approve"::request{} } };
+        "#;
+        let svc = ServiceSchema::defaults();
+        let cfg = AnalysisConfig::default();
+        let mk = |schema: &str| {
+            let ps = PolicySchema::from_cedarschema_str(schema).expect("schema");
+            CompiledDogwoodBundle::from_source(pol_src, &svc, &ps, &cfg).expect("bundle")
+        };
+
+        let lhs = mk(base_schema);
+        let transfer_env = lhs
+            .envs()
+            .iter()
+            .find(|e| AsRef::<str>::as_ref(e.env().action().id()) == "Transfer")
+            .expect("Transfer env")
+            .env();
+        let note_path = vec!["input".to_string(), "note".to_string()];
+        let role_path = vec!["input".to_string(), "role".to_string()];
+        let extra_path = vec!["input".to_string(), "extra".to_string()];
+
+        // Single-bundle stays compact: unreferenced fields are omitted from `tracked_fields`.
+        let u_single = EventUniverse::build(&[&lhs], transfer_env);
+        assert!(!u_single.tracked_fields.contains_key(&note_path));
+        assert!(!u_single.tracked_fields.contains_key(&role_path));
+
+        // 1. Optional vs required unreferenced `input.note`.
+        let rhs_req = mk(&base_schema.replace("note?: String", "note: String"));
+        let u_req = EventUniverse::build(&[&lhs, &rhs_req], transfer_env);
+        assert!(u_req.tracked_fields.contains_key(&note_path));
+        let mut em_req = SmtEmitter::new(20);
+        let br = dummy_bridge("p_eid", "r_eid");
+        let h_req = declare_event_slot(
+            &mut em_req,
+            &u_req,
+            "h0",
+            None,
+            false,
+            &br,
+            MirrorMode::Strict,
+            "true",
+        );
+        assert!(em_req.unsupported_reasons.is_empty());
+        let note_pres = h_req.fields[&note_path].pres_var.clone();
+        let start0 = em_req.lines.len();
+        let _ok0 = side_event_ok(&h_req, 0, &u_req, MirrorMode::Strict, None, &mut em_req);
+        let start1 = em_req.lines.len();
+        let _ok1 = side_event_ok(&h_req, 1, &u_req, MirrorMode::Strict, None, &mut em_req);
+        assert!(
+            !em_req.lines[start0..start1]
+                .iter()
+                .any(|l| l.contains(&note_pres))
+        );
+        assert!(
+            em_req.lines[start1..]
+                .iter()
+                .any(|l| l.contains(&note_pres))
+        );
+
+        // 2. Narrowed unreferenced enum `Demo::Role` (`["admin", "ops"]` vs `["admin"]`).
+        let rhs_enum = mk(&base_schema.replace(r#"["admin", "ops"]"#, r#"["admin"]"#));
+        let u_enum = EventUniverse::build(&[&lhs, &rhs_enum], transfer_env);
+        assert!(u_enum.tracked_fields.contains_key(&role_path));
+        let mut em_enum = SmtEmitter::new(21);
+        let h_enum = declare_event_slot(
+            &mut em_enum,
+            &u_enum,
+            "h0",
+            None,
+            false,
+            &br,
+            MirrorMode::Strict,
+            "true",
+        );
+        assert!(em_enum.unsupported_reasons.is_empty());
+        let e0_start = em_enum.lines.len();
+        let _ok0 = side_event_ok(&h_enum, 0, &u_enum, MirrorMode::Strict, None, &mut em_enum);
+        let e1_start = em_enum.lines.len();
+        let _ok1 = side_event_ok(&h_enum, 1, &u_enum, MirrorMode::Strict, None, &mut em_enum);
+        assert!(
+            em_enum.lines[e0_start..e1_start]
+                .iter()
+                .any(|l| l.contains("\"ops\""))
+        );
+        assert!(
+            !em_enum.lines[e1_start..]
+                .iter()
+                .any(|l| l.contains("\"ops\""))
+        );
+
+        // 3. Added unreferenced extension field `extra?: ipaddr` on `rhs` -> conservative unsupported.
+        let rhs_ext = mk(&base_schema.replace("role?: Role", "role?: Role, extra?: ipaddr"));
+        let u_ext = EventUniverse::build(&[&lhs, &rhs_ext], transfer_env);
+        assert!(u_ext.tracked_fields.contains_key(&extra_path));
+        let mut em_ext = SmtEmitter::new(22);
+        let _h_ext = declare_event_slot(
+            &mut em_ext,
+            &u_ext,
+            "h0",
+            None,
+            false,
+            &br,
+            MirrorMode::Strict,
+            "true",
+        );
+        assert!(!em_ext.unsupported_reasons.is_empty());
+
+        // 4. Added unreferenced optional scalar `extra?: String` on `rhs` -> conservative unsupported.
+        let rhs_opt_scalar = mk(&base_schema.replace("role?: Role", "role?: Role, extra?: String"));
+        let u_opt_scalar = EventUniverse::build(&[&lhs, &rhs_opt_scalar], transfer_env);
+        assert!(u_opt_scalar.tracked_fields.contains_key(&extra_path));
+        let mut em_opt_scalar = SmtEmitter::new(23);
+        let _h_opt = declare_event_slot(
+            &mut em_opt_scalar,
+            &u_opt_scalar,
+            "h0",
+            None,
+            false,
+            &br,
+            MirrorMode::Strict,
+            "true",
+        );
+        assert!(!em_opt_scalar.unsupported_reasons.is_empty());
+
+        // 5. Cross-side sort collision (`note: String` vs `note: Long`) -> collision reported & unsupported.
+        let rhs_sort = mk(&base_schema.replace("note?: String", "note: Long"));
+        let u_sort = EventUniverse::build(&[&lhs, &rhs_sort], transfer_env);
+        let cols = u_sort.tracked_field_sort_collisions();
+        assert!(cols.iter().any(|(p, _)| p == &note_path));
+        let mut em_sort = SmtEmitter::new(24);
+        let _h_sort = declare_event_slot(
+            &mut em_sort,
+            &u_sort,
+            "h0",
+            None,
+            false,
+            &br,
+            MirrorMode::Strict,
+            "true",
+        );
+        assert!(!em_sort.unsupported_reasons.is_empty());
+    }
+
+    #[test]
+    fn c1_historical_slot_same_mirror_source_consistency() {
+        let schema_src = r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Go" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { k: Long } },
+                };
+            }
+        "#;
+        let ev_src = r#"
+            decision event <A>::request {
+                ...inputs(A),
+                callerPrincipal: principalType(A),
+                pin actor: principalType(A) = principal,
+                pin k1: Long = context.input.k,
+                pin k2: Long = context.input.k,
+            }
+        "#;
+        let svc = ServiceSchema::builder()
+            .event_schema_str(ev_src)
+            .build()
+            .expect("svc");
+        let pol = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let cfg = AnalysisConfig::default();
+        let src = r#"permit(principal is Demo::Agent, action == Demo::Action::"Go", resource is Demo::Account);"#;
+        let bundle = CompiledDogwoodBundle::from_source(src, &svc, &pol, &cfg).expect("bundle");
+        let univ = EventUniverse::build(&[&bundle], bundle.envs()[0].env());
+        let br = dummy_bridge("p_eid", "r_eid");
+
+        let mut em_strict = SmtEmitter::new(25);
+        let h_strict = declare_event_slot(
+            &mut em_strict,
+            &univ,
+            "h0",
+            Some(&[0]),
+            false,
+            &br,
+            MirrorMode::Strict,
+            "true",
+        );
+        let before = em_strict.lines.len();
+        let _ok = side_event_ok(
+            &h_strict,
+            0,
+            &univ,
+            MirrorMode::Strict,
+            None,
+            &mut em_strict,
+        );
+        let strict_text = em_strict.lines[before..].join("\n");
+        let cp = &h_strict.fields[&vec!["callerPrincipal".to_string()]];
+        let actor = &h_strict.fields[&vec!["actor".to_string()]];
+        let k1 = &h_strict.fields[&vec!["k1".to_string()]];
+        let k2 = &h_strict.fields[&vec!["k2".to_string()]];
+        assert!(strict_text.contains(&cp.val_var) && strict_text.contains(&actor.val_var));
+        assert!(strict_text.contains(&cp.pres_var) && strict_text.contains(&actor.pres_var));
+        assert!(strict_text.contains(&k1.val_var) && strict_text.contains(&k2.val_var));
+
+        // Under `MirrorMode::Current`, a historical event with absent request-side scope allows distinct values.
+        let mut em_cur = SmtEmitter::new(26);
+        let h_cur = declare_event_slot(
+            &mut em_cur,
+            &univ,
+            "h0",
+            Some(&[0]),
+            false,
+            &br,
+            MirrorMode::Current,
+            "true",
+        );
+        let before_cur = em_cur.lines.len();
+        let _ok_cur = side_event_ok(&h_cur, 0, &univ, MirrorMode::Current, None, &mut em_cur);
+        let cur_text = em_cur.lines[before_cur..].join("\n");
+        let cp_cur = &h_cur.fields[&vec!["callerPrincipal".to_string()]];
+        assert!(!cur_text.contains(&cp_cur.val_var));
+    }
+
+    #[test]
+    fn m5_pinned_long_prefers_int2bv_while_unpinned_stays_sbv_to_int() {
+        let schema_src = r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { amount: Long, unused: Long } },
+                };
+            }
+        "#;
+        let ev_src = r#"
+            decision event <A>::request {
+                ...inputs(A),
+                pin amount: Long = context.input.amount,
+            }
+        "#;
+        let svc = ServiceSchema::builder()
+            .event_schema_str(ev_src)
+            .build()
+            .expect("svc");
+        let pol = PolicySchema::from_cedarschema_str(schema_src).expect("schema");
+        let cfg = AnalysisConfig::default();
+        let src = r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account);"#;
+        let bundle = CompiledDogwoodBundle::from_source(src, &svc, &pol, &cfg).expect("bundle");
+        let univ = EventUniverse::build(&[&bundle], bundle.envs()[0].env());
+
+        let mut em = SmtEmitter::new(27);
+        let mut bv_cache = BTreeMap::new();
+        let iv_amt = bridge_bv64_to_int("bv_amt", &mut em, &mut bv_cache);
+        let iv_amt_peer = bridge_bv64_to_int("rhs_bv_amt", &mut em, &mut bv_cache);
+        let iv_unused = bridge_bv64_to_int("bv_unused", &mut em, &mut bv_cache);
+        em.record_int_bridge_peer(&iv_amt, &iv_amt_peer);
+
+        let mut br = dummy_bridge("p_eid", "r_eid");
+        br.ctx_vals.insert(
+            vec!["input".into(), "amount".into()],
+            SymVal::present_int(iv_amt.clone()),
+        );
+        br.ctx_vals.insert(
+            vec!["input".into(), "unused".into()],
+            SymVal::present_int(iv_unused.clone()),
+        );
+
+        let cur = declare_event_slot(
+            &mut em,
+            &univ,
+            "cur",
+            Some(&univ.current_decision_sigs),
+            true,
+            &br,
+            MirrorMode::Strict,
+            "true",
+        );
+        let _ok = side_event_ok(&cur, 0, &univ, MirrorMode::Strict, Some(&br), &mut em);
+
+        assert!(
+            em.lines
+                .iter()
+                .any(|l| l == &format!("(assert (= bv_amt ((_ int2bv 64) {iv_amt})))"))
+        );
+        assert!(
+            em.lines
+                .iter()
+                .any(|l| l == &format!("(assert (= rhs_bv_amt ((_ int2bv 64) {iv_amt_peer})))"))
+        );
+        assert!(
+            em.lines
+                .iter()
+                .any(|l| l == &format!("(assert (= {iv_unused} (sbv_to_int bv_unused)))"))
+        );
+    }
+
+    #[test]
+    fn m8_bridge_smt_values_handles_closed_enum_and_rejects_set_record_or_open_entity_set() {
+        let role_ety = EntityTypeName::from_str("Demo::Role").expect("role ety");
+        let group_ety = EntityTypeName::from_str("Demo::Group").expect("group ety");
+        let mut lhs_idx = CedarScriptIndex::default();
+        let mut rhs_idx = CedarScriptIndex::default();
+        lhs_idx.entity_types_by_sort.insert(
+            "lhs_E0".into(),
+            EntityTypeDeclInfo {
+                cedar_type: "Demo::Role".into(),
+                smt_sort: "lhs_E0".into(),
+                enum_members: Some(vec!["admin".into(), "ops".into()]),
+            },
+        );
+        rhs_idx.entity_types_by_sort.insert(
+            "rhs_E0".into(),
+            EntityTypeDeclInfo {
+                cedar_type: "Demo::Role".into(),
+                smt_sort: "rhs_E0".into(),
+                enum_members: Some(vec!["admin".into()]),
+            },
+        );
+        lhs_idx.entity_types_by_sort.insert(
+            "lhs_E1".into(),
+            EntityTypeDeclInfo {
+                cedar_type: "Demo::Group".into(),
+                smt_sort: "lhs_E1".into(),
+                enum_members: None,
+            },
+        );
+        rhs_idx.entity_types_by_sort.insert(
+            "rhs_E1".into(),
+            EntityTypeDeclInfo {
+                cedar_type: "Demo::Group".into(),
+                smt_sort: "rhs_E1".into(),
+                enum_members: None,
+            },
+        );
+
+        // Same-sort `Set<String>` uses O(1) direct equality.
+        let mut em_ok = SmtEmitter::new(28);
+        let set_str = TermType::set_of(TermType::String);
+        assert_eq!(
+            bridge_smt_values(
+                "ls",
+                "(Set String)",
+                &set_str,
+                &lhs_idx,
+                "rs",
+                "(Set String)",
+                &set_str,
+                &rhs_idx,
+                &mut em_ok,
+            )
+            .as_deref(),
+            Some("(= ls rs)")
+        );
+        // Closed-enum `Set<Role>` with identical member sets (even reordered) bridges exactly.
+        let mut rhs_same_idx = CedarScriptIndex::default();
+        rhs_same_idx.entity_types_by_sort.insert(
+            "rhs_E0".into(),
+            EntityTypeDeclInfo {
+                cedar_type: "Demo::Role".into(),
+                smt_sort: "rhs_E0".into(),
+                enum_members: Some(vec!["ops".into(), "admin".into()]),
+            },
+        );
+        let role_ty = TermType::Entity { ety: role_ety };
+        let set_role = TermType::set_of(role_ty.clone());
+        let role_eq = bridge_smt_values(
+            "lr",
+            "(Set lhs_E0)",
+            &set_role,
+            &lhs_idx,
+            "rr",
+            "(Set rhs_E0)",
+            &set_role,
+            &rhs_same_idx,
+            &mut em_ok,
+        )
+        .expect("same-member closed enum set eq");
+        assert!(role_eq.contains("(= (set.member lhs_E0_m0 lr) (set.member rhs_E0_m1 rr))"));
+        assert!(role_eq.contains("(= (set.member lhs_E0_m1 lr) (set.member rhs_E0_m0 rr))"));
+        assert!(!role_eq.contains("(not (set.member"));
+        let scalar_same = bridge_smt_values(
+            "lr_s",
+            "lhs_E0",
+            &role_ty,
+            &lhs_idx,
+            "rr_s",
+            "rhs_E0",
+            &role_ty,
+            &rhs_same_idx,
+            &mut em_ok,
+        )
+        .expect("same-member scalar closed enum eq");
+        assert!(scalar_same.starts_with("(= "));
+        assert!(em_ok.unsupported_reasons.is_empty());
+
+        // Contracted closed-enum `Set<Role>` (`["admin", "ops"]` vs `["admin"]`) must call `note_unsupported`
+        // instead of intersecting domains with `(not (set.member lhs_E0_m1 lr))`.
+        let mut em_set_contract = SmtEmitter::new(280);
+        assert_eq!(
+            bridge_smt_values(
+                "lr",
+                "(Set lhs_E0)",
+                &set_role,
+                &lhs_idx,
+                "rr",
+                "(Set rhs_E0)",
+                &set_role,
+                &rhs_idx,
+                &mut em_set_contract,
+            ),
+            None
+        );
+        assert!(!em_set_contract.unsupported_reasons.is_empty());
+
+        // Contracted scalar closed-enum `Role` (`["admin", "ops"]` vs `["admin"]`) must also call `note_unsupported`.
+        let mut em_scalar_contract = SmtEmitter::new(281);
+        assert_eq!(
+            bridge_smt_values(
+                "lr_s",
+                "lhs_E0",
+                &role_ty,
+                &lhs_idx,
+                "rr_s",
+                "rhs_E0",
+                &role_ty,
+                &rhs_idx,
+                &mut em_scalar_contract,
+            ),
+            None
+        );
+        assert!(!em_scalar_contract.unsupported_reasons.is_empty());
+
+        // Closed-enum vs open `Role` (both scalar and set) must call `note_unsupported`.
+        let mut rhs_open_role_idx = CedarScriptIndex::default();
+        rhs_open_role_idx.entity_types_by_sort.insert(
+            "rhs_E0".into(),
+            EntityTypeDeclInfo {
+                cedar_type: "Demo::Role".into(),
+                smt_sort: "rhs_E0".into(),
+                enum_members: None,
+            },
+        );
+        let mut em_closed_open = SmtEmitter::new(282);
+        assert_eq!(
+            bridge_smt_values(
+                "lr_s",
+                "lhs_E0",
+                &role_ty,
+                &lhs_idx,
+                "rr_s",
+                "rhs_E0",
+                &role_ty,
+                &rhs_open_role_idx,
+                &mut em_closed_open,
+            ),
+            None
+        );
+        assert!(!em_closed_open.unsupported_reasons.is_empty());
+
+        // Open `Set<Group>` across distinct renamed sorts must call `note_unsupported`.
+        let mut em_open = SmtEmitter::new(29);
+        let set_group = TermType::set_of(TermType::Entity { ety: group_ety });
+        assert_eq!(
+            bridge_smt_values(
+                "lg",
+                "(Set lhs_E1)",
+                &set_group,
+                &lhs_idx,
+                "rg",
+                "(Set rhs_E1)",
+                &set_group,
+                &rhs_idx,
+                &mut em_open,
+            ),
+            None
+        );
+        assert!(!em_open.unsupported_reasons.is_empty());
+
+        // `Set<Record>` across distinct renamed sorts must call `note_unsupported`.
+        let mut em_rec = SmtEmitter::new(30);
+        let rec_ty = TermType::Record {
+            rty: Arc::new(BTreeMap::from([(SmolStr::new("id"), TermType::String)])),
+        };
+        let set_rec = TermType::set_of(rec_ty);
+        assert_eq!(
+            bridge_smt_values(
+                "li",
+                "(Set lhs_R0)",
+                &set_rec,
+                &lhs_idx,
+                "ri",
+                "(Set rhs_R0)",
+                &set_rec,
+                &rhs_idx,
+                &mut em_rec,
+            ),
+            None
+        );
+        assert!(!em_rec.unsupported_reasons.is_empty());
+    }
+
+    #[test]
+    fn r2_a_bridge_requiredness_closed_record_and_incompatible_types_note_unsupported() {
+        let bv64 = TermType::Bitvec {
+            n: NonZeroU32::new(64).expect("64"),
+        };
+        let empty_idx = CedarScriptIndex::default();
+
+        // 1. `Option<Long>` vs `Option<String>` must return `None` (never `Some(pres_eq)`) and call `note_unsupported`.
+        let mut em_opt = SmtEmitter::new(31);
+        assert_eq!(
+            bridge_smt_values(
+                "lo",
+                "(Option (_ BitVec 64))",
+                &TermType::option_of(bv64.clone()),
+                &empty_idx,
+                "ro",
+                "(Option String)",
+                &TermType::option_of(TermType::String),
+                &empty_idx,
+                &mut em_opt,
+            ),
+            None
+        );
+        assert!(!em_opt.unsupported_reasons.is_empty());
+
+        // 2. `Option<String>` vs `String` (requiredness mismatch) calls `note_unsupported`.
+        let mut em_req_val = SmtEmitter::new(32);
+        assert_eq!(
+            bridge_smt_values(
+                "lo",
+                "(Option String)",
+                &TermType::option_of(TermType::String),
+                &empty_idx,
+                "rs",
+                "String",
+                &TermType::String,
+                &empty_idx,
+                &mut em_req_val,
+            ),
+            None
+        );
+        assert!(!em_req_val.unsupported_reasons.is_empty());
+
+        // 3. Incompatible primitives, entities, and set element types all call `note_unsupported`.
+        let mut em_prim = SmtEmitter::new(33);
+        assert_eq!(
+            bridge_smt_values(
+                "lx",
+                "(_ BitVec 64)",
+                &bv64,
+                &empty_idx,
+                "rx",
+                "String",
+                &TermType::String,
+                &empty_idx,
+                &mut em_prim,
+            ),
+            None
+        );
+        assert!(!em_prim.unsupported_reasons.is_empty());
+
+        let mut em_set = SmtEmitter::new(34);
+        assert_eq!(
+            bridge_smt_values(
+                "ls",
+                "(Set (_ BitVec 64))",
+                &TermType::set_of(bv64),
+                &empty_idx,
+                "rs",
+                "(Set String)",
+                &TermType::set_of(TermType::String),
+                &empty_idx,
+                &mut em_set,
+            ),
+            None
+        );
+        assert!(!em_set.unsupported_reasons.is_empty());
+
+        // 4. Closed-record one-sided attributes (either side) call `note_unsupported`.
+        let mut lhs_rec_idx = CedarScriptIndex::default();
+        let mut rhs_rec_idx = CedarScriptIndex::default();
+        lhs_rec_idx.record_types_by_sort.insert(
+            "lhs_R0".into(),
+            RecordTypeDeclInfo {
+                smt_sort: "lhs_R0".into(),
+                fields: vec![
+                    ("a".into(), "String".into()),
+                    ("extra".into(), "(Option String)".into()),
+                ],
+            },
+        );
+        rhs_rec_idx.record_types_by_sort.insert(
+            "rhs_R0".into(),
+            RecordTypeDeclInfo {
+                smt_sort: "rhs_R0".into(),
+                fields: vec![("a".into(), "String".into())],
+            },
+        );
+        let rec_with_extra = TermType::Record {
+            rty: Arc::new(BTreeMap::from([
+                (SmolStr::new("a"), TermType::String),
+                (SmolStr::new("extra"), TermType::option_of(TermType::String)),
+            ])),
+        };
+        let rec_base = TermType::Record {
+            rty: Arc::new(BTreeMap::from([(SmolStr::new("a"), TermType::String)])),
+        };
+        let mut em_rec_l = SmtEmitter::new(35);
+        assert_eq!(
+            bridge_smt_values(
+                "lr",
+                "lhs_R0",
+                &rec_with_extra,
+                &lhs_rec_idx,
+                "rr",
+                "rhs_R0",
+                &rec_base,
+                &rhs_rec_idx,
+                &mut em_rec_l,
+            ),
+            None
+        );
+        assert!(!em_rec_l.unsupported_reasons.is_empty());
+
+        let mut em_rec_r = SmtEmitter::new(36);
+        assert_eq!(
+            bridge_smt_values(
+                "rr",
+                "rhs_R0",
+                &rec_base,
+                &rhs_rec_idx,
+                "lr",
+                "lhs_R0",
+                &rec_with_extra,
+                &lhs_rec_idx,
+                &mut em_rec_r,
+            ),
+            None
+        );
+        assert!(!em_rec_r.unsupported_reasons.is_empty());
+
+        // 5. `bridge_anchored_path_pair` on optional vs required notes unsupported without forcing `(= lp true)`.
+        let mut l_ap_idx = CedarScriptIndex::default();
+        let mut r_ap_idx = CedarScriptIndex::default();
+        l_ap_idx
+            .vars
+            .insert("l_pres".into(), ("lp_smt".into(), "Bool".into()));
+        l_ap_idx
+            .vars
+            .insert("l_val".into(), ("lv_smt".into(), "String".into()));
+        r_ap_idx
+            .vars
+            .insert("r_val".into(), ("rv_smt".into(), "String".into()));
+        let lap = AnchoredPathVar {
+            pres_var: Some("l_pres".into()),
+            val_var: "l_val".into(),
+            val_ty: TermType::String,
+        };
+        let rap = AnchoredPathVar {
+            pres_var: None,
+            val_var: "r_val".into(),
+            val_ty: TermType::String,
+        };
+        let mut em_ap = SmtEmitter::new(37);
+        bridge_anchored_path_pair(&lap, &l_ap_idx, &rap, &r_ap_idx, &mut em_ap);
+        assert!(!em_ap.unsupported_reasons.is_empty());
+        assert!(!em_ap.lines.iter().any(|l| l.contains("(= lp_smt true)")));
+        assert!(
+            em_ap
+                .lines
+                .iter()
+                .any(|l| l == "(assert (=> lp_smt (= lv_smt rv_smt)))")
+        );
+
+        // 6. Identical base Cedar schemas emit zero `unsupported_reasons` even when `lhs` hoists
+        //    synthetic `__temporal_` leaf attributes and `providers` while `rhs` is pure Cedar.
+        let base_schema = r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { amount: Long } },
+                };
+            }
+        "#;
+        let prov = ProviderDeclarations::from_json(
+            r#"{
+                "availableProviders": {
+                    "Risk::Score": {
+                        "argumentTypes": [{ "paramType": "integer" }],
+                        "outputType": { "paramType": "integer" },
+                        "implementation": { "kind": "rhai", "script": "fn evaluate(x) { x + 1 }" }
+                    }
+                }
+            }"#,
+        )
+        .expect("prov");
+        let svc_prov = ServiceSchema::builder()
+            .providers(prov)
+            .build()
+            .expect("svc_prov");
+        let svc_plain = ServiceSchema::defaults();
+        let ps_base = PolicySchema::from_cedarschema_str(base_schema).expect("ps_base");
+        let cfg = AnalysisConfig::default();
+        let lhs_hoisted = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when { Risk::Score(context.input.amount) > 0 && temporal { formerly within 10m Demo::Action::"Transfer"::request{} } };
+            "#,
+            &svc_prov,
+            &ps_base,
+            &cfg,
+        )
+        .expect("lhs_hoisted");
+        let rhs_plain = CompiledDogwoodBundle::from_source(
+            r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account);"#,
+            &svc_plain,
+            &ps_base,
+            &cfg,
+        )
+        .expect("rhs_plain");
+        let l_plan = build_cedar_anchor_plan(
+            &lhs_hoisted,
+            &lhs_hoisted.envs()[0],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            true,
+        );
+        let r_plan = build_cedar_anchor_plan(
+            &rhs_plain,
+            &rhs_plain.envs()[0],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            true,
+        );
+        let mut em_same = SmtEmitter::new(38);
+        let br_l = dummy_bridge("lp_eid", "lr_eid");
+        let br_r = dummy_bridge("rp_eid", "rr_eid");
+        emit_dual_side_cedar_bridge(
+            &lhs_hoisted.envs()[0],
+            &l_plan,
+            &empty_idx,
+            &br_l,
+            &rhs_plain.envs()[0],
+            &r_plan,
+            &empty_idx,
+            &br_r,
+            &BTreeSet::new(),
+            &mut em_same,
+        );
+        assert!(
+            em_same.unsupported_reasons.is_empty(),
+            "same base schema with synthetic __temporal_/providers must emit zero unsupported: {:?}",
+            em_same.unsupported_reasons
+        );
+
+        // 7. `emit_dual_side_cedar_bridge` flags requiredness, one-sided closed-record, and nested optionality diffs.
+        for (tag, l_ctx, r_ctx) in [
+            ("req", "{ note?: String }", "{ note: String }"),
+            ("extra_lhs", "{ extra?: String }", "{}"),
+            ("extra_rhs", "{}", "{ extra?: String }"),
+            (
+                "nested_opt",
+                "{ meta?: { a: Long } }",
+                "{ meta: { a?: Long } }",
+            ),
+        ] {
+            let mk_b = |ctx: &str| {
+                let s = format!(
+                    r#"
+                    namespace Demo {{
+                        entity Agent;
+                        entity Account;
+                        action "Transfer" appliesTo {{
+                            principal: [Agent],
+                            resource: [Account],
+                            context: {ctx},
+                        }};
+                    }}
+                    "#
+                );
+                let ps = PolicySchema::from_cedarschema_str(&s).expect("schema");
+                CompiledDogwoodBundle::from_source(
+                    r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account);"#,
+                    &svc_plain,
+                    &ps,
+                    &cfg,
+                )
+                .expect("bundle")
+            };
+            let bl = mk_b(l_ctx);
+            let br = mk_b(r_ctx);
+            let pl = build_cedar_anchor_plan(
+                &bl,
+                &bl.envs()[0],
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                true,
+            );
+            let pr = build_cedar_anchor_plan(
+                &br,
+                &br.envs()[0],
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                true,
+            );
+            let mut em_diff = SmtEmitter::new(39);
+            emit_dual_side_cedar_bridge(
+                &bl.envs()[0],
+                &pl,
+                &empty_idx,
+                &br_l,
+                &br.envs()[0],
+                &pr,
+                &empty_idx,
+                &br_r,
+                &BTreeSet::new(),
+                &mut em_diff,
+            );
+            assert!(
+                !em_diff.unsupported_reasons.is_empty(),
+                "case `{tag}` ({l_ctx} vs {r_ctx}) must call note_unsupported"
+            );
+        }
+    }
+
+    #[test]
+    fn r2_a_resolve_entity_name_prefers_action_home_namespace() {
+        let pol_src = r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account);"#;
+        let ev_src = r#"
+            decision event <A>::request {
+                pin role: Sub::Role = context.role,
+            }
+        "#;
+        let svc = ServiceSchema::builder()
+            .event_schema_str(ev_src)
+            .build()
+            .expect("svc");
+        let cfg = AnalysisConfig::default();
+
+        let lhs_ps = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo::Sub {
+                entity Role;
+            }
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { role: Demo::Sub::Role },
+                };
+            }
+            "#,
+        )
+        .expect("lhs ps");
+        let rhs_ps = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Sub {
+                entity Role;
+            }
+            namespace Demo::Sub {
+                entity Role;
+            }
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { role: Demo::Sub::Role },
+                };
+            }
+            "#,
+        )
+        .expect("rhs ps");
+        let raw_only_ps = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Sub {
+                entity Role;
+            }
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { role: Sub::Role },
+                };
+            }
+            "#,
+        )
+        .expect("raw_only ps");
+
+        let lhs = CompiledDogwoodBundle::from_source(pol_src, &svc, &lhs_ps, &cfg).expect("lhs");
+        let rhs = CompiledDogwoodBundle::from_source(pol_src, &svc, &rhs_ps, &cfg).expect("rhs");
+        let raw_only =
+            CompiledDogwoodBundle::from_source(pol_src, &svc, &raw_only_ps, &cfg).expect("raw");
+        let ns = vec!["Demo".to_string(), "Action".to_string()];
+
+        assert_eq!(
+            resolve_entity_name("Sub::Role", &ns, rhs.augmented_schema().as_ref()),
+            "Demo::Sub::Role"
+        );
+        assert_eq!(
+            resolve_entity_name("Sub::Role", &ns, raw_only.augmented_schema().as_ref()),
+            "Sub::Role"
+        );
+
+        let univ = EventUniverse::build(&[&lhs, &rhs], lhs.envs()[0].env());
+        let role_path = vec!["role".to_string()];
+        let expected = TemporalSort::Entity {
+            allowed_types: vec!["Demo::Sub::Role".to_string()],
+        };
+        let req_sig = univ
+            .find_sig(&ns, "Transfer", "request")
+            .expect("Transfer::request");
+        assert_eq!(req_sig.side_field_sorts[&0][&role_path], expected);
+        assert_eq!(req_sig.side_field_sorts[&1][&role_path], expected);
+    }
+
+    #[test]
+    fn r2_a_explicit_input_output_override_and_common_type_alias_divergence() {
+        let pol_src = r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account);"#;
+        let cfg = AnalysisConfig::default();
+
+        // 1. Explicit `input: { x: String }, output: { code: String }` without `...inputs(A)` must still
+        //    be overridden by Cedar schema `context_attrs` (`conformance.rs:901-904`).
+        let explicit_svc = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    input: { x: String },
+                    output: { code: String },
+                }
+                "#,
+            )
+            .build()
+            .expect("explicit svc");
+        let ps_long = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { x: Long }, output: { code: Long } },
+                };
+            }
+            "#,
+        )
+        .expect("ps_long");
+        let ps_str = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { x: String }, output: { code: String } },
+                };
+            }
+            "#,
+        )
+        .expect("ps_str");
+        let b_long =
+            CompiledDogwoodBundle::from_source(pol_src, &explicit_svc, &ps_long, &cfg).expect("l");
+        let b_str =
+            CompiledDogwoodBundle::from_source(pol_src, &explicit_svc, &ps_str, &cfg).expect("s");
+        let u_exp = EventUniverse::build(&[&b_long, &b_str], b_long.envs()[0].env());
+        let in_x = vec!["input".to_string(), "x".to_string()];
+        let out_code = vec!["output".to_string(), "code".to_string()];
+        assert_eq!(
+            u_exp.signatures[0].side_field_sorts[&0][&in_x],
+            TemporalSort::Int
+        );
+        assert_eq!(
+            u_exp.signatures[0].side_field_sorts[&1][&in_x],
+            TemporalSort::String
+        );
+        assert_eq!(
+            u_exp.signatures[0].side_field_sorts[&0][&out_code],
+            TemporalSort::Int
+        );
+        assert_eq!(
+            u_exp.signatures[0].side_field_sorts[&1][&out_code],
+            TemporalSort::String
+        );
+        let cols_exp = u_exp.tracked_field_sort_collisions();
+        assert!(cols_exp.iter().any(|(p, _)| p == &in_x));
+        assert!(cols_exp.iter().any(|(p, _)| p == &out_code));
+
+        // 2. Common-type alias divergence (`type Alias = Long` vs `String`, `Set<Long>` vs `Set<String>`).
+        let default_svc = ServiceSchema::defaults();
+        let ps_alias_long = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                type Alias = Long;
+                type SetAlias = Set<Long>;
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { extra?: Alias, items?: SetAlias } },
+                };
+            }
+            "#,
+        )
+        .expect("alias long");
+        let ps_alias_str = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                type Alias = String;
+                type SetAlias = Set<String>;
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { extra?: Alias, items?: SetAlias } },
+                };
+            }
+            "#,
+        )
+        .expect("alias str");
+        let ps_direct_long = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { input: { extra?: Long, items?: Set<Long> } },
+                };
+            }
+            "#,
+        )
+        .expect("direct long");
+
+        let b_al = CompiledDogwoodBundle::from_source(pol_src, &default_svc, &ps_alias_long, &cfg)
+            .expect("al");
+        let b_as = CompiledDogwoodBundle::from_source(pol_src, &default_svc, &ps_alias_str, &cfg)
+            .expect("as");
+        let b_dl = CompiledDogwoodBundle::from_source(pol_src, &default_svc, &ps_direct_long, &cfg)
+            .expect("dl");
+
+        let extra_path = vec!["input".to_string(), "extra".to_string()];
+        let items_path = vec!["input".to_string(), "items".to_string()];
+        let u_alias_diff = EventUniverse::build(&[&b_al, &b_as], b_al.envs()[0].env());
+        assert!(u_alias_diff.tracked_fields.contains_key(&extra_path));
+        assert!(u_alias_diff.tracked_fields.contains_key(&items_path));
+        assert!(
+            u_alias_diff
+                .tracked_field_sort_collisions()
+                .iter()
+                .any(|(p, _)| p == &extra_path)
+        );
+        let alias_req = u_alias_diff
+            .find_sig(
+                &["Demo".to_string(), "Action".to_string()],
+                "Transfer",
+                "request",
+            )
+            .expect("Transfer::request sig");
+        assert!(alias_req.dynamic_any_fields.contains(&items_path));
+
+        let mut em_alias = SmtEmitter::new(40);
+        let br = dummy_bridge("p_eid", "r_eid");
+        let _slot = declare_event_slot(
+            &mut em_alias,
+            &u_alias_diff,
+            "cur",
+            Some(&u_alias_diff.current_decision_sigs),
+            true,
+            &br,
+            MirrorMode::Strict,
+            "true",
+        );
+        assert!(!em_alias.unsupported_reasons.is_empty());
+
+        // Equivalent resolved type (`type Alias = Long` vs direct `Long`) must not spuriously track.
+        let u_alias_same = EventUniverse::build(&[&b_al, &b_dl], b_al.envs()[0].env());
+        assert!(!u_alias_same.tracked_fields.contains_key(&extra_path));
+        assert!(!u_alias_same.tracked_fields.contains_key(&items_path));
+    }
+
+    #[test]
+    fn r2_a_shared_pin_missing_context_target_avoids_global_contradiction() {
+        let pol_src = r#"permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account);"#;
+        let svc = ServiceSchema::builder()
+            .event_schema_str(
+                r#"
+                decision event <A>::request {
+                    pin x: Long = context.x,
+                }
+                "#,
+            )
+            .build()
+            .expect("svc");
+        let ps_empty = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: {},
+                };
+            }
+            "#,
+        )
+        .expect("ps_empty");
+        let ps_with_x = PolicySchema::from_cedarschema_str(
+            r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: { x: Long },
+                };
+            }
+            "#,
+        )
+        .expect("ps_with_x");
+        let cfg = AnalysisConfig::default();
+        let lhs = CompiledDogwoodBundle::from_source(pol_src, &svc, &ps_empty, &cfg).expect("lhs");
+        let rhs = CompiledDogwoodBundle::from_source(pol_src, &svc, &ps_with_x, &cfg).expect("rhs");
+        let univ = EventUniverse::build(&[&lhs, &rhs], lhs.envs()[0].env());
+
+        let lhs_br = dummy_bridge("lp_eid", "lr_eid");
+        let mut rhs_br = dummy_bridge("rp_eid", "rr_eid");
+        rhs_br
+            .ctx_vals
+            .insert(vec!["x".into()], SymVal::present_int("rhs_ctx_x".into()));
+
+        let x_path = vec!["x".to_string()];
+        let mut em_strict = SmtEmitter::new(41);
+        let cur = declare_event_slot(
+            &mut em_strict,
+            &univ,
+            "t0_cur",
+            Some(&univ.current_decision_sigs),
+            true,
+            &lhs_br,
+            MirrorMode::Strict,
+            "true",
+        );
+        let pres = &cur.fields[&x_path].pres_var;
+        assert!(
+            !em_strict
+                .lines
+                .iter()
+                .any(|l| l == &format!("(assert {pres})")),
+            "must not globally assert pin presence when primary side misses target: {:?}",
+            em_strict.lines
+        );
+        assert!(
+            !em_strict
+                .lines
+                .iter()
+                .any(|l| l.contains(&format!("(not {pres})"))),
+            "must not globally assert negated pin presence when primary side misses target: {:?}",
+            em_strict.lines
+        );
+        assert!(!em_strict.unsupported_reasons.is_empty());
+
+        let ok0 = side_event_ok(
+            &cur,
+            0,
+            &univ,
+            MirrorMode::Strict,
+            Some(&lhs_br),
+            &mut em_strict,
+        );
+        assert_eq!(ok0, "false");
+        let before_ok1 = em_strict.lines.len();
+        let ok1 = side_event_ok(
+            &cur,
+            1,
+            &univ,
+            MirrorMode::Strict,
+            Some(&rhs_br),
+            &mut em_strict,
+        );
+        assert_ne!(ok1, "false");
+        assert!(
+            em_strict.lines[before_ok1..]
+                .iter()
+                .any(|l| l.contains("rhs_ctx_x"))
+        );
+
+        let mut em_cur = SmtEmitter::new(42);
+        let cur_m = declare_event_slot(
+            &mut em_cur,
+            &univ,
+            "t0_cur",
+            Some(&univ.current_decision_sigs),
+            true,
+            &lhs_br,
+            MirrorMode::Current,
+            "true",
+        );
+        assert!(em_cur.unsupported_reasons.is_empty());
+        let ok0_c = side_event_ok(
+            &cur_m,
+            0,
+            &univ,
+            MirrorMode::Current,
+            Some(&lhs_br),
+            &mut em_cur,
+        );
+        assert_ne!(ok0_c, "false");
+        let before_ok1_c = em_cur.lines.len();
+        let ok1_c = side_event_ok(
+            &cur_m,
+            1,
+            &univ,
+            MirrorMode::Current,
+            Some(&rhs_br),
+            &mut em_cur,
+        );
+        assert_ne!(ok1_c, "false");
+        assert!(
+            em_cur.lines[before_ok1_c..]
+                .iter()
+                .any(|l| l.contains("rhs_ctx_x"))
         );
     }
 }

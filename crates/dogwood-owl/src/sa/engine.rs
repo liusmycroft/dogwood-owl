@@ -397,7 +397,7 @@ impl<'a> DualOracle<'a> {
         require_unbounded: bool,
         probe_registered_bools: bool,
     ) -> Result<(ProbeResult, UnsatCoreStatus, Vec<Option<bool>>)> {
-        let res = solve_env_custom_query_with_session(
+        let res = Box::pin(solve_env_custom_query_with_session(
             &mut session,
             self.bundle,
             env_bundle,
@@ -405,7 +405,7 @@ impl<'a> DualOracle<'a> {
             assumption_terms,
             probe_registered_bools,
             self.config,
-        )
+        ))
         .await;
         self.return_session(env_bundle.env_summary().clone(), session)
             .await;
@@ -689,13 +689,11 @@ fn map_outcome_to_probe(outcome: CheckOutcome, require_unbounded: bool) -> Probe
 }
 
 fn is_unbounded_proof_scope(scope: &ProofScope) -> bool {
-    scope.history_bound.is_none()
-        || matches!(
-            scope.tier_used,
-            TierLevel::Tier0ZeroHistory
-                | TierLevel::Tier1AbstractOver
-                | TierLevel::Tier2ExactDecidable
-        )
+    !matches!(scope.tier_used, TierLevel::Tier3BoundedK(_))
+        && scope
+            .bound_certificate
+            .as_ref()
+            .is_none_or(|c| c.is_unbounded_complete())
 }
 
 fn timeout_reason_from_outcome(outcome: &CheckOutcome) -> Option<String> {
@@ -703,10 +701,18 @@ fn timeout_reason_from_outcome(outcome: &CheckOutcome) -> Option<String> {
         return None;
     }
     if let CheckOutcome::Unknown { reason } = outcome {
+        if reason.contains("保守降级") || reason.contains("platform_contract:") {
+            return None;
+        }
         let lower = reason.to_ascii_lowercase();
+        let trimmed = lower.trim();
         if lower.contains("timeout")
             || lower.contains("timed out")
-            || lower.contains("unknown")
+            || lower.contains("tlimit")
+            || lower.contains("returned unknown")
+            || lower.contains("solver unknown")
+            || reason.contains("返回 unknown")
+            || trimmed == "unknown"
             || reason.contains("超时")
         {
             return Some(reason.clone());
@@ -1089,15 +1095,18 @@ fn try_zero_query_may_projection(
     {
         return None;
     }
-    let mut proj = project_cond_to_may(cond_res, &may_lat.dims);
-    if !proj.exact_zero_query {
+    let proj = project_cond_to_may(cond_res, &may_lat.dims);
+    if !proj.exact_zero_query || !proj.result.global_minimality_certified {
         return None;
     }
-    proj.result.minimality_cert = Some(MinimalityCertificate::from_outcome(
-        budget.minimality_mode,
-        true,
-        true,
-    ));
+    if proj
+        .result
+        .minimality_cert
+        .as_ref()
+        .is_some_and(|c| c.mode != budget.minimality_mode)
+    {
+        return None;
+    }
     let projected_trace = if record_trace {
         let mut trace = TraceAccumulator::new(true, &may_lat.dims);
         trace.push_step(
@@ -1207,6 +1216,29 @@ struct WitnessLiftProgress<'a> {
 }
 
 impl WitnessLiftProgress<'_> {
+    fn handle_timeout_or_handoff(
+        &mut self,
+        dims: &[TemporalLattice],
+        env_summary: &RequestEnvSummary,
+        sigma_top: &[usize],
+        max_queries: usize,
+        reason: &str,
+    ) -> bool {
+        if !self.accepted.is_empty() && *self.queries_used < max_queries {
+            if self.trace.enabled {
+                self.trace.push_step(
+                    "witness_lift",
+                    state_map(dims, sigma_top),
+                    None,
+                    "timeout_handoff_bfs",
+                );
+            }
+            return false;
+        }
+        self.record_timeout(dims, env_summary, sigma_top, reason);
+        true
+    }
+
     fn record_timeout(
         &mut self,
         dims: &[TemporalLattice],
@@ -2287,8 +2319,39 @@ async fn run_witness_lifting_phase(
                         probed_unsat.insert(cand);
                     }
                     ProbeResult::Timeout(reason) => {
-                        progress.record_timeout(dims, input.env_summary, &sigma_top, &reason);
-                        return Ok(true);
+                        if let Some(w_verified) = cur_witness.take() {
+                            if progress.trace.enabled {
+                                let reduce_str =
+                                    build_reduce_expr_str(dims, &cur, input.single_parent_axioms);
+                                progress.trace.push_step(
+                                    "witness_lift",
+                                    state_map(dims, &cur),
+                                    Some(reduce_str),
+                                    "finding_accepted",
+                                );
+                            }
+                            let cube = build_summary_cube(
+                                dims,
+                                input.env_summary,
+                                &cur,
+                                CubeStatus::VerifiedIrreducible,
+                                vec![w_verified],
+                                None,
+                            );
+                            progress.accepted_coords.push(cur.clone());
+                            progress.accepted.push(AcceptedEntry {
+                                coords: cur,
+                                cube,
+                                has_residual_witness: true,
+                            });
+                        }
+                        return Ok(progress.handle_timeout_or_handoff(
+                            dims,
+                            input.env_summary,
+                            &sigma_top,
+                            input.budget.max_queries,
+                            &reason,
+                        ));
                     }
                     ProbeResult::Unknown => {
                         return Ok(false);
@@ -2341,8 +2404,13 @@ async fn run_witness_lifting_phase(
                     return Ok(false);
                 }
                 ProbeResult::Timeout(reason) => {
-                    progress.record_timeout(dims, input.env_summary, &sigma_top, &reason);
-                    return Ok(true);
+                    return Ok(progress.handle_timeout_or_handoff(
+                        dims,
+                        input.env_summary,
+                        &sigma_top,
+                        input.budget.max_queries,
+                        &reason,
+                    ));
                 }
                 ProbeResult::Unknown => {
                     return Ok(false);
@@ -2454,8 +2522,13 @@ async fn run_witness_lifting_phase(
                 cur_probed = next_probed;
             }
             ProbeResult::Timeout(reason) => {
-                progress.record_timeout(dims, input.env_summary, &sigma_top, &reason);
-                return Ok(true);
+                return Ok(progress.handle_timeout_or_handoff(
+                    dims,
+                    input.env_summary,
+                    &sigma_top,
+                    input.budget.max_queries,
+                    &reason,
+                ));
             }
             ProbeResult::Unknown => {
                 return Ok(false);
@@ -2736,19 +2809,18 @@ fn env_has_non_optional_provider(
     if pfs.peek().is_none() {
         return false;
     }
-    let TermType::Record { rty } = env_bundle.symenv().request.context.type_of() else {
-        return false;
-    };
-    let Some(prov_ty) = rty.get("providers") else {
-        return false;
-    };
-    let TermType::Record { rty: prov_rty } = prov_ty else {
-        return true;
+    let ctx_ty = env_bundle.symenv().request.context.type_of();
+    let prov_rty = match &ctx_ty {
+        TermType::Record { rty } => match rty.get("providers") {
+            Some(TermType::Record { rty: prov_rty }) => Some(prov_rty),
+            _ => None,
+        },
+        _ => None,
     };
     pfs.any(|pf| {
-        prov_rty
-            .get(pf.id.as_str())
-            .is_some_and(|ty| !matches!(ty, TermType::Option { .. }))
+        !prov_rty
+            .and_then(|rty| rty.get(pf.id.as_str()))
+            .is_some_and(|ty| matches!(ty, TermType::Option { .. }))
     })
 }
 
@@ -2959,17 +3031,30 @@ async fn m2_serial_prune_internal(
         {
             ProbeResult::Unsat(scope) => {
                 // 在 `Domain` 模式下，上述探针运行于 `Omega_cedar`（排除了非可选 Provider 的 pre-Cedar 报错输入）。
-                // 若存在非可选 Provider 且 `excl` 为不引用 `context.providers.*` 或时序叶的纯静态公式，
-                // 需追加原始 Cedar `TypedImageDomain` UNSAT 复核，避免误删仅在 pre-Cedar 报错点非空的立方体。
-                let needs_raw_domain_check = mode == MinimalityMode::Domain
-                    && scope.provider_tier != ProviderModelTier::None
-                    && excl != Term::from(false)
-                    && env_has_non_optional_provider(oracle.bundle, env_bundle)
-                    && !term_mentions_providers_or_leaves(&excl, env_bundle, oracle.bundle)
-                    && !extra_enforce
-                        .iter()
-                        .any(|t| term_mentions_providers_or_leaves(t, env_bundle, oracle.bundle));
-                if needs_raw_domain_check {
+                // 若存在非可选 Provider 且排他项非结构永假：
+                // - 当 `excl` 与 `extra_enforce` 均不引用 `context.providers.*` 或时序叶时，追加原始 Cedar
+                //   `TypedImageDomain` UNSAT 复核；
+                // - 否则无法在 `Omega \ Omega_cedar` 上验证冗余性，保守保留该立方体并置
+                //   `semantically_minimal = false`，确保 `DomainUnionPreserved` 证书严格成立。
+                let structurally_false = excl == Term::from(false)
+                    || extra_enforce.iter().any(|t| *t == Term::from(false));
+                let needs_pre_cedar_domain_check = mode == MinimalityMode::Domain
+                    && !structurally_false
+                    && env_has_non_optional_provider(oracle.bundle, env_bundle);
+                if needs_pre_cedar_domain_check {
+                    let can_check_raw_cedar =
+                        !term_mentions_providers_or_leaves(&excl, env_bundle, oracle.bundle)
+                            && !extra_enforce.iter().any(|t| {
+                                term_mentions_providers_or_leaves(t, env_bundle, oracle.bundle)
+                            });
+                    if !can_check_raw_cedar {
+                        active[idx].cube.semantically_minimal = false;
+                        active[idx].cube.note.get_or_insert_with(|| {
+                            "存在非可选 Provider 且排他项涉及时序叶或 Provider 字段，无法复核 pre-Cedar 报错域，已保守保留以保持 DomainUnionPreserved".to_string()
+                        });
+                        idx += 1;
+                        continue;
+                    }
                     if max_queries.is_some_and(|cap| used >= cap) {
                         active[idx].cube.semantically_minimal = false;
                         active[idx]
@@ -4279,5 +4364,334 @@ mod tests {
                 .iter()
                 .any(|s| s.kind == "pure_cedar_reuse" && s.outcome == "reused_from_zero")
         );
+    }
+
+    #[test]
+    fn c7_is_unbounded_proof_scope_rejects_bounded_fallback_k0() {
+        let cfg = AnalysisConfig::default();
+        let k0_none =
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier0ZeroHistory);
+        let k0_exact = k0_none
+            .clone()
+            .with_bound_certificate(Some(BoundCertificate::ZeroHistory));
+        let k0_fallback = k0_none
+            .clone()
+            .with_bound_certificate(Some(BoundCertificate::BoundedFallback { max_history_k: 0 }));
+        let t1_fallback =
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier1AbstractOver)
+                .with_bound_certificate(Some(BoundCertificate::BoundedFallback {
+                    max_history_k: 0,
+                }));
+        let t2_exact = ProofScope::from_config(
+            &cfg,
+            ProviderModelTier::None,
+            TierLevel::Tier2ExactDecidable,
+        );
+        let t2_fallback = t2_exact
+            .clone()
+            .with_bound_certificate(Some(BoundCertificate::BoundedFallback { max_history_k: 2 }));
+        let t3 =
+            ProofScope::from_config(&cfg, ProviderModelTier::None, TierLevel::Tier3BoundedK(4));
+
+        assert!(is_unbounded_proof_scope(&k0_none));
+        assert!(is_unbounded_proof_scope(&k0_exact));
+        assert!(!is_unbounded_proof_scope(&k0_fallback));
+        assert!(!is_unbounded_proof_scope(&t1_fallback));
+        assert!(is_unbounded_proof_scope(&t2_exact));
+        assert!(!is_unbounded_proof_scope(&t2_fallback));
+        assert!(!is_unbounded_proof_scope(&t3));
+
+        assert!(matches!(
+            map_outcome_to_probe(
+                CheckOutcome::Proved {
+                    scope: k0_fallback.clone(),
+                },
+                true,
+            ),
+            ProbeResult::Unknown
+        ));
+        assert!(matches!(
+            map_outcome_to_probe(CheckOutcome::Proved { scope: k0_fallback }, false),
+            ProbeResult::Unsat(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn c8_m2_domain_retains_temporal_leaf_cube_with_fallible_non_opt_provider() {
+        use super::super::enhancements::{MinimalityDeletionGuarantee, MinimalityIrredundancyCert};
+
+        let schema_src = r#"
+            namespace Demo {
+                entity Agent;
+                entity Account;
+                action "Approve" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: {
+                        input: {
+                            d: Long,
+                            b: Long,
+                        },
+                    },
+                };
+                action "Transfer" appliesTo {
+                    principal: [Agent],
+                    resource: [Account],
+                    context: {
+                        input: {
+                            d: Long,
+                            b: Long,
+                        },
+                    },
+                };
+            }
+        "#;
+        let decls = ProviderDeclarations::from_json(
+            r#"{
+                "availableProviders": {
+                    "Risk::Div": {
+                        "argumentTypes": [{ "paramType": "integer" }],
+                        "outputType": { "paramType": "integer" },
+                        "implementation": { "kind": "rhai", "script": "fn evaluate(d) { 100 / d }" }
+                    }
+                }
+            }"#,
+        )
+        .expect("parse provider decls");
+        let svc = ServiceSchema::builder()
+            .providers(decls)
+            .build()
+            .expect("build service schema");
+        let pol = PolicySchema::from_cedarschema_str(schema_src).expect("parse policy schema");
+        let cfg = AnalysisConfig::default();
+        let bundle = CompiledDogwoodBundle::from_source(
+            r#"
+            permit(principal is Demo::Agent, action == Demo::Action::"Transfer", resource is Demo::Account)
+            when {
+                Risk::Div(context.input.d) >= 1
+                && context.input.b == 1
+                && temporal { formerly within 10m Demo::Action::"Approve"::request{} }
+            };
+            "#,
+            &svc,
+            &pol,
+            &cfg,
+        )
+        .expect("compile bundle");
+        let transfer_env = bundle
+            .envs()
+            .iter()
+            .find(|e| e.env_summary().action.contains("Transfer"))
+            .expect("Transfer env");
+        let env_sum = transfer_env.env_summary();
+        let d_dim = single_child_static_dim(
+            &bundle,
+            transfer_env,
+            "context.input.d",
+            "== 0",
+            "context.input.d == 0",
+        );
+        let b_dim = single_child_static_dim(
+            &bundle,
+            transfer_env,
+            "context.input.b",
+            "== 1",
+            "context.input.b == 1",
+        );
+        let leaf_dim = build_env_lattice_bundle(
+            &bundle,
+            transfer_env,
+            SigmaKind::Cond,
+            &AccessSummaryBudget::default(),
+            &cfg,
+        )
+        .dims
+        .into_iter()
+        .find(|d| d.family == AxisFamily::Temporal)
+        .expect("temporal dim");
+        assert!(leaf_dim.nodes.len() >= 2);
+        let dims = vec![d_dim, b_dim, leaf_dim];
+
+        // c1 = (d == 0, TOP_b, L0) is empty on Omega_cedar (d != 0) but nonempty on (d = 0, b = 0, L0 = true).
+        let c1_coords = vec![1, 0, 1];
+        let c2_coords = vec![0, 1, 0];
+        let c1 = build_summary_cube(&dims, env_sum, &c1_coords, CubeStatus::May, vec![], None);
+        let c2 = build_summary_cube(&dims, env_sum, &c2_coords, CubeStatus::May, vec![], None);
+
+        let oracle = DualOracle::with_sigma_kind(&bundle, &cfg, SigmaKind::Cond);
+        let (dom_cubes, dom_all_min, dom_cert) = m2_serial_prune_with_mode(
+            &oracle,
+            transfer_env,
+            &dims,
+            vec![
+                (c1_coords.clone(), c1.clone()),
+                (c2_coords.clone(), c2.clone()),
+            ],
+            MinimalityMode::Domain,
+        )
+        .await
+        .expect("Domain M2 succeeds");
+        assert_eq!(
+            dom_cubes.len(),
+            2,
+            "Domain mode must retain temporal-leaf cube when pre-Cedar error domain cannot be rechecked"
+        );
+        assert!(!dom_all_min);
+        assert_eq!(dom_cert.mode, MinimalityMode::Domain);
+        assert_eq!(
+            dom_cert.deletion_guarantee,
+            MinimalityDeletionGuarantee::DomainUnionPreserved
+        );
+        assert_eq!(
+            dom_cert.irredundancy,
+            MinimalityIrredundancyCert::Unverified
+        );
+        assert!(!dom_cert.also_domain_irredundant);
+
+        let (tgt_cubes, tgt_all_min, tgt_cert) = m2_serial_prune_with_mode(
+            &oracle,
+            transfer_env,
+            &dims,
+            vec![(c1_coords, c1), (c2_coords, c2)],
+            MinimalityMode::TargetAllow,
+        )
+        .await
+        .expect("TargetAllow M2 succeeds");
+        assert_eq!(tgt_cubes.len(), 1, "TargetAllow may prune fail-closed cube");
+        assert!(tgt_all_min);
+        assert_eq!(tgt_cert.mode, MinimalityMode::TargetAllow);
+        assert_eq!(
+            tgt_cert.deletion_guarantee,
+            MinimalityDeletionGuarantee::TargetCoveragePreserved
+        );
+        oracle.shutdown().await;
+    }
+
+    #[test]
+    fn minor2_witness_lift_timeout_hands_off_to_bfs_when_verified_cube_exists() {
+        let env_sum = RequestEnvSummary {
+            principal: "Demo::Agent".into(),
+            action: r#"Demo::Action::"Read""#.into(),
+            resource: "Demo::Doc".into(),
+        };
+        let dims: Vec<TemporalLattice> = Vec::new();
+        let sigma_top: Vec<usize> = Vec::new();
+
+        // 1. No verified cube yet: record timeout over-approx on `sigma_top` and stop lifting.
+        let mut q1 = 1usize;
+        let mut trunc1 = false;
+        let mut scope1 = None;
+        let mut acc1 = Vec::new();
+        let mut coords1 = Vec::new();
+        let mut trace1 = TraceAccumulator::new(true, &dims);
+        let mut p1 = WitnessLiftProgress {
+            queries_used: &mut q1,
+            truncated: &mut trunc1,
+            proof_scope: &mut scope1,
+            accepted: &mut acc1,
+            accepted_coords: &mut coords1,
+            trace: &mut trace1,
+        };
+        assert!(p1.handle_timeout_or_handoff(&dims, &env_sum, &sigma_top, 10, "tlimit"));
+        assert!(trunc1);
+        assert_eq!(acc1.len(), 1);
+        assert_eq!(acc1[0].cube.status, CubeStatus::BudgetCappedOverApprox);
+
+        // 2. Existing verified cube with remaining budget: hand off to BFS without pushing `sigma_top`.
+        let verified_entry = AcceptedEntry {
+            coords: Vec::new(),
+            cube: build_summary_cube(
+                &dims,
+                &env_sum,
+                &sigma_top,
+                CubeStatus::VerifiedIrreducible,
+                Vec::new(),
+                None,
+            ),
+            has_residual_witness: true,
+        };
+        let mut q2 = 2usize;
+        let mut trunc2 = false;
+        let mut scope2 = None;
+        let mut acc2 = vec![verified_entry.clone()];
+        let mut coords2 = vec![Vec::new()];
+        let mut trace2 = TraceAccumulator::new(true, &dims);
+        let mut p2 = WitnessLiftProgress {
+            queries_used: &mut q2,
+            truncated: &mut trunc2,
+            proof_scope: &mut scope2,
+            accepted: &mut acc2,
+            accepted_coords: &mut coords2,
+            trace: &mut trace2,
+        };
+        assert!(!p2.handle_timeout_or_handoff(&dims, &env_sum, &sigma_top, 10, "tlimit"));
+        assert!(!trunc2);
+        assert_eq!(acc2.len(), 1);
+        assert_eq!(acc2[0].cube.status, CubeStatus::VerifiedIrreducible);
+
+        // 3. Budget exhausted: must emit `sigma_top` as BudgetCappedOverApprox to keep zero-FN.
+        let mut q3 = 10usize;
+        let mut trunc3 = false;
+        let mut scope3 = None;
+        let mut acc3 = vec![verified_entry];
+        let mut coords3 = vec![Vec::new()];
+        let mut trace3 = TraceAccumulator::new(false, &dims);
+        let mut p3 = WitnessLiftProgress {
+            queries_used: &mut q3,
+            truncated: &mut trunc3,
+            proof_scope: &mut scope3,
+            accepted: &mut acc3,
+            accepted_coords: &mut coords3,
+            trace: &mut trace3,
+        };
+        assert!(p3.handle_timeout_or_handoff(&dims, &env_sum, &sigma_top, 10, "tlimit"));
+        assert!(trunc3);
+        assert_eq!(acc3.len(), 2);
+        assert_eq!(acc3[1].cube.status, CubeStatus::BudgetCappedOverApprox);
+    }
+
+    #[test]
+    fn r2_m9_conservative_unknown_is_not_misclassified_as_solver_timeout() {
+        for reason in [
+            "单侧 RequestEnv 暂不支持 LiveUpdate(switch_at=1) 日程编码，保守降级为 Unknown",
+            "时钟监视器超预算候选路径来自无末端镜像约束的回退搜索，无法确认与当前 Cedar 请求一致，保守降级 Unknown: len=5000",
+            "platform_contract: candidate response step relies on an unencoded/temporal or denied prior request decision",
+            "ProviderModelTier::UninterpretedCongruence 单次原生 Rhai 复核未复现候选模型",
+            "unsupported expression contains unknown operator",
+        ] {
+            let outcome = CheckOutcome::Unknown {
+                reason: reason.to_string(),
+            };
+            assert_eq!(
+                timeout_reason_from_outcome(&outcome),
+                None,
+                "reason must not be classified as timeout: {reason}"
+            );
+            assert!(
+                matches!(map_outcome_to_probe(outcome, true), ProbeResult::Unknown),
+                "reason must map to ProbeResult::Unknown: {reason}"
+            );
+        }
+
+        for timeout_reason in [
+            "cvc5 返回 unknown（可能触发 --tlimit-per 超时）",
+            "cvc5 returned unknown (possible --tlimit-per timeout)",
+            "cvc5 stdin write timed out after 5000ms",
+            "cvc5 returned unknown",
+            "solver timeout",
+            "unknown",
+        ] {
+            let outcome = CheckOutcome::Unknown {
+                reason: timeout_reason.to_string(),
+            };
+            assert!(
+                timeout_reason_from_outcome(&outcome).is_some(),
+                "reason must be classified as timeout: {timeout_reason}"
+            );
+            assert!(
+                matches!(map_outcome_to_probe(outcome, true), ProbeResult::Timeout(_)),
+                "reason must map to ProbeResult::Timeout: {timeout_reason}"
+            );
+        }
     }
 }
