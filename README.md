@@ -4,62 +4,64 @@
 [![Engine: cedar-policy-symcc 0.8.0 + cvc5](https://img.shields.io/badge/Engine-cedar--policy--symcc%200.8.0%20%2B%20cvc5-2ea44f.svg)](docs/specs/architecture.md)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](Cargo.toml)
 
-**Dogwood 时序策略的静态访问分析与形式化验证工具**，对齐 `cedar-owl` / AWS IAM Access Analyzer 的静态分析能力，并针对 Dogwood 的时序语义与 Agentic 数据周界做专属扩展。
+English | [中文](README_zh.md)
 
-仓库由两个 crate 组成：
+**Static access analysis and formal verification tool for Dogwood temporal policies**, matching the static analysis capabilities of `cedar-owl` / AWS IAM Access Analyzer and extending them for Dogwood's temporal semantics and Agentic Data Perimeter.
 
-- **`dogwood-symcc`**（对标 `cedar-policy-symcc`）：Dogwood 策略的符号编译、四级可判定分类、同进程 `JoinedProxySolver` SMT 桥接，以及原生 `Authorizer::submit` + Rhai 重放门禁。所有反例见证必须通过原生重放验真才能签发。
-- **`dogwood-owl`**（对标 `cedar-owl` / AWS IAM Access Analyzer）：五维时序分层抽象（`Sigma_zero` / `Sigma_may` / `Sigma_cond` 三层暴露面摘要）、四维 Agentic Data Perimeter 验证、6 类 Dogwood 专属静态缺陷检测，以及带 CI 退出码契约的 CLI。
+The repository consists of two crates:
 
-## 核心能力对照
+- **`dogwood-symcc`** (modeled after `cedar-policy-symcc`): symbolic compilation of Dogwood policies, four-tier decidability classification, in-process `JoinedProxySolver` SMT bridging, and a native `Authorizer::submit` + Rhai replay gate. Every counterexample witness must pass native replay verification before being emitted.
+- **`dogwood-owl`** (modeled after `cedar-owl` / AWS IAM Access Analyzer): five-dimensional temporal stratified abstraction (`Sigma_zero` / `Sigma_may` / `Sigma_cond` three-layer exposure summaries), four-dimensional Agentic Data Perimeter verification, 6 Dogwood-specific static defect checks, and a CLI with a CI exit-code contract.
 
-| Crate | 对标项目 | 核心能力 |
+## Core Capabilities
+
+| Crate | Counterpart | Core Capabilities |
 | :--- | :--- | :--- |
-| `dogwood-symcc` | `cedar-policy-symcc` | 四级可判定阶梯（Tier-0 零历史 / Tier-1 保守过近似 / Tier-2 精确可判定片段 / Tier-3 有界 K 展开）；`JoinedProxySolver` 零拷贝拦截 Cedar SMT 脚本并追加时序约束，驱动长驻 `cvc5`；`ReplayVerifier` 以原生 `dogwood_language::Authorizer::submit` 逐步重放每个反例，Provider 猜测经单次原生 Rhai 复核（决策 1A） |
-| `dogwood-owl` | `cedar-owl` / AWS IAM Access Analyzer | 五维（Principal / Action / Resource / Context / Temporal）分层抽象与双轨预言机；四维（Identity / Resource / Network / Flow）Agentic Data Perimeter 越界证明；6 类专属静态缺陷诊断；`text` / `json` 双协议报告与 `0` / `1` / `2` 退出码 |
+| `dogwood-symcc` | `cedar-policy-symcc` | Four-tier decidability ladder (Tier-0 zero-history / Tier-1 sound over-approximation / Tier-2 exact decidable fragments / Tier-3 bounded-K unrolling); `JoinedProxySolver` intercepts Cedar SMT scripts with zero copy and appends temporal constraints, driving a persistent `cvc5` process; `ReplayVerifier` steps through each counterexample via native `dogwood_language::Authorizer::submit`, with provider guesses verified by a single native Rhai check (Decision 1A) |
+| `dogwood-owl` | `cedar-owl` / AWS IAM Access Analyzer | Five-dimensional (Principal / Action / Resource / Context / Temporal) stratified abstraction with a dual-track oracle; four-dimensional (Identity / Resource / Network / Flow) Agentic Data Perimeter boundary proofs; 6 Dogwood-specific static defect checks; `text` and `json` report formats with `0` / `1` / `2` exit codes |
 
-| CLI 子命令 | Access Analyzer 对标 | 用途 |
+| CLI Subcommand | Access Analyzer Counterpart | Purpose |
 | :--- | :--- | :--- |
-| `analyze` | Access Findings（时序扩展） | 输出 `Sigma_zero` / `Sigma_may` / `Sigma_cond` 三层暴露面摘要，可选 `--perimeter` 四维周界检查 |
-| `validate` | ValidatePolicy | 严格校验 + 非正窗口拦截 + 6 类 Dogwood 专属静态缺陷检测 |
-| `check-no-new-access`（别名 `check-implies`） | CheckNoNewAccess | 逐 `RequestEnv` 证明新策略未相对旧策略扩大权限，支持 `cold` / `live` 双历史部署日程 |
-| `check-equivalent` | —（双向等价门禁） | 逐 `RequestEnv` 证明两套策略在所选裁决口径下授权等价 |
-| `check-disjoint` | CheckAccessNotGranted | 逐 `RequestEnv` 证明策略允许集与目标禁止访问策略互不相交 |
+| `analyze` | Access Findings (temporal extension) | Outputs `Sigma_zero` / `Sigma_may` / `Sigma_cond` three-layer exposure summaries, with optional `--perimeter` four-dimensional perimeter checks |
+| `validate` | ValidatePolicy | Strict validation + non-positive window rejection + 6 Dogwood-specific static defect checks |
+| `check-no-new-access` (alias `check-implies`) | CheckNoNewAccess | Proves per `RequestEnv` that a new policy set grants no new access over the old one, supporting `cold` / `live` dual-history rollout schedules |
+| `check-equivalent` | — (bidirectional equivalence gate) | Proves per `RequestEnv` that two policy sets are authorization-equivalent under the selected decision mode |
+| `check-disjoint` | CheckAccessNotGranted | Proves per `RequestEnv` that the policy's allowed set is disjoint from a target disallowed access policy |
 
-`check_never_errors`、`check_always_allows`、`check_always_denies`、`check_temporal_satisfiable` 以库 API 形式由 `dogwood_symcc` 提供（见[实战手册第 5 章](docs/guide/cli-and-defects-guide.md)），CLI 未暴露为独立子命令。
+`check_never_errors`, `check_always_allows`, `check_always_denies`, and `check_temporal_satisfiable` are provided as library APIs in `dogwood_symcc` (see [Section 5 of the CLI and Defect Remediation Guide](docs/guide/cli-and-defects-guide.md)); the CLI does not expose them as standalone subcommands.
 
-## 系统架构
+## System Architecture
 
 ```mermaid
 flowchart TD
-    subgraph L1["层 1：CLI 产品能力（crates/dogwood-owl/src/cli.rs）"]
-        A["analyze（三层暴露面摘要 + 可选周界）"]
-        V["validate（严格校验 + 6 类缺陷）"]
+    subgraph L1["Layer 1: CLI Capabilities (crates/dogwood-owl/src/cli.rs)"]
+        A["analyze (3-layer exposure summary + optional perimeter)"]
+        V["validate (strict validation + 6 defect checks)"]
         C["check-no-new-access / check-equivalent / check-disjoint"]
     end
 
-    subgraph L2["层 2：分析与诊断编排（dogwood-owl）"]
-        SA["sa.rs：五维坐标树 + DualOracle + 串行 M1/M2 归约"]
-        PE["perimeter.rs：四维周界查询 + 6 类专属缺陷检查"]
-        RP["report.rs：ValidateReport / AnalyzeReport / ComparisonReport"]
+    subgraph L2["Layer 2: Analysis & Diagnostics Orchestration (dogwood-owl)"]
+        SA["sa.rs: 5D coordinate tree + DualOracle + sequential M1/M2 reduction"]
+        PE["perimeter.rs: 4D perimeter queries + 6 custom defect checks"]
+        RP["report.rs: ValidateReport / AnalyzeReport / ComparisonReport"]
     end
 
-    subgraph L3["层 3：符号编译与四级求解（dogwood-symcc）"]
-        BU["bundle.rs：CompiledDogwoodBundle（校验门禁 + SymEnv 缓存 + 双裁决项）"]
-        TI["tier.rs：Tier-0/1/2/3 分类与 TierCertificate / ProofScope"]
-        VE["verifier.rs：7 项高层验证 API"]
-        WI["witness.rs：模型具体化 + ReplayVerifier 原生重放门禁"]
-        SO["solver.rs：JoinedProxySolver 流式 SMT-LIB2 拦截"]
+    subgraph L3["Layer 3: Symbolic Compilation & 4-Tier Solving (dogwood-symcc)"]
+        BU["bundle.rs: CompiledDogwoodBundle (validation gate + SymEnv cache + dual decision terms)"]
+        TI["tier.rs: Tier-0/1/2/3 classification & TierCertificate / ProofScope"]
+        VE["verifier.rs: 7 high-level verification APIs"]
+        WI["witness.rs: model concretization + ReplayVerifier native replay gate"]
+        SO["solver.rs: JoinedProxySolver streaming SMT-LIB2 interception"]
     end
 
-    subgraph L4["层 4：官方授权与符号编译原语"]
-        DW["dogwood-language / dogwood-ops（path = ../dogwood）"]
+    subgraph L4["Layer 4: Official Authorization & Symbolic Compilation Primitives"]
+        DW["dogwood-language / dogwood-ops (path = ../dogwood)"]
         CP["cedar-policy = 4.14.0 / cedar-policy-core = 4.14.0"]
-        SY["cedar-policy-symcc = 0.8.0（experimental）"]
+        SY["cedar-policy-symcc = 0.8.0 (experimental)"]
     end
 
-    subgraph L5["层 5：SMT 求解后端"]
-        CV["长驻 cvc5 子进程（--lang smt --tlimit-per，kill_on_drop）"]
+    subgraph L5["Layer 5: SMT Solver Backend"]
+        CV["Persistent cvc5 subprocess (--lang smt --tlimit-per, kill_on_drop)"]
     end
 
     A --> SA
@@ -82,81 +84,81 @@ flowchart TD
     SO --> CV
 ```
 
-### 四级可判定阶梯与完整流水线
+### Four-Tier Decidability Ladder and Pipeline
 
 ```mermaid
 flowchart LR
-    SRC[".dw 策略 + Cedar Schema + 事件 Schema"] --> B["CompiledDogwoodBundle<br/>校验门禁 / 执行树规范化 / SymEnv 缓存"]
-    B --> CL{"classify_bundle<br/>四级分类"}
-    CL --> T0["Tier-0<br/>零历史单点代数特化"]
-    CL --> T1["Tier-1<br/>自由叶位 + 全域必要引理<br/>保守过近似"]
-    CL --> T2["Tier-2<br/>扁平重数 / 命题自动机 /<br/>时钟密度完备片段"]
-    CL --> T3["Tier-3<br/>最多 K 个历史槽<br/>有界展开 + CEGAR"]
-    T0 --> J["JoinedProxySolver<br/>同进程拦截 + 增量代理求解"]
+    SRC[".dw Policy + Cedar Schema + Event Schema"] --> B["CompiledDogwoodBundle<br/>Validation Gate / Exec-Tree Normalization / SymEnv Cache"]
+    B --> CL{"classify_bundle<br/>4-Tier Classification"}
+    CL --> T0["Tier-0<br/>Zero-History Algebraic Specialization"]
+    CL --> T1["Tier-1<br/>Free Leaves + Global Necessary Lemmas<br/>Sound Over-Approximation"]
+    CL --> T2["Tier-2<br/>Flat Multiplicity / Propositional Automata /<br/>Clock-Density Complete Fragments"]
+    CL --> T3["Tier-3<br/>Up to K History Slots<br/>Bounded Unrolling + CEGAR"]
+    T0 --> J["JoinedProxySolver<br/>In-Process Interception + Incremental Proxy Solving"]
     T1 --> J
     T2 --> J
     T3 --> J
-    J --> CV["cvc5<br/>check-sat / get-value / 冲突核"]
-    CV -->|"UNSAT + ProofScope"| R["analyze / validate / check-*<br/>结构化报告"]
-    CV -->|"SAT 模型"| W["witness.rs 具体化<br/>原生 Authorizer::submit 重放"]
-    W -->|"核验一致"| VR["VerifiedReplay 反例"]
-    W -->|"超出重放预算"| SB["SymbolicSatOverBudget<br/>符号存在证据"]
+    J --> CV["cvc5<br/>check-sat / get-value / unsat cores"]
+    CV -->|"UNSAT + ProofScope"| R["analyze / validate / check-*<br/>Structured Reports"]
+    CV -->|"SAT Model"| W["witness.rs Concretization<br/>Native Authorizer::submit Replay"]
+    W -->|"Replay Matched"| VR["VerifiedReplay Counterexample"]
+    W -->|"Replay Budget Exceeded"| SB["SymbolicSatOverBudget<br/>Symbolic Existence Evidence"]
     VR --> R
     SB --> R
 ```
 
-- **Tier-0**：空历史 `tau = {}` 的单点折叠，秒级回答冷启动暴露面。
-- **Tier-1**：自由叶位过近似。UNSAT 构成全域证明，SAT 只作候选，禁止直接签发反例。
-- **Tier-2**：带完备证书的精确片段。扁平重数采用 `1 -> d -> J` 惰性槽加宽（`J = 2d*ceil(log2(4d*Delta))`），大阈值限流无需物化事件序列。
-- **Tier-3**：最多 `K` 个历史槽（`--max-history`，默认 8）的有界逐事件编码，`ProofScope.history_bound = Some(K)` 显式声明证明边界。
+- **Tier-0**: Single-point folding over the empty history `tau = {}`, answering cold-start exposure in seconds.
+- **Tier-1**: Free-leaf over-approximation. UNSAT yields a global proof; SAT serves only as a candidate and is never emitted directly as a counterexample.
+- **Tier-2**: Exact decidable fragments with completeness certificates. Flat multiplicity uses `1 -> d -> J` lazy slot widening (`J = 2d*ceil(log2(4d*Delta))`), handling large rate-limit thresholds without materializing event sequences.
+- **Tier-3**: Bounded per-event encoding with at most `K` history slots (`--max-history`, default `8`), explicitly recording the proof boundary in `ProofScope.history_bound = Some(K)`.
 
-## 环境依赖与安装
+## Prerequisites and Installation
 
-1. **Rust >= 1.85**（workspace `edition = "2024"`）。
-2. **相邻 Dogwood 仓库**：`dogwood-language` 与 `dogwood-ops` 以路径依赖锁定为 `../dogwood/dogwood-language` 与 `../dogwood/dogwood-ops`。目录布局须满足：
+1. **Rust >= 1.85** (workspace `edition = "2024"`).
+2. **Sibling Dogwood repository**: `dogwood-language` and `dogwood-ops` are pinned as path dependencies at `../dogwood/dogwood-language` and `../dogwood/dogwood-ops`. Directory layout must match:
 
    ```text
    agent-safety/
-   ├── dogwood/        # 上游 Dogwood 语言与运行时（只读路径依赖）
-   └── dogwood-owl/    # 本仓库
+   ├── dogwood/        # Upstream Dogwood language & runtime (read-only path dependency)
+   └── dogwood-owl/    # This repository
    ```
 
-3. **本地 `cvc5` 可执行文件**（建议 >= 1.0.5，实测 1.4.2）。从 [cvc5 GitHub Releases](https://github.com/cvc5/cvc5/releases) 下载静态二进制并放入 `PATH`。求解器按以下优先级定位：
+3. **Local `cvc5` binary** (>= 1.0.5 recommended; tested with 1.4.2). Download a static binary from [cvc5 GitHub Releases](https://github.com/cvc5/cvc5/releases) and place it in `PATH`. Solver discovery follows this priority order:
 
-   `--cvc5 <PATH>` / 配置文件 `cvc5_path` -> 非空环境变量 `CVC5` -> `PATH` 查找 -> 回退 `/opt/homebrew/bin/cvc5`。
+   `--cvc5 <PATH>` / config `cvc5_path` -> non-empty `CVC5` environment variable -> `PATH` lookup -> fallback `/opt/homebrew/bin/cvc5`.
 
-4. **版本锁定**：`cedar-policy` 与 `cedar-policy-core` 锁定 `=4.14.0`，`cedar-policy-symcc` 锁定 `=0.8.0`（`experimental` feature）。升级须三者同步评估。
+4. **Version pinning**: `cedar-policy` and `cedar-policy-core` are pinned to `=4.14.0`, and `cedar-policy-symcc` is pinned to `=0.8.0` (`experimental` feature). Evaluate all three together before upgrading.
 
 ```bash
 cargo build --release
 cargo test --workspace
 ```
 
-## 快速上手（基于 `fixtures/` 真实夹具）
+## Quick Start (Using Real Fixtures in `fixtures/`)
 
-所有子命令都要求全局参数 `--schema <actions.cedarschema>`；事件 schema 省略时使用 Dogwood 默认 pinned 事件 schema。以下命令均在仓库根目录直接可跑，注释标注实测退出码。
+Every subcommand requires the global `--schema <actions.cedarschema>` flag; when `--event-schema` is omitted, Dogwood's default pinned event schema is used. All commands below run directly from the repository root, with comments noting verified exit codes.
 
 ```bash
-# 1. 三层暴露面摘要（夹具 01，exit 0；默认 --summary-mode all 输出 zero/may/cond）
+# 1. Three-layer exposure summary (fixture 01, exit 0; default --summary-mode all outputs zero/may/cond)
 cargo run -q -p dogwood-owl -- \
   --schema fixtures/01_zero_history_cold_start/actions.cedarschema \
   --event-schema fixtures/01_zero_history_cold_start/events.dwschema \
   analyze --policy fixtures/01_zero_history_cold_start/policies.dw
 
-# 2. 静态缺陷检测（夹具 10a，exit 1：检出 UnsatisfiableTemporalGuard + RedundantTemporalGuard）
+# 2. Static defect detection (fixture 10a, exit 1: detects UnsatisfiableTemporalGuard + RedundantTemporalGuard)
 cargo run -q -p dogwood-owl -- \
   --schema fixtures/10_phase4_defects_and_sa/10a_unsat_and_redundant_guards/actions.cedarschema \
   --event-schema fixtures/10_phase4_defects_and_sa/10a_unsat_and_redundant_guards/events.dwschema \
   validate --policy fixtures/10_phase4_defects_and_sa/10a_unsat_and_redundant_guards/policies.dw
 
-# 3. 显式登记静态豁免后保持 clean（夹具 10c，exit 0：旁路降级 INFO）
+# 3. Clean validation with explicitly declared static exemptions (fixture 10c, exit 0: bypass downgraded to INFO)
 cargo run -q -p dogwood-owl -- \
   --schema fixtures/10_phase4_defects_and_sa/10c_declared_exemption_clean/actions.cedarschema \
   --event-schema fixtures/10_phase4_defects_and_sa/10c_declared_exemption_clean/events.dwschema \
   validate --policy fixtures/10_phase4_defects_and_sa/10c_declared_exemption_clean/policies.dw \
   --perimeter fixtures/10_phase4_defects_and_sa/10c_declared_exemption_clean/perimeter.json
 
-# 4. 跨版本新增权限门禁（夹具 05，默认 host-strict 口径 exit 1：溢出修复引入新增访问）
+# 4. Cross-version no-new-access gate (fixture 05, default host-strict mode, exit 1: overflow fix introduces new access)
 cargo run -q -p dogwood-owl -- \
   --schema fixtures/05_host_strict_overflow_escalation/actions.cedarschema \
   --event-schema fixtures/05_host_strict_overflow_escalation/events.dwschema \
@@ -164,7 +166,7 @@ cargo run -q -p dogwood-owl -- \
   --old fixtures/05_host_strict_overflow_escalation/old_policies.dw \
   --new fixtures/05_host_strict_overflow_escalation/new_policies.dw
 
-# 4b. 同一对照切换 cedar-raw 口径（exit 0：旧版已经由兜底 permit 放行，无新增访问）
+# 4b. Same comparison under cedar-raw mode (exit 0: old policy already allowed via fallback permit, no new access)
 cargo run -q -p dogwood-owl -- \
   --schema fixtures/05_host_strict_overflow_escalation/actions.cedarschema \
   --event-schema fixtures/05_host_strict_overflow_escalation/events.dwschema \
@@ -173,7 +175,7 @@ cargo run -q -p dogwood-owl -- \
   --old fixtures/05_host_strict_overflow_escalation/old_policies.dw \
   --new fixtures/05_host_strict_overflow_escalation/new_policies.dw
 
-# 5. 授权等价门禁（夹具 01 自比较，exit 0）
+# 5. Authorization equivalence gate (fixture 01 self-comparison, exit 0)
 cargo run -q -p dogwood-owl -- \
   --schema fixtures/01_zero_history_cold_start/actions.cedarschema \
   --event-schema fixtures/01_zero_history_cold_start/events.dwschema \
@@ -181,7 +183,7 @@ cargo run -q -p dogwood-owl -- \
   --left fixtures/01_zero_history_cold_start/policies.dw \
   --right fixtures/01_zero_history_cold_start/policies.dw
 
-# 6. 允许集不相交检查（夹具 05 新旧版本允许集存在交集，exit 1 并附重放反例）
+# 6. Disjointness check (fixture 05 old and new allowed sets overlap, exit 1 with a replayed counterexample)
 cargo run -q -p dogwood-owl -- \
   --schema fixtures/05_host_strict_overflow_escalation/actions.cedarschema \
   --event-schema fixtures/05_host_strict_overflow_escalation/events.dwschema \
@@ -190,42 +192,42 @@ cargo run -q -p dogwood-owl -- \
   --access fixtures/05_host_strict_overflow_escalation/new_policies.dw
 ```
 
-加 `--format json` 可输出机器可读结构化报告。CI 退出码契约：`0` 合规/已证，`1` 检出违例或反例（含保守未决），`2` 输入/求解器错误。完整参数与语义开关见 [CLI 与缺陷修复实战手册](docs/guide/cli-and-defects-guide.md)。
+Pass `--format json` for machine-readable structured output. CI exit-code contract: `0` compliant/proved, `1` violation or counterexample detected (including conservative unknown), `2` input or solver error. For all flags and semantic switches, see the [CLI and Defect Remediation Guide](docs/guide/cli-and-defects-guide.md).
 
-## 测试与基准命令速查
+## Testing and Benchmarks
 
-| 场景 | 命令 | 说明 |
+| Scenario | Command | Description |
 | :--- | :--- | :--- |
-| 日常秒级回归 | `cargo test --workspace` | 双 crate 全部单测与集成测试（含 `phase4_e2e_and_properties`、`integration_and_diff`） |
-| 大规模差分模糊压测 | `cargo test --release -p dogwood-owl --test phase5_differential_fuzz -- --ignored --nocapture` | 5,500 条随机多事件迹差分对照（F1–F6 六大策略族群），符号裁决与原生重放逐条比对 |
-| 全分级性能基准评测 | `cargo test --release -p dogwood-owl --test phase5_benchmarks -- --ignored --nocapture` | Tier-0/1/2/3 各分级求解耗时与查询数基准，结果见 [phase5-benchmarks.md](docs/benchmarks/phase5-benchmarks.md) |
+| Fast daily regression | `cargo test --workspace` | All unit and integration tests across both crates (including `phase4_e2e_and_properties` and `integration_and_diff`) |
+| Large-scale differential fuzzing | `cargo test --release -p dogwood-owl --test phase5_differential_fuzz -- --ignored --nocapture` | 5,500 random multi-event trace differential checks across policy families F1–F6, comparing symbolic verdicts against native replay trace by trace |
+| Full-tier performance benchmarks | `cargo test --release -p dogwood-owl --test phase5_benchmarks -- --ignored --nocapture` | Solving latency and query-count benchmarks across Tiers 0–3; results in [phase5-benchmarks.md](docs/benchmarks/phase5-benchmarks.md) |
 
-`--ignored` 用于显式启用标记为忽略的重量级测试；日常回归默认跳过这两类套件。
+`--ignored` explicitly enables heavyweight test suites marked as ignored, which are skipped during regular regression runs.
 
-## 仓库目录与核心文档导航
+## Repository Layout and Documentation
 
 ```text
 dogwood-owl/
-├── Cargo.toml                  # workspace 根配置与统一版本锁定
+├── Cargo.toml                  # Workspace root configuration and unified version pinning
 ├── crates/
-│   ├── dogwood-symcc/          # 符号编译、四级求解、SMT 代理桥接、原生重放
-│   └── dogwood-owl/            # 五维分层抽象、周界与缺陷诊断、CLI 入口
-├── fixtures/                   # 17 组黄金夹具（01..10d），全部经原生 validate/replay 实测
+│   ├── dogwood-symcc/          # Symbolic compilation, 4-tier solving, SMT proxy bridge, native replay
+│   └── dogwood-owl/            # 5D stratified abstraction, perimeter & defect diagnostics, CLI entry point
+├── fixtures/                   # 17 golden fixtures (01..10d), all verified via native validate/replay
 └── docs/
-    ├── specs/                  # 数学规范与系统架构契约
-    ├── guide/                  # CLI 与缺陷修复实战手册
-    ├── benchmarks/             # Phase 5 性能基准报告
-    ├── reviews/                # Phase 1..4 评审记录
-    └── research/               # 文献综合与背景研究
+    ├── specs/                  # Mathematical specification and system architecture contract
+    ├── guide/                  # CLI and defect remediation guide
+    ├── benchmarks/             # Phase 5 performance benchmark report
+    ├── reviews/                # Phase 1..4 review records
+    └── research/               # Literature synthesis and background research
 ```
 
-| 文档 | 内容 |
+| Document | Contents |
 | :--- | :--- |
-| [crates/dogwood-symcc](crates/dogwood-symcc/) | 四级可判定求解核心库：`CompiledDogwoodBundle`、`JoinedProxySolver`、`ReplayVerifier`、7 项高层验证 API |
-| [crates/dogwood-owl](crates/dogwood-owl/) | 分析工具库与 CLI：`summarize_access`、`check_data_perimeter`、`run_static_defect_checks` |
-| [fixtures/README.md](fixtures/README.md) | 17 组黄金夹具说明与 `manifest.json` 实测记录（`01..09d` 语义矩阵 + `10a..10d` 缺陷与摘要） |
-| [docs/specs/math-model.md](docs/specs/math-model.md) | 统一数学规范：状态空间、四级完备性、分层抽象、四维周界与 6 类缺陷形式化定义 |
-| [docs/specs/architecture.md](docs/specs/architecture.md) | 系统架构与最小化工程契约：模块边界、依赖锁定、CLI 契约 |
-| [docs/guide/cli-and-defects-guide.md](docs/guide/cli-and-defects-guide.md) | CLI 全参数、JSON 契约、`perimeter.json` 配置、6 类缺陷 Before/After 修复实战、Rust 库集成 |
-| [docs/benchmarks/phase5-benchmarks.md](docs/benchmarks/phase5-benchmarks.md) | Phase 5 全分级性能基准与差分模糊压测结果 |
-| [docs/reviews/](docs/reviews/) | Phase 1 数学评审、Phase 2 架构评审、Phase 3 symcc 评审、Phase 4 owl 评审 |
+| [crates/dogwood-symcc](crates/dogwood-symcc/) | Four-tier decidable solving core library: `CompiledDogwoodBundle`, `JoinedProxySolver`, `ReplayVerifier`, and 7 high-level verification APIs |
+| [crates/dogwood-owl](crates/dogwood-owl/) | Analysis library and CLI: `summarize_access`, `check_data_perimeter`, and `run_static_defect_checks` |
+| [fixtures/README.md](fixtures/README.md) | Overview of the 17 golden fixtures and verified `manifest.json` records (`01..09d` semantic matrix + `10a..10d` defects and summaries) |
+| [docs/specs/math-model.md](docs/specs/math-model.md) | Unified mathematical specification: state space, four-tier completeness, stratified abstraction, 4D perimeter, and formal definitions of the 6 defect classes |
+| [docs/specs/architecture.md](docs/specs/architecture.md) | System architecture and minimal engineering contract: module boundaries, dependency pinning, and CLI contract |
+| [docs/guide/cli-and-defects-guide.md](docs/guide/cli-and-defects-guide.md) | Full CLI flags, JSON contract, `perimeter.json` schema, Before/After remediation for all 6 defect classes, and Rust library integration |
+| [docs/benchmarks/phase5-benchmarks.md](docs/benchmarks/phase5-benchmarks.md) | Phase 5 full-tier performance benchmarks and differential fuzzing results |
+| [docs/reviews/](docs/reviews/) | Phase 1 math review, Phase 2 architecture review, Phase 3 `symcc` review, and Phase 4 `owl` review |
